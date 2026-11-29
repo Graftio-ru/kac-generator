@@ -1889,7 +1889,7 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
     from .search.catalogue import RetainedCardUncertain
     from .search.article_query_plan import build_article_query_plan
     from .search.discovery_plan import StagedDiscoveryPlan,DiscoveryObservationCache,expand_discovery_tasks,own_prefix
-    from .search.search_engine import search_on_sites
+    from .search.search_engine import search_on_sites, serp_title_matches_article
     from .search.catalogue_xmlriver import catalogue_xmlriver_scope
     from .search.failure_policy import ResearchControlError,SearchCapacityDeferred,SearchQueryFailed,ResearchInternalFailure,SearchServiceUnavailable
     from .llm import LLMUnavailable
@@ -2365,7 +2365,15 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                             with advance_substage('candidate_selection'):
                                 candidates=controller.candidate_indices(state['id'],parked)
                                 if not candidates:break
-                                choices=[(i,controller.candidate(state['id'],i)['host']) for i in candidates]
+                                preferred, remaining = [], []
+                                for index in candidates:
+                                    candidate = controller.candidate(state['id'], index)
+                                    choice = (index, candidate['host'])
+                                    if identity.kind == 'article' and serp_title_matches_article(candidate['hint'], identity.code):
+                                        preferred.append(choice)
+                                    else:
+                                        remaining.append(choice)
+                                choices = preferred + remaining
                             if urgent_progress:publish()
                             selected_index=yield SelectCard(choices)
                             check();bounded_timeout(0);guard.check()

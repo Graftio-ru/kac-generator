@@ -30,7 +30,12 @@ _SEARCH_CACHE_ALLOCATION = ContextVar('search_cache_allocation', default=None)
 
 class DiscoveryURLs(list):
     """Backward-compatible URLs plus bounded ranking-window provenance, not coverage."""
-    def __init__(self, urls=(), *, raw_count=None, limit=None, window='unknown', origin='unknown', observed_at=None, empty_code=None, host_observations=None):
+    def __init__(
+        self, urls=(), *, raw_count=None, limit=None, window='unknown', origin='unknown',
+        observed_at=None, empty_code=None, host_observations=None,
+        serp_titles: dict[str, str] | None = None,
+    ):
+        """Keep optional titles from the same search response beside its original URL list."""
         super().__init__(urls)
         self.raw_count = raw_count
         self.limit = limit
@@ -40,6 +45,7 @@ class DiscoveryURLs(list):
         self.empty_code = empty_code
         from copy import deepcopy
         self.host_observations = deepcopy(host_observations or {})
+        self.serp_titles = dict(serp_titles or {})
 
 def guarded_search(operation):
     """Apply the existing provider lane and isolate XMLRiver for catalogue discovery only."""
@@ -356,6 +362,43 @@ def _urls_from_xml(xml: str) -> list[str]:
     return [unescape(url.strip()) for url in re.findall(r"<url>(.*?)</url>", xml)]
 
 
+def _serp_document_titles(root: ET.Element, urls: list[str]) -> dict[str, str]:
+    """Keep an unambiguous title only for the matching direct result URL.
+
+    Nested links and titles contribute no ranking signal. The existing URL
+    list is left untouched, including old layouts that carry no title.
+    """
+    response = root.find('response')
+    if response is None:
+        return {}
+    returned = set(urls)
+    titles: dict[str, set[str]] = {}
+    for path in ('doc', 'group/doc', 'results/doc', 'results/group/doc', 'results/grouping/group/doc'):
+        for doc in response.findall(path):
+            links = doc.findall('url')
+            if len(links) != 1 or len(links[0]) or not links[0].text:
+                continue
+            url = links[0].text.strip()
+            if url not in returned:
+                continue
+            fields = doc.findall('title')
+            title = ' '.join(''.join(fields[0].itertext()).split()) if len(fields) == 1 else ''
+            if len(title) > 512:
+                title = ''
+            titles.setdefault(url, set()).add(title)
+    return {url: next(iter(values)) for url, values in titles.items()
+            if len(values) == 1 and '' not in values}
+
+
+def serp_title_matches_article(hint: dict[str, object], article: str) -> bool:
+    """Use an exact article in a SERP title solely as a queue preference."""
+    title = hint.get('title')
+    if (not article or hint.get('owner_role') != 'serp_title'
+        or not isinstance(title, str) or not 0 < len(title) <= 512):
+        return False
+    return re.search(rf'(?<![\w.-]){re.escape(article)}(?![\w.-])', title, re.IGNORECASE) is not None
+
+
 @guarded_search
 def yandex_api_v2(query: str, n: int = 20) -> list[str]:
     """Yandex Search API v2 (асинхронный). Возвращает список URL или [] при недоступности."""
@@ -454,6 +497,7 @@ def xmlriver_search(query: str, n: int = 20, *, deadline: float | None = None) -
 
     Возвращает список URL или [] если ключи не заданы/сервис недоступен. Формат ответа —
     Yandex XML (<doc><url>…</url></doc>), парсится тем же _urls_from_xml.
+    Заголовки из свежего ответа передаются только для приоритета карточек.
     """
     user, key = settings.xmlriver_user, settings.xmlriver_key
     if not (user and key):
@@ -558,7 +602,7 @@ def xmlriver_search(query: str, n: int = 20, *, deadline: float | None = None) -
             cache.put(cache_key, urls)
         record_stage("search_response", 0, label="ok")
         return DiscoveryURLs(urls, raw_count=raw_count, limit=effective_limit,
-            window=window, origin='response')
+            window=window, origin='response', serp_titles=_serp_document_titles(root, urls) if valid else None)
     except SearchBudgetExceeded:
         record_stage('search_deferred', 0, label='budget')
         raise
@@ -652,7 +696,7 @@ def _serp_on_sites(query: str, hosts: list[str], n: int = 20, batch: int = 8,
     """Query XMLRiver in domain batches and retain a distinct outcome for each host.
 
     Catalogue jobs admit the external provider lazily and publish its failures
-    as unconfirmed discovery. Standalone callers retain their previous policy.
+    as unconfirmed discovery. Bind fresh title hints to hosts in the same batch.
     """
     if not hosts:
         return DiscoveryURLs()
@@ -709,8 +753,22 @@ def _serp_on_sites(query: str, hosts: list[str], n: int = 20, batch: int = 8,
             except BaseException as error:
                 error.partial_discovery=DiscoveryURLs(urls,origin='mixed' if urls else 'unknown',host_observations=host_observations)
                 raise
+            origin = getattr(found, 'origin', 'unknown')
+            titles = getattr(found, 'serp_titles', {}) if origin == 'response' else {}
             for host in group:
-                host_observations[host]={'origin':getattr(found,'origin','unknown'),'window':getattr(found,'window','unknown'),'observed_at':getattr(found,'observed_at',None),'raw_count':getattr(found,'raw_count',None),'limit':getattr(found,'limit',None),'empty_code':getattr(found,'empty_code',None),'diagnostics':[],'own_http_calls':0}
+                observation = {
+                    'origin': origin, 'window': getattr(found, 'window', 'unknown'),
+                    'observed_at': getattr(found, 'observed_at', None),
+                    'raw_count': getattr(found, 'raw_count', None), 'limit': getattr(found, 'limit', None),
+                    'empty_code': getattr(found, 'empty_code', None),
+                    'diagnostics': [], 'own_http_calls': 0,
+                }
+                if titles:
+                    hints = {url: {'title': title, 'owner_role': 'serp_title'}
+                             for url, title in titles.items() if _host_allowed(url, {host})}
+                    if hints:
+                        observation['candidate_hints'] = hints
+                host_observations[host] = observation
             urls.extend(found)
             windows.append(getattr(found, 'window', 'unknown'))
             origins.append(getattr(found, 'origin', 'unknown'))
