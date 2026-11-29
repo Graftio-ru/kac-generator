@@ -175,6 +175,8 @@ class NativeResearchRunner:
   DONE for known cards excludes reports and full business readiness.
   Reports include navigation timings from the saved
   snapshot when present. Existing parse/build/approval delegation is unchanged.
+  The first heartbeat failure retains the current and previous timing cycles
+  as bounded local evidence alongside its existing failure classification.
   """
   from .schemas import PositionIn,ResearchReportRequest
   from .search.session import research_session
@@ -204,11 +206,14 @@ class NativeResearchRunner:
   frozen_partial_snapshot = None
   work_deadline=claim['deadline']-RESEARCH_FINALIZATION_SECONDS
   first_control_failure=[None];failure_lock=threading.Lock()
-  def control_failure(stage,error):
+  def control_failure(stage,error,*,heartbeat_timing=None):
+   """Persist the first safe failure and its optional bounded timing evidence."""
    if stage not in _CONTROL_FAILURE_STAGES:raise RunnerExecutionError('runner_terminal_ownership_invalid')
    with failure_lock:
     if first_control_failure[0]is None:
      first_control_failure[0]=dict(stage=stage,observed_at=self.clock(),**_safe_error(error))
+     if heartbeat_timing is not None:
+      first_control_failure[0]['heartbeat_timing']=heartbeat_timing
     value=dict(first_control_failure[0])
    # Retain the first channel cause before any later generic terminal failure.
    # A failed diagnostic write never replaces the authoritative original cause.
@@ -232,6 +237,7 @@ class NativeResearchRunner:
        or type(proof['cancel_requested'])is not bool or type(proof['deadline'])not in(int,float)
        or not math.isfinite(proof['deadline'])or proof['deadline']!=claim['deadline']or self.clock()>=claim['deadline']):raise RunnerExecutionError('runner_terminal_ownership_invalid')
   def terminal_owned(snapshot,proof=None):
+   """Publish a drained error under live ownership and keep timings local."""
    nonlocal finalization_phase
    finalization_phase='terminal_ownership'
    # Only already-drained, durably read failed/cancelled native work qualifies.
@@ -245,7 +251,10 @@ class NativeResearchRunner:
     except Exception as error:control_failure('terminal_ownership',error);raise
    validate_terminal_proof(proof)
    failed=dict(snapshot,business_complete=False,report_unavailable=True,runner_terminal_ownership_confirmed=True,runner_acquisition_interrupted=lost.is_set())
-   if first_control_failure[0]is not None:failed['first_control_failure']=dict(first_control_failure[0])
+   if first_control_failure[0]is not None:
+    public_failure = dict(first_control_failure[0])
+    public_failure.pop('heartbeat_timing', None)
+    failed['first_control_failure'] = public_failure
    finalization_phase='terminal_ack'
    try:ack=self.client.action(job,'complete',token,fence,manifest=[],public_snapshot=failed,outcome=failed['status'])
    except Exception as error:control_failure('terminal_ack',error);raise
@@ -268,13 +277,30 @@ class NativeResearchRunner:
 
    Once timer finalization freezes a snapshot, keep renewing with its rows and
    reason. Any failed control exchange latches ownership loss for the caller.
+   Record monotonic offsets at the local action boundaries. An RPC start marks
+   entry to the client, which may still serialize or connect before sending.
    """
-   while not stop.wait(self.heartbeat_seconds):
+   origin = time.monotonic()
+   origin_wall = self.clock()
+   previous_cycle = None
+
+   def elapsed_ms():
+    """Return milliseconds since this heartbeat thread started."""
+    return int((time.monotonic() - origin) * 1000)
+
+   while True:
+    wait_started = elapsed_ms()
+    if stop.wait(self.heartbeat_seconds):
+     return
+    cycle = dict(due_ms=wait_started + int(self.heartbeat_seconds * 1000), woke_ms=elapsed_ms())
     stage='heartbeat_rpc'
     try:
      with checkpoint_lock:
       sequence[0]+=1
+      cycle['heartbeat_sequence'] = sequence[0]
+      cycle['heartbeat_started_ms'] = elapsed_ms()
       control=self.client.action(job,'heartbeat',token,fence,sequence=sequence[0])
+      cycle['heartbeat_returned_ms'] = elapsed_ms()
       if control['cancel_requested']:
        external_cancel.set();native.RESEARCH_JOBS[job]['cancel_requested']=True
       if self.clock()>=claim['deadline']:
@@ -282,15 +308,23 @@ class NativeResearchRunner:
       elif self.clock()>=work_deadline:
        reserve_stop.set();native.RESEARCH_JOBS[job]['cancel_requested']=True
       stage='snapshot_read'
+      cycle['snapshot_started_ms'] = elapsed_ms()
       snapshot = frozen_partial_snapshot if frozen_partial_snapshot is not None else native._research_store().public(job)
+      cycle['snapshot_returned_ms'] = elapsed_ms()
       stage='checkpoint_rpc'
       sequence[0]+=1
+      cycle['checkpoint_sequence'] = sequence[0]
+      cycle['checkpoint_started_ms'] = elapsed_ms()
       self.client.action(job,'checkpoint',token,fence,sequence=sequence[0],public_snapshot=snapshot)
+      cycle['checkpoint_returned_ms'] = elapsed_ms()
     except Exception as error:
      lost.set()
      if job in native.RESEARCH_JOBS:native.RESEARCH_JOBS[job]['cancel_requested']=True
-     control_failure(stage,error)
+     cycle['failed_ms'] = elapsed_ms()
+     control_failure(stage,error,heartbeat_timing=dict(
+      fence=fence, origin_wall=origin_wall, previous=previous_cycle, failed=cycle))
      return
+    previous_cycle = cycle
   try:
    # Refuse inadequate native time; no new work is admitted into the reserve.
    if work_deadline-self.clock()<RESEARCH_MIN_WORK_SECONDS:raise RunnerExecutionError('runner_finalization_budget_insufficient')
