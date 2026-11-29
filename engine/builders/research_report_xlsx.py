@@ -11,7 +11,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from ..schemas import ResearchReportRequest
+from ..schemas import ResearchReportPositionIn, ResearchReportRequest
+from ..models import PriceOffer, SpecPosition
 from ..region_policy import region_notice, region_admission_label
 from ..coverage import annotate_coverage
 from ..price_capture import capture_review_reason, unit_capture_review_reason
@@ -145,6 +146,33 @@ def _checked_date(value):
         return datetime.fromtimestamp(float(value), timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     except (ValueError, TypeError, OverflowError, OSError):
         return "Дата не сохранена"
+
+
+def _article_check_label(
+    offer: PriceOffer, position: ResearchReportPositionIn | SpecPosition, *,
+    original_article: str, verified_article: dict[str, object],
+) -> str:
+    """Describe a catalogue card's article without conferring price eligibility.
+
+    Only a specification with a bound original article supports a mismatch
+    decision here. A configured alternative still needs current source proof.
+    """
+    if offer.catalogue_ref and original_article:
+        from ..search.product_identity import permitted_article
+
+        if not offer.page_article.strip():
+            return "Нужна сверка"
+        match = permitted_article(position, offer.page_article, original=original_article)
+        if match is None:
+            return "Не совпадает"
+        if match["match_basis"] == "estimator_alternative" and (
+            verified_article.get("match_basis") != "estimator_alternative"
+            or verified_article.get("observed_article") != offer.page_article
+        ):
+            return "Нужна сверка"
+    if offer.match_review_required and not offer.model_review_accepted:
+        return "Нужна сверка"
+    return "Сверена"
 
 
 def _quote_details(offer, position):
@@ -439,8 +467,8 @@ def build_research_report(
                 offer.product_title or offer.page_title, offer.page_article,
                 displayed_price, displayed_unit, offer.url,
                 "Письмо" if offer.from_letter else "Сайт",
-                ("Нужна сверка" if offer.match_review_required
-                 and not offer.model_review_accepted else "Сверена"),
+                _article_check_label(offer, requested, original_article=identity.code if identity.kind == 'article' else '',
+                                     verified_article=article_provenance),
                 offer.price_unit, offer.listed_price_with_vat,
                 "Нужна проверка" if unit_review_pending(offer) else "Подтверждена",
                 "; ".join(filter(None,[offer.unit_review_reason or ("Не указана единица продажи карточки" if unit_review_pending(offer) else ""),unit_capture_review_reason(offer, position),seller_review_reason(offer, good_offers),_seller_origin_notice(offer),article_notice,offer.refresh_failure_reason,
