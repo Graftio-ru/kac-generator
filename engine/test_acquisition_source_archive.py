@@ -1,0 +1,325 @@
+"""Exercise private source retention with native capture and local S3 boundaries."""
+
+import base64
+import hashlib
+from io import BytesIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from .search.acquisition_source_archive import CaptureSourceArchive, MAX_ATTEMPTS_PER_INVOCATION, valid_receipt
+from .search.card_batch import CardSnapshot
+from .search import http_card
+
+
+def _hash(raw):
+    """Hash exact fixture bytes as the source readers do."""
+    return hashlib.sha256(raw).hexdigest()
+
+
+class LocalBucket:
+    """Keep immutable objects available after the fixture runner is removed."""
+
+    def __init__(self, *, fail=False, lose_ack=False):
+        """Simulate a refusal before writing or an acknowledgement lost after storing."""
+        self.fail = fail
+        self.lose_ack = lose_ack
+        self.objects = {}
+        self.writes = 0
+        self.reads = 0
+
+    def put_object(self, *, Bucket, Key, Body, ContentType, IfNoneMatch, Metadata):
+        """Enforce conditional writes and save only already captured bytes."""
+        self.writes += 1
+        assert IfNoneMatch == "*" and ContentType == "application/json"
+        assert Metadata == {"sha256": _hash(Body)} and (Bucket, Key) not in self.objects
+        if self.fail:
+            raise ConnectionError("private response")
+        self.objects[Bucket, Key] = Body
+        if self.lose_ack:
+            raise TimeoutError("private response")
+        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    def get_object(self, *, Bucket, Key):
+        """Read only the object requested by the verified private binding."""
+        self.reads += 1
+        raw = self.objects[Bucket, Key]
+        return {"ContentLength": len(raw), "Body": BytesIO(raw),
+                "ResponseMetadata": {"HTTPStatusCode": 200}}
+
+
+class CaptureSourceArchiveTests(unittest.TestCase):
+    """Test HTTP and rendered references, storage refusal and native report delivery."""
+
+    def setUp(self):
+        """Create separate disposable directories for runner and retained objects."""
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.cache = self.root / "runner-cache"
+        self.cache.mkdir()
+        self.bucket = LocalBucket()
+        self.archive = CaptureSourceArchive(self.cache, self.bucket, "fixture")
+        self.job = "a" * 12
+        self.operation = "b" * 32
+
+    def captured(self, url, *, rendered, position=None):
+        """Record native DOM evidence without a usable current price."""
+        from httpx import Request, Response
+        from .search.product_identity import rendered_identity
+
+        code = position.type_mark if position else "ABC123"
+        title = "Изделие " + code
+        body = f"<main><h1>{title}</h1><p>Артикул: {code}</p><p>Уточнить стоимость</p></main>"
+        text = f"{title}\nАртикул: {code}\nУточнить стоимость"
+        frame = dict(document_url=url, main_title=title, article=code, owner_text=text, purchase_text="",
+                     owner_bound=True, owner_truncated=False, observed_at=time.time())
+        with patch.object(http_card, "CACHE_DIR", self.cache):
+            if rendered:
+                owner = http_card.save_rendered_dom(body, frame, url)
+                record = dict(frame, version=1, role="main_card_facts", rendered_source=owner)
+                path = self.cache / "main_facts" / ("c" * 32 + ".json")
+                path.parent.mkdir(exist_ok=True)
+                raw = json.dumps(record, ensure_ascii=False).encode()
+                path.write_bytes(raw)
+                attachment = {"main_facts": dict(ref=str(path.relative_to(self.cache)), sha256=_hash(raw),
+                                                  observed_at=frame["observed_at"])}
+            else:
+                record, owner = http_card.save_response(
+                    Response(200, text=body, request=Request("GET", url)), url)
+                frame["observed_at"] = record["observed_at"]
+                attachment = {"http_source": owner}
+        expected = position.name if position else "Изделие"
+        host = url.split("/")[2]
+        evidence = rendered_identity(url, url, title, code, code, expected, host, observed_at=frame["observed_at"])
+        capture = CardSnapshot.create(dict(attachment, url=url, requested_url=url, supplier_host=host,
+            captured_at=frame["observed_at"], text=text, title=title, main_title=title, page_article=code,
+            expected_name=expected, expected_type_mark=code, expected_unit=position.unit if position else "шт",
+            expected_qty=position.qty if position else 1, adapter={}, roll_length=None,
+            identity_evidence=evidence, purchase_text="", screenshot_context=""))
+        return capture, capture.retain(self.cache)
+
+    def test_unpriced_rendered_and_http_roundtrip_without_runner_cache(self):
+        """Recover exactly the hashed files from both routes after the cache disappears."""
+        for index, rendered in enumerate((False, True)):
+            with self.subTest(rendered=rendered):
+                url = f"https://s{index}.test/card"
+                _, reference = self.captured(url, rendered=rendered)
+                receipt = self.archive.retain(self.job, self.operation, reference)
+                self.assertTrue(valid_receipt(receipt))
+                self.assertEqual(receipt["status"], "stored")
+                cold = CaptureSourceArchive(self.root / "no-runner-files", self.bucket, "fixture")
+                self.assertFalse(cold.root.exists())
+                files = cold.read(self.job, self.operation, reference, receipt)
+                expected = 3 if rendered else 2
+                self.assertEqual(len(files), expected)
+                self.assertEqual(_hash(files[reference["ref"]]), reference["record_sha256"])
+                dependencies = set(files) - {reference["ref"]}
+                self.assertTrue(any(path.startswith("rendered_cards/" if rendered else "http_cards/")
+                                    for path in dependencies))
+                with self.assertRaises(KeyError):
+                    cold.read(self.job, "d" * 32, reference, receipt)
+
+    def test_lost_ack_and_failed_put_never_publish_a_readable_receipt(self):
+        """The read boundary refuses both a lost reply and a definite failed write."""
+        _, reference = self.captured("https://s0.test/card", rendered=False)
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                bucket = LocalBucket(fail=not lost, lose_ack=lost)
+                archive = CaptureSourceArchive(self.cache, bucket, "fixture")
+                receipt = archive.retain(self.job, self.operation, reference)
+                self.assertEqual(receipt, {"status": "unconfirmed"})
+                self.assertEqual((bucket.writes, len(bucket.objects)), (1, int(lost)))
+                with self.assertRaisesRegex(ValueError, "capture_archive_unconfirmed"):
+                    archive.read(self.job, self.operation, reference, receipt)
+                self.assertEqual(bucket.reads, 0)
+
+    def test_changed_or_foreign_source_never_passes_hash_validation(self):
+        """Reject changed local bytes and a modified object with the original receipt."""
+        capture, reference = self.captured("https://s0.test/card", rendered=False)
+        self.assertEqual(self.archive.retain(self.job, self.operation, {**reference, "url": "https://other.test/card"}),
+                         {"status": "incomplete"})
+        self.assertEqual(self.archive.retain(self.job, self.operation, {**reference, "record_sha256": "0" * 64}),
+                         {"status": "incomplete"})
+        self.assertEqual(self.bucket.writes, 0)
+        receipt = self.archive.retain(self.job, self.operation, reference)
+        key, = self.bucket.objects
+        raw = self.bucket.objects[key]
+        self.bucket.objects[key] = raw[:-1] + b" "
+        with self.assertRaisesRegex(ValueError, "capture_archive_changed"):
+            self.archive.read(self.job, self.operation, reference, receipt)
+        self.assertEqual(capture.card_id, reference["card_id"])
+
+    def test_archive_budget_is_shared_across_cards_even_after_lost_ack(self):
+        """Bound all storage attempts across one invocation, irrespective of their acknowledgement."""
+        _, reference = self.captured("https://s0.test/card", rendered=False)
+        self.bucket.lose_ack = True
+        for index in range(MAX_ATTEMPTS_PER_INVOCATION):
+            receipt = self.archive.retain(self.job, f"{index:032x}", reference)
+            self.assertEqual(receipt, {"status": "unconfirmed"})
+        self.assertEqual(self.archive.retain(self.job, "e" * 32, reference), {"status": "limit"})
+        self.assertEqual(self.bucket.writes, MAX_ATTEMPTS_PER_INVOCATION)
+
+    def test_short_transport_profile_is_opt_in(self):
+        """Reuse bucket configuration and refuse SDK retries for archive writes."""
+        from .config import Settings
+        from .search.catalogue_storage import create_image_store
+        from unittest.mock import Mock
+
+        settings = Settings(_env_file=None, s3_bucket="fixture", s3_access_key_id="stub-id",
+                            s3_secret_access_key="stub-secret")
+        self.assertFalse(settings.s3_capture_source_archive_enabled)
+        sdk = Mock(return_value=self.bucket)
+        create_image_store(self.cache, settings=settings, client_factory=sdk, capture_archive=True)
+        options = sdk.call_args.kwargs
+        self.assertEqual(options["config"]["retries"]["total_max_attempts"], 1)
+        self.assertEqual((options["config"]["connect_timeout"], options["config"]["read_timeout"]), (2, 3))
+        create_image_store(self.cache, settings=settings, client_factory=sdk)
+        self.assertEqual(sdk.call_args.kwargs["config"]["retries"]["total_max_attempts"], 3)
+
+    def test_archive_interruption_keeps_local_link_under_original_owner(self):
+        """A control loss during optional delivery leaves a reusable local link with no S3 receipt."""
+        from .schemas import PositionIn
+        from .search.acquisition_card_input import link_input
+        from .search.catalogue import CatalogueConflict, CatalogueStore, identity_for_position
+        from .search.failure_policy import ResearchControlError
+
+        store = CatalogueStore(self.root / "catalogue.sqlite3")
+        position = PositionIn(number=55, name="Изделие", type_mark="ABC123", unit="шт", qty=1).to_result().position
+        identity = identity_for_position(position)
+        host, url = "s0.test", "https://s0.test/card"
+        acquisition = store.acquire_unknown(identity, [host], owner=self.job)
+        binding = dict(product_id=identity.key, host=host, url=url, operation_id=self.operation)
+        store.card_operation(**binding, acquisition=acquisition,
+                             evidence=dict(job_id=self.job, generation=acquisition.generation))
+        capture, reference = self.captured(url, rendered=False, position=position)
+        with patch.object(self.archive, "retain", side_effect=ResearchControlError("Fixture stop")):
+            with self.assertRaises(ResearchControlError):
+                link_input(store, acquisition, binding, self.job, self.cache, position, capture,
+                           reference, archive=self.archive)
+        pending = store.pending_acquisition_input(acquisition, owner=self.job, host=host, url=url)
+        self.assertEqual(pending["evidence"]["captured_input"], reference)
+        self.assertEqual(pending["evidence"]["capture_archive"], {"status": "pending"})
+        with self.assertRaises(CatalogueConflict):
+            store.record_card_archive(**binding, reference={**reference, "card_id": "0" * 32},
+                                      acquisition=acquisition, owner=self.job, receipt={"status": "unconfirmed"})
+        self.assertEqual(store.pending_acquisition_input(acquisition, owner=self.job, host=host, url=url), pending)
+
+    def native_job_archive(self, *, refuse_report):
+        """Exercise capture, snapshot and report publication, optionally refusing its artifact ACK."""
+        from openpyxl import load_workbook
+        from . import app
+        from .runner_control import RunnerControl
+        from .runner_executor import DirectControl, NativeResearchRunner
+        from .runner_protocol import digest
+        from .schemas import PositionIn
+        from .search.acquisition_source_intent import components
+        from .search import agent, card_batch
+        from .supplier_methods import bind_remote
+        from .test_catalogue_unknown import CatalogueUnknownTests
+
+        fixture = CatalogueUnknownTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.hosts = ["s0.test"]
+        settings = app.settings
+        fixture.stack.enter_context(patch.object(settings, "runner_role", "executor"))
+        fixture.stack.enter_context(patch.object(settings, "s3_capture_source_archive_enabled", True))
+        fixture.stack.enter_context(patch.object(app, "CACHE_DIR", self.cache))
+        fixture.stack.enter_context(patch.object(agent, "CACHE_DIR", self.cache))
+        fixture.stack.enter_context(patch.object(http_card, "CACHE_DIR", self.cache))
+        fixture.stack.enter_context(patch("engine.search.acquisition_source_archive.configured_archive",
+                                          return_value=self.archive))
+        position = PositionIn(number=55, name="Изделие", type_mark="ABC123", unit="шт", qty=1)
+
+        def capture(_browser, url, *_args, **_kwargs):
+            """Supply only the native immutable supplier capture, with no cash amount."""
+            return self.captured(url, rendered=True, position=position)[0]
+
+        def extract(snapshots):
+            """Return the deterministic fixture model observation, without any price."""
+            return {item.card_id: (dict(product_title="Изделие ABC123", matches_requested_product=True), None)
+                    for item in snapshots}
+
+        seal = digest(components(Path(app.__file__).parent))
+        now = [time.time()]
+        control = RunnerControl(self.root / "control", seal, clock=lambda: now[0])
+        with control.lifecycle_fence("fixture", "start", "archive-test") as grant:
+            grant.publish_intent("fixture")
+            control.reconcile_lifecycle(grant, "running")
+        job = control.enqueue({"positions": [position.model_dump(mode="json")], "acquisition_mode": "missing_data"},
+                              "test-capture-archive-1", "fixture")
+        claim = control.claim("fixture", seal)
+        client = DirectControl(control)
+        runner = NativeResearchRunner(self.root / "executor", client, app, clock=lambda: now[0],
+                                      heartbeat_seconds=0.03 if refuse_report else 5)
+        self.addCleanup(bind_remote, None)
+
+        def refuse_artifact(*_args):
+            """Fail report delivery only after CONTROL has saved the archived-source receipt."""
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                rows = control.public(job)["rows"]
+                if rows and rows[0]:
+                    evidence = [item.get("card_operation", {}).get("evidence", {})
+                                for item in rows[0].get("catalogue_refresh_attempts", [])]
+                    if any(item.get("capture_archive", {}).get("status") == "stored" for item in evidence):
+                        now[0] += 31
+                        raise RuntimeError("Fixture report delivery refused")
+                time.sleep(0.01)
+            self.fail("CONTROL did not receive the source receipt before report delivery")
+
+        with (patch("engine.search.search_engine.search_on_sites", side_effect=fixture.search),
+              patch.object(agent, "_capture_card", side_effect=capture),
+              patch.object(card_batch, "extract_batch", side_effect=extract)):
+            if refuse_report:
+                with (patch.object(client, "put_artifact", side_effect=refuse_artifact),
+                      self.assertRaisesRegex(RuntimeError, "Fixture report delivery refused")):
+                    runner.execute(claim, seal)
+            else:
+                result = runner.execute(claim, seal)
+                self.assertEqual(result["state"], "done")
+        cold_control = RunnerControl(self.root / "control", seal, clock=lambda: now[0])
+        snapshot = cold_control.public(job)
+        row = snapshot["rows"][0]
+        self.assertEqual(row["found"], 0)
+        self.assertFalse(row["offers"])
+        capture_attempts = [item["card_operation"] for item in row["catalogue_refresh_attempts"]
+                            if "capture_archive" in item.get("card_operation", {}).get("evidence", {})]
+        self.assertEqual([item["evidence"]["capture_archive"]["status"] for item in capture_attempts],
+                         ["pending", "stored"])
+        attempt = capture_attempts[-1]
+        evidence = attempt["evidence"]
+        self.assertEqual(evidence["job_id"], job)
+        cold = CaptureSourceArchive(self.root / "no-runner-files", self.bucket, "fixture")
+        files = cold.read(job, attempt["operation_id"], evidence["captured_input"], evidence["capture_archive"])
+        self.assertEqual(len(files), 3)
+        self.assertNotIn(base64.b64encode(next(iter(files.values()))).decode(), json.dumps(snapshot))
+        reports = {entry["name"]: cold_control.artifact(job, entry["sha256"])[0].read_bytes()
+                   for entry in snapshot["downloads"]}
+        if refuse_report:
+            self.assertEqual(reports, {})
+            self.assertEqual(snapshot["dispatch_state"], "uncertain")
+            return
+        self.assertEqual(set(reports), {"supplier-research-summary.xlsx", "supplier-research-package.zip"})
+        with ZipFile(BytesIO(reports["supplier-research-package.zip"])) as archive:
+            self.assertIsNone(archive.testzip())
+            nested = archive.read("supplier-research-summary.xlsx")
+        for raw in (reports["supplier-research-summary.xlsx"], nested):
+            book = load_workbook(BytesIO(raw), read_only=True)
+            try:
+                self.assertIn("Предложения", book.sheetnames)
+            finally:
+                book.close()
+
+    def test_native_job_archive_survives_normal_report_publication(self):
+        """Ordinary report and archive paths both deliver through their existing roles."""
+        self.native_job_archive(refuse_report=False)
+
+    def test_native_job_archive_is_readable_after_report_failure(self):
+        """The confirmed source outlives a later report failure and released runner."""
+        self.native_job_archive(refuse_report=True)

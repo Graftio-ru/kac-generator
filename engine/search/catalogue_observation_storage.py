@@ -147,6 +147,7 @@ def unsupported_qualification(observation):
  return None
 
 def validate_stored_attempt(value,row):
+ """Validate a stored attempt and the optional ordinary capture storage receipt."""
  from .catalogue import _host,_url,_stamp,_digest
  _need(type(value)is dict,'stored_attempt_shape');_bound_json(value,131072);_host(row['host']);url=_url(row['url']);_stamp(row['attempted_at'])
  from urllib.parse import urlsplit
@@ -156,6 +157,14 @@ def validate_stored_attempt(value,row):
  _need(type(item)is dict and set(item)=={'version','operation_id','state','evidence'}and type(item['version'])is int and item['version']==1 and type(item['operation_id'])is str and re.fullmatch('[0-9a-f]{32}',item['operation_id'])and item['state']in {'pending','resolved'}and type(item['evidence'])is dict,'stored_card_journal_shape')
  _bound_json(item['evidence'],8192)
  capture=item['evidence'].get('captured_input')
+ if 'capture_archive' in item['evidence']:
+  from .acquisition_source_archive import valid_receipt
+  evidence=item['evidence']
+  _need(capture is not None and item['state']=='pending'
+        and type(evidence.get('job_id')) is str and re.fullmatch('[a-f0-9]{12}',evidence['job_id'])
+        and type(evidence.get('generation')) is int and evidence['generation']>0
+        and valid_receipt(evidence['capture_archive']),'stored_capture_archive_receipt')
+  _digest(evidence.get('request_sha256'))
  if capture is not None:
   _need(type(capture)is dict and set(capture)=={'ref','record_sha256','snapshot_sha256','card_id','url','captured_at'}and type(capture['ref'])is str and re.fullmatch(r'captured_inputs/[0-9a-f]{32}\.json',capture['ref'])and capture['url']==url,'stored_capture_journal_binding')
   _digest(capture['record_sha256']);_digest(capture['snapshot_sha256']);_stamp(capture['captured_at']);_need(type(capture['card_id'])is str and re.fullmatch('[0-9a-f]{32}',capture['card_id']),'stored_capture_journal_card')

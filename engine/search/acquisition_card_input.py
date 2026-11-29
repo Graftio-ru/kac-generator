@@ -53,8 +53,8 @@ def _read_input(root, reference, *, durable=False):
     return snapshot, facts
 
 
-def link_input(store, acquisition, binding, owner, root, position, snapshot, reference):
-    """Acknowledge durable same-card bytes before starting financial work."""
+def link_input(store, acquisition, binding, owner, root, position, snapshot, reference, *, archive=None):
+    """Bind durable same-card bytes and, when enabled, record the private copy's status."""
     bounded_timeout(1)
     retained, facts = _read_input(root, reference, durable=True)
     if (retained.payload != snapshot.payload or retained.card_id != snapshot.card_id
@@ -65,7 +65,12 @@ def link_input(store, acquisition, binding, owner, root, position, snapshot, ref
         # a recoverable same-URL link.
         return
     store.record_card_capture(**binding, reference=reference, acquisition=acquisition, owner=owner,
-                              request_sha256=digest(position.model_dump(mode='json')))
+                              request_sha256=digest(position.model_dump(mode='json')),
+                              archive_pending=archive is not None)
+    if archive is not None:
+        receipt = archive.retain(owner, binding['operation_id'], reference)
+        store.record_card_archive(**binding, reference=reference, acquisition=acquisition,
+                                  owner=owner, receipt=receipt)
 
 
 def recover_input(store, acquisition, owner, identity, position, *, host, url, root):

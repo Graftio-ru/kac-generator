@@ -777,13 +777,16 @@ class CatalogueStore:
    payload=dict(outcome='unknown',reason='Native card operation '+value['state'],observation_id=None,source_url=None,card_operation=value)
    db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',(product_id,host,url,stamp,_json(payload),revision))
    return dict(allowed=True,pending=[])
- def record_card_capture(self,product_id,host,url,*,operation_id,reference,capability=None,acquisition=None,owner=None,request_sha256=None):
+ def record_card_capture(self,product_id,host,url,*,operation_id,reference,capability=None,acquisition=None,owner=None,request_sha256=None,archive_pending=False):
   """Append an input link under either explicit or ordinary acquisition authority.
 
   Exact private issuer/reference and ownership are rechecked under the write
   transaction; forged, duplicate or stale links raise before publication.
+  Ordinary runner captures can announce an unconfirmed private archive attempt.
   """
   from .document_context import _validate_capture_link
+  if type(archive_pending) is not bool or (archive_pending and acquisition is None):
+   raise CatalogueConflict('Invalid capture archive authority')
   if acquisition is None:
    _validate_capture_link(capability,self,product_id,host,url,operation_id,reference)
   elif capability is not None or not isinstance(owner,str) or not owner:
@@ -805,10 +808,36 @@ class CatalogueStore:
    if acquisition is not None:
     _digest(request_sha256)
     evidence['request_sha256']=request_sha256
+    if archive_pending:evidence['capture_archive']={'status':'pending'}
    value=dict(version=1,operation_id=operation_id,state='pending',evidence=evidence)
    payload=dict(outcome='unknown',reason='Native capture input retained; financial outcome pending',observation_id=None,source_url=None,card_operation=value)
    from .catalogue_observation_storage import validate_stored_attempt
    stamp=time.time()
+   validate_stored_attempt(payload,dict(host=host,url=url,attempted_at=stamp))
+   revision=self._revision(db)
+   db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',(product_id,host,url,stamp,_json(payload),revision))
+ def record_card_archive(self,product_id,host,url,*,operation_id,reference,acquisition,owner,receipt):
+  """Append the status of exactly one live, already-journaled capture after S3 returns."""
+  from .acquisition_source_archive import valid_receipt
+  if not valid_receipt(receipt) or receipt['status']=='pending':
+   raise CatalogueConflict('Invalid capture archive receipt')
+  with self._connection(True) as db:
+   if acquisition.product_id!=product_id or not self._current_acquisition(db,acquisition,owner=owner):
+    raise CatalogueConflict('Acquisition ownership lost before archive receipt')
+   previous=db.execute(
+    "SELECT * FROM attempts WHERE product_id=? AND host=? AND url=? AND json_extract(payload,'$.card_operation.operation_id')=? ORDER BY id DESC LIMIT 1",
+    (product_id,host,url,operation_id)).fetchone()
+   if previous is None:raise CatalogueConflict('Archive has no capture reservation')
+   payload=self._decode(previous['payload'])
+   operation=payload['card_operation'];evidence=operation['evidence']
+   if (operation['state']!='pending' or evidence.get('job_id')!=owner
+       or evidence.get('generation')!=acquisition.generation or evidence.get('captured_input')!=reference
+       or evidence.get('capture_archive')!={'status':'pending'}):
+    raise CatalogueConflict('Archive does not match pending capture')
+   evidence['capture_archive']=receipt
+   payload['reason']='Native capture archive status recorded'
+   stamp=time.time()
+   from .catalogue_observation_storage import validate_stored_attempt
    validate_stored_attempt(payload,dict(host=host,url=url,attempted_at=stamp))
    revision=self._revision(db)
    db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',(product_id,host,url,stamp,_json(payload),revision))
@@ -825,7 +854,7 @@ class CatalogueStore:
    pending=[item for item in states.values() if item['state']=='pending']
    if len(pending)!=1:return None
    item=pending[0];evidence=item['evidence']
-   if (set(evidence)!={'job_id','generation','captured_input','request_sha256'}
+   if (set(evidence)-{'capture_archive'}!={'job_id','generation','captured_input','request_sha256'}
        or type(evidence['generation']) is not int
        or not 0<evidence['generation']<=acquisition.generation):return None
    return item

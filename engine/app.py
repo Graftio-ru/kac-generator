@@ -1628,6 +1628,10 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
         from .research_publication import SUPPLIER_CARD_ATTRIBUTION, SupplierCardAttribution
         policy = _research_store()._input(job_id)['policy']
         attribution = SupplierCardAttribution() if SUPPLIER_CARD_ATTRIBUTION in policy['stages'] else None
+        capture_archive = None
+        if admissions and settings.runner_role == 'executor' and settings.s3_capture_source_archive_enabled:
+            from .search.acquisition_source_archive import configured_archive
+            capture_archive = configured_archive(CACHE_DIR)
         if indexed:
             from .search.acquisition_scheduler import run_products, TimingLedger
             products = {
@@ -1635,7 +1639,7 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
                     job_id, store, identity_for_position(positions[groups[key][0]]), groups[key],
                     admission, guard, health, parent_deadline, lease_keeper,
                     resumed[key][1] if resumed and key in resumed else initial_frontiers.get(key),
-                    slice_until, attribution=attribution,
+                    slice_until, attribution=attribution, capture_archive=capture_archive,
                 )
                 for key, admission in admissions.items()
             }
@@ -1648,7 +1652,7 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
                         identity_for_position(positions[groups[key][0]]), groups[key], admission,
                         guard, health, parent_deadline, lease_keeper,
                         resumed[key][1] if resumed and key in resumed else initial_frontiers.get(key),
-                        slice_until, attribution=attribution,
+                        slice_until, attribution=attribution, capture_archive=capture_archive,
                     ): key
                     for key, admission in admissions.items()
                 }
@@ -1877,8 +1881,8 @@ def _catalogue_discovery_diagnostic_fields(saved,value):
 
 def _catalogue_product_steps(job_id, store, identity, indices, admission, guard, health,
                              parent_deadline=None, lease_keeper=None, frontier=None,
-                             slice_until=None, *, attribution=None):
-    """Yield bounded operations and checkpoint outcomes, with optional native attribution."""
+                             slice_until=None, *, attribution=None, capture_archive=None):
+    """Yield bounded operations and checkpoint outcomes, including optional private capture receipts."""
     from collections import deque
     from .search.acquisition_scheduler import Operation,SelectCard,OperationParked,advance_substage
     import httpx
@@ -2453,7 +2457,7 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                                 from .search.card_attachments import collect_current
                                 capture_binding = dict(product_id=product_id, host=host, url=url, operation_id=operation)
                                 def capture_independent(browser):
-                                    """Link same-operation input before price work and preserve owned card links."""
+                                    """Link and optionally archive same-operation input before price work."""
                                     from .search.card_link_discovery import receive_sources
                                     def received(record,source):
                                         """Bind discovered links to the current card before exposing them to its frontier."""
@@ -2468,7 +2472,8 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                                             bounded_timeout(0);guard.check();check()
                                             checkpoint(controller.accept_card_links(state['id'],reference))
                                     with receive_sources(received):
-                                        retain = partial(link_input, store, admission, capture_binding, job_id, CACHE_DIR, position)
+                                        retain = partial(link_input, store, admission, capture_binding, job_id,
+                                                         CACHE_DIR, position, archive=capture_archive)
                                         return capture_and_publish(store,producer_identity,position,url,browser=browser,image_store=image_store,capture=partial(collect_current,http_preflight=True,on_retained=retain),acquisition=admission,supplier_host=host,observation_id=operation)
                                 with failure_operation(state['id'],operation):
                                     observation=yield scheduled_operation('card',[host],capture_independent,card_operation=dict(product_id=product_id,host=host,url=url,operation_id=operation),diagnostic_binding=dict(failure_binding,task_id=state['id'],operation_id=operation))
