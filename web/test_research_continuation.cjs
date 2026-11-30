@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+const presentation = fs.readFileSync(path.join(__dirname, 'static', 'research-status.js'), 'utf8');
 const common = fs.readFileSync(path.join(__dirname, 'common.js'), 'utf8');
 const requireOk = common.slice(common.indexOf('async function requireOk'), common.indexOf('let positions ='));
 const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
@@ -13,24 +14,29 @@ const due = () => ({status:'running', awaiting_supplier:true, awaiting_provider:
 const response = (status, body) => ({status, ok:status >= 200 && status < 300,
   statusText:'Conflict', json:async () => body});
 const deferred = () => { let resolve; const promise = new Promise(r => resolve = r); return {promise, resolve}; };
+/** Load the real research view with a controllable clock and a recorded transport. */
 function setup(handler) {
   const nodes = new Map(), calls = [], timers = [];
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, {style:{}, textContent:'', disabled:false, value:'', onclick:null});
     return nodes.get(id);
   };
-  class Clock extends Date { static now() { return NOW; } }
+  let now = NOW;
+  class Clock extends Date {
+    /** Advance only when the scenario simulates a later poll. */
+    static now() { return now; }
+  }
   const context = vm.createContext({Date:Clock, console, positions:[], window:{POS:{}, addEventListener(){}},
-    $:node, engineUrl:() => 'http://engine', renderPositions(){}, applyCatalogueMetadata(){}, wireDrop(){},
+    remoteCommands:()=>false, $:node, engineUrl:() => 'http://engine', renderPositions(){}, applyCatalogueMetadata(){}, wireDrop(){},
     setTimeout:fn => timers.push(fn), fetch:async (url, options) => {
       calls.push({url, options});
       if (!handler) throw new Error('Unexpected request');
       return handler(url, options);
     }});
-  vm.runInContext(requireOk + source, context, {filename:'actual-app.js'});
+  vm.runInContext(presentation + requireOk + source, context, {filename:'actual-app.js'});
   const run = code => vm.runInContext(code, context);
   run(`activeResearchJob = '${ID}'`);
-  return {context, run, nodes, node, calls, timers, render(job = due(), id = ID) {
+  return {context, run, nodes, node, calls, timers, advance: milliseconds => { now += milliseconds; }, render(job = due(), id = ID) {
     context.fixtureJob = job; context.fixtureId = id;
     run('renderResearchContinuation(fixtureId, fixtureJob)');
   }};
@@ -71,6 +77,33 @@ test('polling and its scheduled callbacks remain GET only', async () => {
   assert.equal(h.calls.length, 2);
   assert(h.calls.every(c => !c.options || !c.options.method || c.options.method === 'GET'));
 });
+test('uncertain research polls only the same job until partial files are ready', async () => {
+  const pending = {...due(), status:'error', dispatch_state:'uncertain', recovered_report_status:'pending'};
+  let state = pending;
+  const h = setup(() => response(200, state));
+  await h.run(`pollResearch('${ID}')`);
+  assert.match(h.node('baseSummary').textContent, /Ждём частичные отчёты/);
+  state = {...pending, recovered_report_status:'ready'};
+  await h.timers.shift()();
+  assert.match(h.node('baseSummary').textContent, /XLSX и ZIP доступны/);
+  assert.equal(h.run('activeResearchJob'), '');
+  assert.equal(h.timers.length, 0);
+  assert.deepEqual(h.calls.map(call => [call.url, call.options]), [
+    [`http://engine/research/${ID}`, undefined], [`http://engine/research/${ID}`, undefined],
+  ]);
+});
+
+test('waiting for partial reports ends after the recovery window', async () => {
+  const pending = {...due(), status:'error', dispatch_state:'uncertain', recovered_report_status:'pending'};
+  const h = setup(() => response(200, pending));
+  await h.run(`pollResearch('${ID}')`);
+  h.advance(6 * 60 * 1000);
+  await h.timers.shift()();
+  assert.match(h.node('baseSummary').textContent, /отчёты пока недоступны/);
+  assert.equal(h.run('activeResearchJob'), '');
+  assert.equal(h.timers.length, 0);
+});
+
 test('one explicit JSON POST; duplicate/poll while pending and409 preserve prices and diagnostics', async () => {
   const pending = deferred();
   const h = setup(() => pending.promise);

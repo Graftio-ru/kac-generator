@@ -5,7 +5,7 @@ No automatic resume: a local started/uncertain dispatch ID is never invoked
 again, even after control transport or process restart. Native catalogue/cache
 and manual-approval authority never migrate to the website control.
 """
-import base64,hashlib,json,math,os,re,sqlite3,threading,time
+import base64,hashlib,json,math,os,sqlite3,threading,time
 from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -13,6 +13,7 @@ from urllib.error import URLError
 from urllib.request import Request,urlopen
 from .runner_protocol import canonical,digest,manifest,command,ProtocolError,MAX_JSON,MAX_ARTIFACT,MAX_TOTAL,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import catalogue_admission_stop_valid
+from .runner_saved_reports import saved_candidates as _saved_catalogue_candidates
 class RunnerExecutionError(ValueError):pass
 
 # Global research policy: 27 minutes acquisition + 3 minutes finalization
@@ -44,28 +45,6 @@ def _catalogue_admission_report(snapshot, positions, job):
   return False
  index=stop['position_index']
  return index<len(positions) and positions[index].number==stop['position_number']
-
-
-def _saved_catalogue_candidates(row):
- """Retain one raw quote per bound observation, without qualifying it for an estimate."""
- candidates=[];seen=set()
- for offer in row.get('candidates',[])+row.get('offers',[]):
-  ref=offer.get('catalogue_ref');amount=offer.get('listed_price_with_vat')
-  if (type(ref)is not dict or set(ref)!={'product_id','observation_id'}
-      or ref['product_id']!=row.get('catalogue_product_id')
-      or type(ref['product_id'])is not str or not re.fullmatch('[0-9a-f]{64}',ref['product_id'])
-      or type(ref['observation_id'])is not str or not re.fullmatch('[0-9a-f]{32}',ref['observation_id'])
-      or type(amount)not in (int,float) or not math.isfinite(amount) or amount<=0):
-   continue
-  observation = (ref['product_id'], ref['observation_id'])
-  if observation in seen:
-   continue
-  seen.add(observation)
-  candidates.append(dict(offer,price_with_vat=amount,normalized_price_unit='',
-                         unit_review_required=True,estimator_approval_ref={},estimator_approval={},
-                         screenshot_product='',screenshot_context='',screenshot_requisites='',
-                         context_capture_evidence={}))
- return candidates
 
 
 def _safe_error(error):

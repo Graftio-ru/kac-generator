@@ -60,14 +60,23 @@ class ServiceJournal:
    return since
 
 class PowerSupervisor:
- def __init__(self,control,cloud,journal,*,enabled=False,idle_seconds=180,operation_seconds=20,clock=time.monotonic,wall_clock=time.time):
+ def __init__(self,control,cloud,journal,*,enabled=False,idle_seconds=180,operation_seconds=20,clock=time.monotonic,wall_clock=time.time,recover_reports=None):
+  """Use an optional CONTROL-only report publisher after power handling reaches STOPPED."""
   if type(enabled)is not bool or any(type(v)not in(int,float)or not math.isfinite(v)or v<=0 or v>3600 for v in (idle_seconds,operation_seconds)):raise ServiceRefused('service_bounds_invalid')
   self.control=control;self.cloud=cloud;self.journal=journal;self.enabled=enabled;self.idle_seconds=idle_seconds;self.operation_seconds=min(operation_seconds,30);self.clock=clock;self.wall=wall_clock
+  self.recover_reports=recover_reports
  @staticmethod
  def _settled(action,result):
   target='running'if action=='start'else'stopped'
   return result.pending is False and result.state.value==target and result.code in {'settled','request_already_settled'}
  def tick(self):
+  """Finish power handling first, then recover saved reports with the worker off."""
+  result=self._power_tick()
+  if self.recover_reports is not None and result['state']=='stopped' and not result.get('pending'):
+   if self.cloud.snapshot()['pending'] is None and not self.journal.snapshot()['request']:
+    self.recover_reports(self.control)
+  return result
+ def _power_tick(self):
   """Reconcile power and allow shutdown when all uncertain work is proved drained."""
   if not self.enabled:return {'state':'disabled'}
   deadline=self.clock()+self.operation_seconds
@@ -144,8 +153,10 @@ def service_loop(service,stop,*,poll_seconds=5,max_ticks=None):
 
 
 def control_service(settings,*,source_root=None,opener=None):
+ """Bind the CONTROL power loop and its existing-storage report recovery callback."""
  if not settings.enabled:return PowerSupervisor(None,None,None,enabled=False)
  from .runner_control import RunnerControl
+ from .runner_partial_publication import recover_drained_report
  from .runner_cloud import RunnerCloud
  from .runner_cloud_http import CloudHTTPProvider
  from .runner_protocol import digest
@@ -156,7 +167,7 @@ def control_service(settings,*,source_root=None,opener=None):
  provider=CloudHTTPProvider(vm_id=settings.vm_id,project_id=settings.project_id,availability_zone_id=settings.availability_zone_id,control_vm_id=settings.control_vm_id,key_id=settings.iam_key_id,secret=settings.iam_secret,enabled=True,opener=opener)
  control=RunnerControl(output/'runner_control',digest(components(engine)))
  cloud=RunnerCloud(vm_id=settings.vm_id,provider=provider,journal_path=output/'runner_service/cloud.sqlite3',lifecycle_fence=control.lifecycle_fence,reconcile_lifecycle=control.reconcile_lifecycle,enabled=True)
- return PowerSupervisor(control,cloud,ServiceJournal(output/'runner_service/service.sqlite3'),enabled=True,idle_seconds=settings.idle_seconds,operation_seconds=settings.operation_seconds)
+ return PowerSupervisor(control,cloud,ServiceJournal(output/'runner_service/service.sqlite3'),enabled=True,idle_seconds=settings.idle_seconds,operation_seconds=settings.operation_seconds,recover_reports=recover_drained_report)
 
 
 def runner_service(settings):

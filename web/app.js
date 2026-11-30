@@ -36,8 +36,8 @@ function renderSourceSummary() {
 }
 let sourceUrls = [];
 let activeResearchJob = "";
-/** Poll only the active job, ignore stale responses and display saved candidates without changing price approval. */
-async function pollResearch(jobId) {
+/** Poll only the active job; allow a bounded wait for its saved recovery downloads. */
+async function pollResearch(jobId, recoveryUntil = 0) {
   if (!jobId || jobId !== activeResearchJob) return;
   try {
     const response = await fetch(`${engineUrl()}/research/${jobId}`);
@@ -112,6 +112,14 @@ async function pollResearch(jobId) {
       activeResearchJob = "";
       $("baseSummary").textContent = `Поиск остановлен; непроверенные сайты остаются незавершёнными. ${workText}.`;
     } else if (job.status === "error") {
+      if (job.dispatch_state === "uncertain" && job.recovered_report_status === "pending") {
+        recoveryUntil ||= Date.now() + 6 * 60 * 1000;
+        if (Date.now() < recoveryUntil) {
+          $("baseSummary").textContent = "Поиск прерван. Ждём частичные отчёты из сохранённых данных.";
+          setTimeout(() => pollResearch(jobId, recoveryUntil), 5000);
+          return;
+        }
+      }
       activeResearchJob = "";
       positions.forEach((p) => {
         if (["pending", "running"].includes(p._researchStatus)) {
@@ -120,7 +128,13 @@ async function pollResearch(jobId) {
         }
       });
       renderPositions();
-      $("baseSummary").textContent = `Поиск прерван: ${job.error || "ошибка движка"}. Сохраните черновик и повторите незавершённые позиции.`;
+      if (job.dispatch_state === "uncertain") {
+        const reports = job.recovered_report_status === "ready"
+          ? "Частичные XLSX и ZIP доступны в ссылках." : "Частичные отчёты пока недоступны.";
+        $("baseSummary").textContent = `Поиск прерван: ${job.error || "исход задания неизвестен"}. ${reports}`;
+      } else {
+        $("baseSummary").textContent = `Поиск прерван: ${job.error || "ошибка движка"}. Сохраните черновик и повторите незавершённые позиции.`;
+      }
     } else if ((job.awaiting_provider === true || job.awaiting_supplier === true || job.awaiting_slice === true) && job.status === "running") {
       const reasons = [];
       if (job.awaiting_provider === true) reasons.push(job.awaiting_provider_reason || "поисковый сервис временно недоступен");
@@ -136,7 +150,12 @@ async function pollResearch(jobId) {
   } catch (error) {
     if (jobId !== activeResearchJob) return;
     $("baseSummary").textContent = `Связь с поиском прервана: ${error.message}. Повторяем подключение…`;
-    setTimeout(() => pollResearch(jobId), 5000);
+    if (recoveryUntil && Date.now() >= recoveryUntil) {
+      activeResearchJob = "";
+      $("baseSummary").textContent = "Связь с поиском прервана. Состояние частичных отчётов пока неизвестно.";
+      return;
+    }
+    setTimeout(() => pollResearch(jobId, recoveryUntil), 5000);
   }
 }
 let continuationView = null;

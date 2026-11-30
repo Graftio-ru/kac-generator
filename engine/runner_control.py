@@ -24,6 +24,7 @@ class RunnerControl:
    db.execute("INSERT OR IGNORE INTO lifecycle VALUES(1,'','READY','','',0,'')")
    db.execute('CREATE TABLE IF NOT EXISTS runner_drained_work(job TEXT PRIMARY KEY,fence INTEGER NOT NULL)')
    db.execute('CREATE TABLE IF NOT EXISTS runner_renewals(job TEXT PRIMARY KEY,fence INTEGER NOT NULL,sequence INTEGER NOT NULL)')
+   db.execute("CREATE TABLE IF NOT EXISTS runner_lease_reports(job TEXT PRIMARY KEY,fence INTEGER NOT NULL,sequence INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('ready','unavailable')))")
    db.execute('CREATE TABLE IF NOT EXISTS artifacts(job TEXT,name TEXT,payload TEXT,PRIMARY KEY(job,name))')
    db.execute('CREATE TABLE IF NOT EXISTS approval_recoveries(job TEXT PRIMARY KEY,token TEXT,original_state TEXT,original_outcome TEXT,original_fence INTEGER,original_token TEXT,input_sha TEXT,source_seal TEXT,status TEXT,receipt_sha TEXT)')
  @contextmanager
@@ -230,6 +231,7 @@ class RunnerControl:
    db.execute("UPDATE dispatch SET cancel=1,state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END WHERE id=?",(job,))
   return self.public(job)
  def public(self,job):
+  """Return the frozen execution snapshot and any separately authorized recovery reports."""
   identifier(job)
   with self.tx()as db:
    self._expire(db);row=db.execute('SELECT * FROM dispatch WHERE id=?',(job,)).fetchone()
@@ -240,6 +242,17 @@ class RunnerControl:
    if row['state']in {'queued','claimed'}:snap['status']='pending'
    elif row['state']in {'done','error','cancelled'}:snap['status']=row['state']
    elif row['state']=='uncertain':snap.update(status='error',error_code='runner_execution_uncertain',error='Исполнение не подтверждено; автоматический повтор запрещён')
+   snap.pop('recovered_report_status',None)
+   recovery=db.execute('SELECT status FROM runner_lease_reports WHERE job=? AND fence=? AND sequence=?',
+                       (job,row['fence'],row['sequence'])).fetchone()
+   if recovery:
+    ready=recovery['status']=='ready'
+    snap.update(recovered_report_status=recovery['status'],partial=True,business_complete=False,
+                report_unavailable=not ready)
+   elif (row['state']=='uncertain' and row['outcome']=='runner_lease_lost'
+         and row['source_seal']==self.seal and not row['cancel'] and row['snapshot']
+         and not snap['downloads'] and command(json.loads(row['input']))['kind']=='research'):
+    snap['recovered_report_status']='pending'
    return snap
  def artifact(self,job,sha):
   public=self.public(job);entry=next((e for e in public['downloads']if e['sha256']==sha),None)

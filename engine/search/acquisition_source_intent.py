@@ -24,7 +24,8 @@ PRE_KNOWN_CAPTURE_SOURCE_FILES=PRE_METHOD_SOURCE_FILES+('supplier_methods.py',)
 PRE_XMLRIVER_ADMISSION_SOURCE_FILES=PRE_KNOWN_CAPTURE_SOURCE_FILES+('known_card_runner.py','search/known_capture_intent.py','search/document_context.py')
 PRE_CARD_INPUT_SOURCE_FILES=PRE_XMLRIVER_ADMISSION_SOURCE_FILES+('search/catalogue_xmlriver.py',)
 PRE_CAPTURE_ARCHIVE_SOURCE_FILES=PRE_CARD_INPUT_SOURCE_FILES+('search/acquisition_card_input.py',)
-SOURCE_FILES=PRE_CAPTURE_ARCHIVE_SOURCE_FILES+('search/acquisition_source_archive.py','search/catalogue_storage.py')
+PRE_LEASE_REPORT_SOURCE_FILES=PRE_CAPTURE_ARCHIVE_SOURCE_FILES+('search/acquisition_source_archive.py','search/catalogue_storage.py')
+SOURCE_FILES=PRE_LEASE_REPORT_SOURCE_FILES+('runner_partial_publication.py','runner_saved_reports.py',)
 class IntentInvalid(ValueError):pass
 
 def plain(value):return json.loads(json.dumps(value,sort_keys=True,allow_nan=False))
@@ -53,7 +54,7 @@ def validate(value):
     current_names=SOURCE_FILES if value['version']=='acquisition-source-intent-v7' else names
     for key,names in (('components',names),('legacy_components',LEGACY_FILES)):
         allowed=(set(names),set(current_names)) if key=='components' else (set(names),)
-        if key=='components' and value['version']=='acquisition-source-intent-v7':allowed=allowed+(set(PRE_FACTORY_SOURCE_FILES),set(PRE_PURCHASE_SOURCE_FILES),set(PRE_LITERAL_SOURCE_FILES),set(PRE_ESTIMATOR_SOURCE_FILES),set(PRE_SERVER_SOURCE_FILES),set(PRE_RUNNER_SOURCE_FILES),set(PRE_SERVICE_SOURCE_FILES),set(PRE_METHOD_SOURCE_FILES),set(PRE_KNOWN_CAPTURE_SOURCE_FILES),set(PRE_XMLRIVER_ADMISSION_SOURCE_FILES),set(PRE_CARD_INPUT_SOURCE_FILES),set(PRE_CAPTURE_ARCHIVE_SOURCE_FILES))
+        if key=='components' and value['version']=='acquisition-source-intent-v7':allowed=allowed+(set(PRE_FACTORY_SOURCE_FILES),set(PRE_PURCHASE_SOURCE_FILES),set(PRE_LITERAL_SOURCE_FILES),set(PRE_ESTIMATOR_SOURCE_FILES),set(PRE_SERVER_SOURCE_FILES),set(PRE_RUNNER_SOURCE_FILES),set(PRE_SERVICE_SOURCE_FILES),set(PRE_METHOD_SOURCE_FILES),set(PRE_KNOWN_CAPTURE_SOURCE_FILES),set(PRE_XMLRIVER_ADMISSION_SOURCE_FILES),set(PRE_CARD_INPUT_SOURCE_FILES),set(PRE_CAPTURE_ARCHIVE_SOURCE_FILES),set(PRE_LEASE_REPORT_SOURCE_FILES))
         if type(value[key]) is not dict or set(value[key]) not in allowed:raise IntentInvalid('source_components_invalid')
         for item in value[key].values():hex64(item)
     receipt=value['receipt']
