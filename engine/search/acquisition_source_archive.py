@@ -16,6 +16,7 @@ PREFIX = "catalogue/capture-inputs/v1"
 MAX_MEMBER_BYTES = 4 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 MAX_ATTEMPTS_PER_INVOCATION = 8
+MAX_ATTEMPTS_PER_PRODUCT_SUPPLIER = 2
 STORAGE_BUDGET_SECONDS = 6
 UNAVAILABLE_STATES = frozenset({"pending", "unconfigured", "limit", "incomplete", "no_budget", "unconfirmed"})
 _SOURCE_PATH = re.compile(r"(?:captured_inputs|rendered_cards|http_cards|main_facts)/[a-f0-9]{32}\.json")
@@ -172,18 +173,30 @@ class CaptureSourceArchive:
         self.client = client
         self.bucket = bucket
         self._attempts = 0
+        self._attempts_by_product_supplier: dict[tuple[str, str], int] = {}
         self._lock = Lock()
 
-    def retain(self, job: str, operation: str, reference: dict) -> dict:
-        """Attempt one conditional write and return stored only after a successful reply."""
+    def retain(
+        self, job: str, operation: str, reference: dict, *, product_id: str, supplier_host: str,
+    ) -> dict:
+        """Reserve an attempt for the bound product and canonical supplier before reading files.
+
+        Charge both limits even on an incomplete bundle or lost S3 reply. The
+        caller supplies the product and supplier already checked by the catalogue.
+        Return stored only after the existing conditional write is acknowledged.
+        """
         if self.client is None or not self.bucket:
             return {"status": "unconfigured"}
         if bounded_timeout(STORAGE_BUDGET_SECONDS) < STORAGE_BUDGET_SECONDS:
             return {"status": "no_budget"}
+        scope = (product_id, supplier_host)
         with self._lock:
-            if self._attempts >= MAX_ATTEMPTS_PER_INVOCATION:
+            attempts = self._attempts_by_product_supplier.get(scope, 0)
+            if (self._attempts >= MAX_ATTEMPTS_PER_INVOCATION
+                    or attempts >= MAX_ATTEMPTS_PER_PRODUCT_SUPPLIER):
                 return {"status": "limit"}
             self._attempts += 1
+            self._attempts_by_product_supplier[scope] = attempts + 1
         try:
             key = _object_key(job, operation, reference["record_sha256"])
             capture = _read_member(self.root, reference["ref"], reference["record_sha256"])

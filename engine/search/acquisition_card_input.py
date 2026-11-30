@@ -54,7 +54,7 @@ def _read_input(root, reference, *, durable=False):
 
 
 def link_input(store, acquisition, binding, owner, root, position, snapshot, reference, *, archive=None):
-    """Bind durable same-card bytes and, when enabled, record the private copy's status."""
+    """Journal the same-card input and attach the scoped private copy's status when enabled."""
     bounded_timeout(1)
     retained, facts = _read_input(root, reference, durable=True)
     if (retained.payload != snapshot.payload or retained.card_id != snapshot.card_id
@@ -68,7 +68,8 @@ def link_input(store, acquisition, binding, owner, root, position, snapshot, ref
                               request_sha256=digest(position.model_dump(mode='json')),
                               archive_pending=archive is not None)
     if archive is not None:
-        receipt = archive.retain(owner, binding['operation_id'], reference)
+        receipt = archive.retain(owner, binding['operation_id'], reference,
+                                 product_id=binding['product_id'], supplier_host=binding['host'])
         store.record_card_archive(**binding, reference=reference, acquisition=acquisition,
                                   owner=owner, receipt=receipt)
 

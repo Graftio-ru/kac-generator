@@ -1,11 +1,13 @@
 """Exercise private source retention with native capture and local S3 boundaries."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import time
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,7 @@ from zipfile import ZipFile
 
 from .search.acquisition_source_archive import CaptureSourceArchive, MAX_ATTEMPTS_PER_INVOCATION, valid_receipt
 from .search.card_batch import CardSnapshot
+from .search.product_identity import card_host
 from .search import http_card
 
 
@@ -103,13 +106,18 @@ class CaptureSourceArchiveTests(unittest.TestCase):
             identity_evidence=evidence, purchase_text="", screenshot_context=""))
         return capture, capture.retain(self.cache)
 
+    def retain(self, archive, operation, reference, *, product_id="c" * 64, supplier_host=None):
+        """Reserve one attempt using the same canonical supplier key as acquisition."""
+        return archive.retain(self.job, operation, reference, product_id=product_id,
+                              supplier_host=supplier_host or card_host(reference["url"]))
+
     def test_unpriced_rendered_and_http_roundtrip_without_runner_cache(self):
         """Recover exactly the hashed files from both routes after the cache disappears."""
         for index, rendered in enumerate((False, True)):
             with self.subTest(rendered=rendered):
                 url = f"https://s{index}.test/card"
                 _, reference = self.captured(url, rendered=rendered)
-                receipt = self.archive.retain(self.job, self.operation, reference)
+                receipt = self.retain(self.archive, self.operation, reference)
                 self.assertTrue(valid_receipt(receipt))
                 self.assertEqual(receipt["status"], "stored")
                 cold = CaptureSourceArchive(self.root / "no-runner-files", self.bucket, "fixture")
@@ -131,7 +139,7 @@ class CaptureSourceArchiveTests(unittest.TestCase):
             with self.subTest(lost=lost):
                 bucket = LocalBucket(fail=not lost, lose_ack=lost)
                 archive = CaptureSourceArchive(self.cache, bucket, "fixture")
-                receipt = archive.retain(self.job, self.operation, reference)
+                receipt = self.retain(archive, self.operation, reference)
                 self.assertEqual(receipt, {"status": "unconfirmed"})
                 self.assertEqual((bucket.writes, len(bucket.objects)), (1, int(lost)))
                 with self.assertRaisesRegex(ValueError, "capture_archive_unconfirmed"):
@@ -141,12 +149,12 @@ class CaptureSourceArchiveTests(unittest.TestCase):
     def test_changed_or_foreign_source_never_passes_hash_validation(self):
         """Reject changed local bytes and a modified object with the original receipt."""
         capture, reference = self.captured("https://s0.test/card", rendered=False)
-        self.assertEqual(self.archive.retain(self.job, self.operation, {**reference, "url": "https://other.test/card"}),
-                         {"status": "incomplete"})
-        self.assertEqual(self.archive.retain(self.job, self.operation, {**reference, "record_sha256": "0" * 64}),
-                         {"status": "incomplete"})
+        for changes in ({"url": "https://other.test/card"}, {"record_sha256": "0" * 64}):
+            self.assertEqual(self.retain(self.archive, self.operation, {**reference, **changes},
+                                         supplier_host="s0.test"), {"status": "incomplete"})
         self.assertEqual(self.bucket.writes, 0)
-        receipt = self.archive.retain(self.job, self.operation, reference)
+        self.assertEqual(self.retain(self.archive, self.operation, reference), {"status": "limit"})
+        receipt = self.retain(self.archive, self.operation, reference, product_id="d" * 64)
         key, = self.bucket.objects
         raw = self.bucket.objects[key]
         self.bucket.objects[key] = raw[:-1] + b" "
@@ -155,14 +163,54 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         self.assertEqual(capture.card_id, reference["card_id"])
 
     def test_archive_budget_is_shared_across_cards_even_after_lost_ack(self):
-        """Bound all storage attempts across one invocation, irrespective of their acknowledgement."""
+        """Enforce one shared ceiling across products, including unacknowledged writes."""
         _, reference = self.captured("https://s0.test/card", rendered=False)
         self.bucket.lose_ack = True
         for index in range(MAX_ATTEMPTS_PER_INVOCATION):
-            receipt = self.archive.retain(self.job, f"{index:032x}", reference)
+            receipt = self.retain(self.archive, f"{index:032x}", reference, product_id=f"{index:064x}")
             self.assertEqual(receipt, {"status": "unconfirmed"})
-        self.assertEqual(self.archive.retain(self.job, "e" * 32, reference), {"status": "limit"})
+        ninth = self.retain(self.archive, "e" * 32, reference, product_id="d" * 64)
+        self.assertEqual(ninth, {"status": "limit"})
         self.assertEqual(self.bucket.writes, MAX_ATTEMPTS_PER_INVOCATION)
+
+    def test_supplier_aliases_share_a_position_allowance(self):
+        """Earlier captures from one supplier leave room for another supplier or product."""
+        _, first = self.captured("https://s0.test/first", rendered=False)
+        _, alias = self.captured("https://www.s0.test/second", rendered=False)
+        _, later = self.captured("https://s1.test/card", rendered=False)
+        self.bucket.lose_ack = True
+        self.assertEqual(self.retain(self.archive, "1" * 32, first), {"status": "unconfirmed"})
+        self.assertEqual(self.retain(self.archive, "2" * 32, alias), {"status": "unconfirmed"})
+        for index in range(3, 7):
+            self.assertEqual(self.retain(self.archive, f"{index:032x}", first), {"status": "limit"})
+        self.bucket.lose_ack = False
+        stored = self.retain(self.archive, "7" * 32, later)
+        self.assertEqual(stored["status"], "stored")
+        files = self.archive.read(self.job, "7" * 32, later, stored)
+        self.assertEqual(_hash(files[later["ref"]]), later["record_sha256"])
+        self.assertEqual(self.retain(self.archive, "8" * 32, first, product_id="a" * 64)["status"], "stored")
+        self.assertEqual(self.bucket.writes, 4)
+
+    def test_concurrent_cards_share_both_limits(self):
+        """Contending workers cannot take more than two slots per pair or eight overall."""
+        _, reference = self.captured("https://s0.test/card", rendered=False)
+        contenders = 18
+        start = Barrier(contenders)
+
+        def store_one(index):
+            """Attempt three simultaneous archives per product for the same supplier."""
+            product_id = f"{index // 3:064x}"
+            start.wait(timeout=10)
+            result = self.retain(self.archive, f"{index:032x}", reference, product_id=product_id)
+            return product_id, result["status"]
+
+        with ThreadPoolExecutor(max_workers=contenders) as workers:
+            results = list(workers.map(store_one, range(contenders)))
+        stored = [product for product, status in results if status == "stored"]
+        self.assertEqual(len(stored), 8)
+        self.assertTrue(all(stored.count(product) <= 2 for product in stored))
+        self.assertEqual({status for _, status in results}, {"stored", "limit"})
+        self.assertEqual(len(self.bucket.objects), 8)
 
     def test_short_transport_profile_is_opt_in(self):
         """Reuse bucket configuration and refuse SDK retries for archive writes."""
