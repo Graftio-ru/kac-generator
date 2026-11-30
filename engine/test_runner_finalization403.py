@@ -525,7 +525,7 @@ class RunnerFinalization403Tests(unittest.TestCase):
    original(j)
   def cancel(j,kind,*a,**kw):
    """Make the final ownership heartbeat return remote cancellation."""
-   if kind=='heartbeat':self.control.cancel(job)
+   if kind=='renew':self.control.cancel(job)
    return action(j,kind,*a,**kw)
   with patch.object(self.native,'_run_research_job',side_effect=elapsed),patch.object(client,'action',side_effect=cancel):
    ack = runner.execute(claim,self.seal)

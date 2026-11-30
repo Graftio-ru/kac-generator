@@ -2,7 +2,7 @@
 
 Synthetic source/seller/image fixtures are transparent; no paid transport.
 """
-import base64,hashlib,importlib,json,sqlite3,tempfile,time,unittest
+import asyncio,base64,hashlib,importlib,json,sqlite3,tempfile,threading,time,unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -129,6 +129,52 @@ class RemoteAPI378Tests(unittest.TestCase):
   self.assertEqual(response.json(), {'recorded': True})
   self.assertEqual(store.public(job)['dispatch_state'], 'started')
   self.assertEqual(store.power_demand()['stop_blockers'], 1)
+
+ def test_slow_checkpoint_does_not_block_authenticated_renewal_on_same_asgi_loop(self):
+  """A stalled progress request leaves the same event loop free to renew live ownership."""
+  from httpx import ASGITransport, AsyncClient
+  from .server_auth import _MACHINE
+
+  store = native._runner_store()
+  job = store.enqueue(REQUEST, 'separate_renewal_http_123456', 'fixture')
+  with store.lifecycle_fence('vm-378', 'start', 'test-start') as grant:
+   grant.publish_intent('synthetic-intent')
+   store.reconcile_lifecycle(grant, 'running')
+  claim = store.claim('runner', store.seal)
+  store.begin(job, claim['lease_token'], claim['fence'])
+  body = {'lease_token': claim['lease_token'], 'fence': claim['fence'], 'sequence': 1}
+  route = f'/runner/v1/jobs/{job}'
+  held, release = threading.Event(), threading.Event()
+  checkpoint = RunnerControl.checkpoint
+
+  def slow_checkpoint(control, *args, **kwargs):
+   """Hold the actual checkpoint outside its write transaction, with original machine auth."""
+   self.assertTrue(_MACHINE.get())
+   held.set()
+   self.assertTrue(release.wait(4))
+   return checkpoint(control, *args, **kwargs)
+
+  async def exercise():
+   """Run the real routes concurrently in one event loop."""
+   async with AsyncClient(transport=ASGITransport(app=native.app), base_url='https://estimator.test') as client:
+    denied = await client.post(route+'/renew', json=body, headers=HUMAN)
+    self.assertEqual(denied.status_code, 401)
+    progress = asyncio.create_task(client.post(route+'/checkpoint', headers=BOT, json={
+        **body, 'renew_lease': False, 'public_snapshot': {'job_id': job, 'status': 'running', 'rows': []},
+    }))
+    try:
+     self.assertTrue(await asyncio.to_thread(held.wait, 3))
+     response = await asyncio.wait_for(client.post(route+'/renew', json=body, headers=BOT), 3)
+     self.assertEqual(response.status_code, 200, response.text)
+     self.assertTrue(response.json()['owned'])
+     self.assertFalse(progress.done())
+    finally:
+     release.set()
+     result = await progress
+    self.assertEqual(result.status_code, 200, result.text)
+
+  with patch.object(RunnerControl, 'checkpoint', slow_checkpoint):
+   asyncio.run(exercise())
 
  def test_body_bound_rejects_before_json_parse_and_credential_not_leaked(self):
   response=self.client.post('/research',content=b'{}',headers={**HUMAN,'Content-Length':str(16*1024*1024+1)})

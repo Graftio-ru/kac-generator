@@ -23,6 +23,7 @@ class RunnerControl:
    db.execute('CREATE TABLE IF NOT EXISTS lifecycle(singleton INTEGER PRIMARY KEY CHECK(singleton=1),vm TEXT,phase TEXT,action TEXT,request TEXT,generation INTEGER,intent TEXT)')
    db.execute("INSERT OR IGNORE INTO lifecycle VALUES(1,'','READY','','',0,'')")
    db.execute('CREATE TABLE IF NOT EXISTS runner_drained_work(job TEXT PRIMARY KEY,fence INTEGER NOT NULL)')
+   db.execute('CREATE TABLE IF NOT EXISTS runner_renewals(job TEXT PRIMARY KEY,fence INTEGER NOT NULL,sequence INTEGER NOT NULL)')
    db.execute('CREATE TABLE IF NOT EXISTS artifacts(job TEXT,name TEXT,payload TEXT,PRIMARY KEY(job,name))')
    db.execute('CREATE TABLE IF NOT EXISTS approval_recoveries(job TEXT PRIMARY KEY,token TEXT,original_state TEXT,original_outcome TEXT,original_fence INTEGER,original_token TEXT,input_sha TEXT,source_seal TEXT,status TEXT,receipt_sha TEXT)')
  @contextmanager
@@ -65,8 +66,11 @@ class RunnerControl:
    token=secrets.token_hex(32);fence=row['fence']+1;deadline=self.clock()+int(row['outcome']);lease=min(deadline,self.clock()+self.lease_seconds)
    db.execute("UPDATE dispatch SET state='claimed',runner=?,token=?,fence=?,lease=?,deadline=?,outcome=NULL WHERE id=?",(runner_id,token,fence,lease,deadline,row['id']))
    return dict(job_id=row['id'],lease_token=token,fence=fence,input_sha256=row['request_sha'],request=json.loads(row['input']),deadline=deadline,source_seal=self.seal,actor=row['actor'])
- def _owned(self,db,job,token,fence):
-  identifier(job);self._expire(db);row=db.execute('SELECT * FROM dispatch WHERE id=?',(job,)).fetchone()
+ def _owned(self,db,job,token,fence,*,compact=False):
+  """Check the live fence, optionally avoiding the stored request and snapshot blobs."""
+  identifier(job);self._expire(db)
+  fields='state,token,fence,lease,deadline,cancel,sequence' if compact else '*'
+  row=db.execute(f'SELECT {fields} FROM dispatch WHERE id=?',(job,)).fetchone()
   if not row or type(fence)is not int or fence!=row['fence']or type(token)is not str or not secrets.compare_digest(token,row['token']or'')or row['state']not in {'claimed','started'}:
    db.commit()  # Persist lease expiry even when the rejected operation raises.
    raise DispatchError('runner_fence_lost')
@@ -148,12 +152,28 @@ class RunnerControl:
    if type(sequence)is not int or sequence<=row['sequence']:raise DispatchError('runner_sequence_invalid')
    db.execute('UPDATE dispatch SET sequence=?,lease=? WHERE id=?',(sequence,min(row['deadline'],self.clock()+self.lease_seconds),job))
    return {'cancel_requested':bool(row['cancel']),'deadline':row['deadline'],'owned':True}
- def checkpoint(self,job,token,fence,sequence,snapshot):
-  snap=public_snapshot(snapshot,job)
+ def renew(self,job,token,fence,sequence):
+  """Extend live ownership using a sequence independent of progress publication."""
   with self.tx()as db:
-   row=self._owned(db,job,token,fence)
+   row=self._owned(db,job,token,fence,compact=True)
+   previous=db.execute('SELECT sequence FROM runner_renewals WHERE job=? AND fence=?',(job,fence)).fetchone()
+   if previous is None:
+    request=db.execute('SELECT input FROM dispatch WHERE id=?',(job,)).fetchone()
+    if command(json.loads(request['input']))['kind']!='research':raise DispatchError('runner_renewal_scope_invalid')
+   if row['state']!='started' or type(sequence)is not int or not 1<=sequence<2**63 or (previous and sequence<=previous['sequence']):
+    raise DispatchError('runner_sequence_invalid')
+   db.execute('INSERT OR REPLACE INTO runner_renewals(job,fence,sequence) VALUES(?,?,?)',(job,fence,sequence))
+   db.execute('UPDATE dispatch SET lease=? WHERE id=?',(min(row['deadline'],self.clock()+self.lease_seconds),job))
+   return {'cancel_requested':bool(row['cancel']),'deadline':row['deadline'],'owned':True}
+ def checkpoint(self,job,token,fence,sequence,snapshot,*,renew_lease=True):
+  """Commit an ordered snapshot; only legacy callers renew ownership from this lane."""
+  if type(renew_lease)is not bool:raise DispatchError('runner_checkpoint_mode_invalid')
+  raw=canonical(public_snapshot(snapshot,job)).decode()
+  with self.tx()as db:
+   row=self._owned(db,job,token,fence,compact=True)
    if row['state']!='started'or type(sequence)is not int or sequence<=row['sequence']:raise DispatchError('runner_sequence_invalid')
-   db.execute('UPDATE dispatch SET sequence=?,snapshot=?,lease=? WHERE id=?',(sequence,canonical(snap).decode(),min(row['deadline'],self.clock()+self.lease_seconds),job))
+   lease=min(row['deadline'],self.clock()+self.lease_seconds) if renew_lease else row['lease']
+   db.execute('UPDATE dispatch SET sequence=?,snapshot=?,lease=? WHERE id=?',(sequence,raw,lease,job))
    return {'persisted':True,'cancel_requested':bool(row['cancel'])}
  def put_artifact(self,job,token,fence,entry,raw):
   manifest([entry])

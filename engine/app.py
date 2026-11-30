@@ -34,6 +34,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 import threading
 from datetime import date
@@ -3842,23 +3843,25 @@ def create_research(req: ResearchCreateRequest, request: Request) -> dict:
 
 
 async def _runner_body(request):
+    """Read bounded machine JSON without blocking renewal on a large parse."""
     from .server_auth import _MACHINE
-    from .runner_protocol import MAX_JSON,ProtocolError
+    from .runner_protocol import MAX_JSON
     if not _remote_control()or not _MACHINE.get():raise HTTPException(403,'runner_machine_required')
-    raw=b''
+    raw=bytearray()
     async for part in request.stream():
         if len(raw)+len(part)>MAX_JSON:raise HTTPException(413,'runner_json_too_large')
-        raw+=part
+        raw.extend(part)
     try:
-        value=json.loads(raw)
+        value=await run_in_threadpool(json.loads,raw)
         if type(value)is not dict:raise ValueError()
         return value
     except(ValueError,UnicodeError):raise HTTPException(422,'runner_json_invalid')from None
 
-def _runner_call(method,*args):
+def _runner_call(method,*args,**kwargs):
+    """Call the authenticated CONTROL store and translate its typed refusals to HTTP 409."""
     from .runner_control import DispatchError
     from .runner_protocol import ProtocolError
-    try:return method() if callable(method) else getattr(_runner_store(),method)(*args)
+    try:return method() if callable(method) else getattr(_runner_store(),method)(*args,**kwargs)
     except(DispatchError,ProtocolError)as error:raise HTTPException(409,str(error))from None
 
 @app.get('/runner/v1/jobs/{job_id}/inputs/{sha}')
@@ -3895,7 +3898,7 @@ async def runner_approval_recovery(request:Request):
 
 @app.post('/runner/v1/jobs/{job_id}/{action}')
 async def runner_job_action(job_id:str,action:str,request:Request):
-    """Route authenticated runner operations, including power-only drain proof."""
+    """Route machine operations, offloading progress and live ownership RPCs."""
     body=await _runner_body(request);base=(job_id,body.get('lease_token'),body.get('fence'))
     if action=='supplier-methods':return _runner_call('supplier_methods',*base,body.get('report'))
     if action=='begin':return _runner_call('begin',*base)
@@ -3903,14 +3906,18 @@ async def runner_job_action(job_id:str,action:str,request:Request):
     if action=='receipt-authority':return _runner_call('approval_recovery_authority',job_id,body.get('recovery_token'))
     if action=='receipt-complete':return _runner_call('approval_recovery_complete',job_id,body.get('recovery_token'),body.get('public_snapshot'),body.get('receipt_sha256'))
     if action=='receipt-missing':return _runner_call('approval_recovery_missing',job_id,body.get('recovery_token'))
-    if action=='heartbeat':return _runner_call('heartbeat',*base,body.get('sequence'))
+    if action=='heartbeat':return await run_in_threadpool(_runner_call,'heartbeat',*base,body.get('sequence'))
+    if action=='renew':return await run_in_threadpool(_runner_call,'renew',*base,body.get('sequence'))
     if action=='work-drained':return _runner_call('record_drained_work',*base)
-    if action=='checkpoint':return _runner_call('checkpoint',*base,body.get('sequence'),body.get('public_snapshot'))
-    if action=='complete':return _runner_call('complete',*base,body.get('manifest'),body.get('public_snapshot'),body.get('outcome'))
+    if action=='checkpoint':
+        return await run_in_threadpool(_runner_call,'checkpoint',*base,body.get('sequence'),
+                                       body.get('public_snapshot'),renew_lease=body.get('renew_lease',True))
+    if action=='complete':return await run_in_threadpool(_runner_call,'complete',*base,body.get('manifest'),body.get('public_snapshot'),body.get('outcome'))
     raise HTTPException(404,'runner_action_unknown')
 
 @app.put('/runner/v1/jobs/{job_id}/artifacts/{sha}')
 async def runner_artifact_upload(job_id:str,sha:str,request:Request):
+    """Stream a bounded artifact and persist it off the ASGI event loop."""
     from .server_auth import _MACHINE
     from .runner_protocol import MAX_ARTIFACT
     if not _remote_control()or not _MACHINE.get():raise HTTPException(403,'runner_machine_required')
@@ -3924,7 +3931,7 @@ async def runner_artifact_upload(job_id:str,sha:str,request:Request):
         chunks.append(part)
     try:fence=int(request.headers.get('X-Runner-Fence',''))
     except ValueError:raise HTTPException(422,'runner_fence_invalid')from None
-    _runner_call('put_artifact',job_id,request.headers.get('X-Runner-Lease'),fence,entry,b''.join(chunks))
+    await run_in_threadpool(_runner_call,'put_artifact',job_id,request.headers.get('X-Runner-Lease'),fence,entry,b''.join(chunks))
     return {'persisted':True}
 
 @app.get('/runner-results/{job_id}/{sha}')

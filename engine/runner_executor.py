@@ -6,8 +6,10 @@ again, even after control transport or process restart. Native catalogue/cache
 and manual-approval authority never migrate to the website control.
 """
 import base64,hashlib,json,math,os,re,sqlite3,threading,time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.error import URLError
 from urllib.request import Request,urlopen
 from .runner_protocol import canonical,digest,manifest,command,ProtocolError,MAX_JSON,MAX_ARTIFACT,MAX_TOTAL,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import catalogue_admission_stop_valid
@@ -112,7 +114,7 @@ class DirectControl:
  def claim(self,runner_id,seal):return self.control.claim(runner_id,seal)
  def recovery_claim(self,seal):return self.control.approval_recovery_claim(seal)
  def action(self,job,action,token,fence,**fields):
-  """Mirror the authenticated dispatcher against the real local store in tests."""
+  """Dispatch in-process with the same separate renewal and progress modes as HTTP."""
   if action=='work-drained':return self.control.record_drained_work(job,token,fence)
   if action=='supplier-methods':return self.control.supplier_methods(job,token,fence,fields.get('report'))
   if action=='begin':return self.control.begin(job,token,fence)
@@ -121,7 +123,8 @@ class DirectControl:
   if action=='receipt-complete':return self.control.approval_recovery_complete(job,fields['recovery_token'],fields['public_snapshot'],fields['receipt_sha256'])
   if action=='receipt-missing':return self.control.approval_recovery_missing(job,fields['recovery_token'])
   if action=='heartbeat':return self.control.heartbeat(job,token,fence,fields['sequence'])
-  if action=='checkpoint':return self.control.checkpoint(job,token,fence,fields['sequence'],fields['public_snapshot'])
+  if action=='renew':return self.control.renew(job,token,fence,fields['sequence'])
+  if action=='checkpoint':return self.control.checkpoint(job,token,fence,fields['sequence'],fields['public_snapshot'],renew_lease=fields.get('renew_lease',True))
   if action=='complete':return self.control.complete(job,token,fence,fields['manifest'],fields['public_snapshot'],fields['outcome'])
   raise RunnerExecutionError('runner_action_unknown')
  def put_artifact(self,*args):return self.control.put_artifact(*args)
@@ -198,11 +201,13 @@ class NativeResearchRunner:
   with sqlite3.connect(self.path)as db:
    try:db.execute("INSERT INTO executions VALUES(?,?,'begin_pending',?,NULL)",(job,claim['input_sha256'],job))
    except sqlite3.IntegrityError:raise RunnerExecutionError('runner_execution_already_attempted')from None
-  lost=threading.Event();stop=threading.Event();sequence=[0];worker=None
+  lost=threading.Event();stop=threading.Event();worker=None;publisher=None
+  renewal_sequence=0;checkpoint_sequence=0
   reserve_stop=threading.Event();external_cancel=threading.Event();finalization_phase='native_start'
   native_snapshot_persisted = False
   execution_uncertain = False
   checkpoint_lock = threading.Lock()
+  progress_stop = threading.Event()
   frozen_partial_snapshot = None
   work_deadline=claim['deadline']-RESEARCH_FINALIZATION_SECONDS
   first_control_failure=[None];failure_lock=threading.Lock()
@@ -228,10 +233,28 @@ class NativeResearchRunner:
     if job in native.RESEARCH_JOBS:native.RESEARCH_JOBS[job]['cancel_requested']=True
     return True
    return False
-  def stop_heartbeat():
+  def stop_background():
+   """Drain progress first, keeping renewals active until progress has stopped."""
+   progress_stop.set()
+   if publisher:publisher.join(timeout=12)
+   if publisher and publisher.is_alive():raise RunnerExecutionError('runner_control_not_drained')
    stop.set()
    if worker:worker.join(timeout=12)
    if worker and worker.is_alive():raise RunnerExecutionError('runner_control_not_drained')
+  def renew():
+   """Use independent renewal for research and the existing heartbeat for card commands."""
+   nonlocal renewal_sequence,checkpoint_sequence
+   if known_cards:
+    checkpoint_sequence+=1
+    return self.client.action(job,'heartbeat',token,fence,sequence=checkpoint_sequence)
+   renewal_sequence+=1
+   return self.client.action(job,'renew',token,fence,sequence=renewal_sequence)
+  def publish(snapshot):
+   """Publish a new ordered checkpoint without granting more execution time."""
+   nonlocal checkpoint_sequence
+   checkpoint_sequence+=1
+   return self.client.action(job,'checkpoint',token,fence,sequence=checkpoint_sequence,
+                             public_snapshot=snapshot,renew_lease=known_cards)
   def validate_terminal_proof(proof):
    if (type(proof)is not dict or set(proof)!={'owned','cancel_requested','deadline'}or proof['owned']is not True
        or type(proof['cancel_requested'])is not bool or type(proof['deadline'])not in(int,float)
@@ -243,11 +266,10 @@ class NativeResearchRunner:
    # Only already-drained, durably read failed/cancelled native work qualifies.
    # No replay, lease revival, successful DONE salvage or report fabrication.
    if type(snapshot)is not dict or snapshot.get('job_id')!=job or snapshot.get('status')not in {'error','cancelled'}:raise RunnerExecutionError('runner_native_unsettled')
-   stop_heartbeat()
+   stop_background()
    if self.clock()>=claim['deadline']:raise RunnerExecutionError('runner_lease_lost')
    if proof is None:
-    sequence[0]+=1
-    try:proof=self.client.action(job,'heartbeat',token,fence,sequence=sequence[0])
+    try:proof=renew()
     except Exception as error:control_failure('terminal_ownership',error);raise
    validate_terminal_proof(proof)
    failed=dict(snapshot,business_complete=False,report_unavailable=True,runner_terminal_ownership_confirmed=True,runner_acquisition_interrupted=lost.is_set())
@@ -272,59 +294,71 @@ class NativeResearchRunner:
     reserve_stop.set();native.RESEARCH_JOBS[job]['cancel_requested']=True
     return True
    return False
+  def stop_on_control_loss():
+   """Latch an unsafe control state before permitting native work to continue."""
+   lost.set()
+   if job in native.RESEARCH_JOBS:native.RESEARCH_JOBS[job]['cancel_requested']=True
+
+  def checkpoint_once(stage):
+   """Read and publish one snapshot while the caller owns the publication lock."""
+   if progress_stop.is_set() or ownership_lost():return
+   stage[0]='snapshot_read'
+   snapshot=frozen_partial_snapshot if frozen_partial_snapshot is not None else native._research_store().public(job)
+   if progress_stop.is_set() or ownership_lost():return
+   stage[0]='checkpoint_rpc'
+   saved=publish(snapshot)
+   if type(saved)is not dict or saved.get('persisted')is not True:
+    raise RunnerExecutionError('runner_result_unacknowledged')
+
   def heartbeat():
-   """Renew the lease with serialized checkpoints until control is unavailable.
-
-   Once timer finalization freezes a snapshot, keep renewing with its rows and
-   reason. Any failed control exchange latches ownership loss for the caller.
-   Record monotonic offsets at the local action boundaries. An RPC start marks
-   entry to the client, which may still serialize or connect before sending.
-   """
-   origin = time.monotonic()
-   origin_wall = self.clock()
-   previous_cycle = None
-
-   def elapsed_ms():
-    """Return milliseconds since this heartbeat thread started."""
-    return int((time.monotonic() - origin) * 1000)
-
-   while True:
-    wait_started = elapsed_ms()
-    if stop.wait(self.heartbeat_seconds):
-     return
-    cycle = dict(due_ms=wait_started + int(self.heartbeat_seconds * 1000), woke_ms=elapsed_ms())
-    stage='heartbeat_rpc'
+   """Renew research on monotonic time; preserve the legacy card-command cadence."""
+   origin=time.monotonic()
+   origin_wall=self.clock()
+   due=origin+self.heartbeat_seconds
+   previous=None
+   while not stop.wait(max(0,due-time.monotonic())):
+    woke=time.monotonic()
+    cycle=dict(due_ms=int((due-origin)*1000),woke_ms=int((woke-origin)*1000))
+    stage=['heartbeat_rpc']
     try:
-     with checkpoint_lock:
-      sequence[0]+=1
-      cycle['heartbeat_sequence'] = sequence[0]
-      cycle['heartbeat_started_ms'] = elapsed_ms()
-      control=self.client.action(job,'heartbeat',token,fence,sequence=sequence[0])
-      cycle['heartbeat_returned_ms'] = elapsed_ms()
+     with checkpoint_lock if known_cards else nullcontext():
+      started=time.monotonic()
+      cycle.update(heartbeat_sequence=(checkpoint_sequence if known_cards else renewal_sequence)+1,
+                   heartbeat_started_ms=int((started-origin)*1000))
+      control=renew()
+      cycle['heartbeat_returned_ms']=int((time.monotonic()-origin)*1000)
+      validate_terminal_proof(control)
       if control['cancel_requested']:
-       external_cancel.set();native.RESEARCH_JOBS[job]['cancel_requested']=True
-      if self.clock()>=claim['deadline']:
-       lost.set();native.RESEARCH_JOBS[job]['cancel_requested']=True
+       external_cancel.set()
+       native.RESEARCH_JOBS[job]['cancel_requested']=True
       elif self.clock()>=work_deadline:
-       reserve_stop.set();native.RESEARCH_JOBS[job]['cancel_requested']=True
-      stage='snapshot_read'
-      cycle['snapshot_started_ms'] = elapsed_ms()
-      snapshot = frozen_partial_snapshot if frozen_partial_snapshot is not None else native._research_store().public(job)
-      cycle['snapshot_returned_ms'] = elapsed_ms()
-      stage='checkpoint_rpc'
-      sequence[0]+=1
-      cycle['checkpoint_sequence'] = sequence[0]
-      cycle['checkpoint_started_ms'] = elapsed_ms()
-      self.client.action(job,'checkpoint',token,fence,sequence=sequence[0],public_snapshot=snapshot)
-      cycle['checkpoint_returned_ms'] = elapsed_ms()
+       reserve_stop.set()
+       native.RESEARCH_JOBS[job]['cancel_requested']=True
+      if known_cards:checkpoint_once(stage)
     except Exception as error:
-     lost.set()
-     if job in native.RESEARCH_JOBS:native.RESEARCH_JOBS[job]['cancel_requested']=True
-     cycle['failed_ms'] = elapsed_ms()
-     control_failure(stage,error,heartbeat_timing=dict(
-      fence=fence, origin_wall=origin_wall, previous=previous_cycle, failed=cycle))
+     stop_on_control_loss()
+     cycle['failed_ms']=int((time.monotonic()-origin)*1000)
+     control_failure(stage[0],error,heartbeat_timing=dict(
+      fence=fence,origin_wall=origin_wall,previous=previous,failed=cycle))
      return
-    previous_cycle = cycle
+    previous=cycle
+    returned=time.monotonic()
+    due=returned+self.heartbeat_seconds if known_cards else max(due+self.heartbeat_seconds,returned)
+
+  def checkpoints():
+   """Keep a timed-out intermediate save from causing lease loss or being replayed."""
+   while not progress_stop.wait(self.heartbeat_seconds):
+    stage=['snapshot_read']
+    try:
+     with checkpoint_lock:checkpoint_once(stage)
+    except Exception as error:
+     # A timeout may hide the outcome of one checkpoint. Keep renewing but
+     # stop background saves; any terminal checkpoint uses its own sequence.
+     timeout = isinstance(error,TimeoutError) or (
+      isinstance(error,URLError) and isinstance(error.reason,TimeoutError))
+     if stage[0]!='checkpoint_rpc' or not timeout:stop_on_control_loss()
+     control_failure(stage[0],error)
+     return
   try:
    # Refuse inadequate native time; no new work is admitted into the reserve.
    if work_deadline-self.clock()<RESEARCH_MIN_WORK_SECONDS:raise RunnerExecutionError('runner_finalization_budget_insufficient')
@@ -332,7 +366,11 @@ class NativeResearchRunner:
    self.client.action(job,'begin',token,fence);self._state(job,'started')
    acquisition_mode = 'missing_data' if known_cards else request['acquisition_mode']
    native._start_research_job(positions, acquisition_mode=acquisition_mode, _runner_job_id=job)
-   worker=threading.Thread(target=heartbeat,daemon=True);worker.start()
+   worker=threading.Thread(target=heartbeat,daemon=True)
+   worker.start()
+   if not known_cards:
+    publisher=threading.Thread(target=checkpoints,daemon=True)
+    publisher.start()
    deadline=time.monotonic()+max(0,work_deadline-self.clock())
    with research_session(deadline=deadline,cancelled=native_check):
     if native_check():raise RunnerExecutionError('runner_lease_lost')
@@ -361,14 +399,13 @@ class NativeResearchRunner:
     # Joining the heartbeat precedes one fresh same-fence terminal proof. Local
     # cancellation is checked on both sides of that RPC; unknown ACK is not retried.
     finalization_phase = 'terminal_ownership'
-    stop_heartbeat()
+    stop_background()
     if ownership_lost():
      raise RunnerExecutionError('runner_lease_lost')
     if check():
      raise RunnerExecutionError('runner_cancelled')
-    sequence[0] += 1
     try:
-     proof = self.client.action(job, 'heartbeat', token, fence, sequence=sequence[0])
+     proof = renew()
     except Exception as error:
      control_failure('terminal_ownership', error)
      raise
@@ -430,10 +467,8 @@ class NativeResearchRunner:
     with checkpoint_lock:
      if ownership_lost():
       raise RunnerExecutionError('runner_lease_lost')
-     sequence[0] += 1
      try:
-      saved = self.client.action(job, 'checkpoint', token, fence,
-                                 sequence=sequence[0], public_snapshot=snapshot)
+      saved = publish(snapshot)
      except Exception as error:
       control_failure('checkpoint_rpc', error)
       raise
@@ -516,10 +551,9 @@ class NativeResearchRunner:
     if ownership_lost():raise RunnerExecutionError('runner_lease_lost')
     self.client.put_artifact(job,token,fence,entry,raw)
    finalization_phase='terminal_ownership'
-   stop_heartbeat()
+   stop_background()
    if ownership_lost():raise RunnerExecutionError('runner_lease_lost')
-   sequence[0]+=1
-   try:control=self.client.action(job,'heartbeat',token,fence,sequence=sequence[0])
+   try:control=renew()
    except Exception as error:control_failure('terminal_ownership',error);raise
    validate_terminal_proof(control)
    if control['cancel_requested']:
@@ -546,9 +580,12 @@ class NativeResearchRunner:
    if job in native.RESEARCH_JOBS:native.RESEARCH_JOBS[job]['cancel_requested']=True
    raise
   finally:
+   progress_stop.set()
    stop.set()
+   if publisher:publisher.join(timeout=12)
    if worker:worker.join(timeout=12)
    if (not known_cards and native_snapshot_persisted and execution_uncertain
+       and publisher is not None and not publisher.is_alive()
        and worker is not None and not worker.is_alive()):
     # This call runs only after native/report code unwound and the heartbeat
     # exited. A transport failure leaves power in its existing guarded state.
