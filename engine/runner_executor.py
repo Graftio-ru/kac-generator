@@ -78,6 +78,12 @@ class HTTPControl:
  def recovery_claim(self,seal):return self._request('approval-recovery',{'source_seal':seal})
  def action(self,job,action,token,fence,**fields):return self._request(f'jobs/{job}/{action}',dict(lease_token=token,fence=fence,**fields))
  def put_artifact(self,job,token,fence,entry,raw):return self._request(f'jobs/{job}/artifacts/{entry["sha256"]}',raw=raw,headers={'X-Runner-Lease':token,'X-Runner-Fence':str(fence),'X-Artifact':canonical(entry).decode()},method='PUT')
+ def put_capture_source(self, job, token, fence, operation, reference, raw):
+  """Hand off the bounded original bytes on their own machine-authenticated request."""
+  return self._request(f'jobs/{job}/capture-sources/{operation}', raw=raw, method='PUT',
+                       headers={'X-Runner-Lease':token,'X-Runner-Fence':str(fence),
+                                'X-Capture-Reference':json.dumps(reference, ensure_ascii=True, separators=(',', ':')),
+                                'X-Capture-SHA256':hashlib.sha256(raw).hexdigest()})
  def get_input(self,job,token,fence,entry):
   from urllib.request import build_opener,HTTPRedirectHandler,ProxyHandler
   class NoRedirect(HTTPRedirectHandler):
@@ -185,6 +191,7 @@ class NativeResearchRunner:
   reserve_stop=threading.Event();external_cancel=threading.Event();finalization_phase='native_start'
   native_snapshot_persisted = False
   execution_uncertain = False
+  archive_transfer = None
   checkpoint_lock = threading.Lock()
   progress_stop = threading.Event()
   frozen_partial_snapshot = None
@@ -368,7 +375,13 @@ class NativeResearchRunner:
      else:
       native._run_known_cards_job(job, request['targets'], extract=request['extract'])
     else:
-     native._run_research_job(job)  # Actual current native calculation entry.
+     from .config import settings
+     from .runner_capture_transfer import RunnerCaptureTransfer
+     from .search.acquisition_source_archive import archive_control_session
+     if settings.s3_capture_source_archive_enabled and settings.s3_capture_source_archive_via_control:
+      archive_transfer = RunnerCaptureTransfer(self.client, job, token, fence)
+     with archive_control_session(archive_transfer):
+      native._run_research_job(job)  # Actual current native calculation entry.
    finalization_phase='freeze_snapshot'
    try:snapshot=native._research_store().public(job)
    except Exception as error:control_failure('snapshot_read',error);raise
@@ -559,6 +572,8 @@ class NativeResearchRunner:
    if job in native.RESEARCH_JOBS:native.RESEARCH_JOBS[job]['cancel_requested']=True
    raise
   finally:
+   if archive_transfer is not None:
+    archive_transfer.close()
    progress_stop.set()
    stop.set()
    if publisher:publisher.join(timeout=12)

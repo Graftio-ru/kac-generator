@@ -26,7 +26,7 @@ import time
 import uuid
 from io import BytesIO
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -51,7 +51,47 @@ from .pipeline import JobInputs, JobState, run_pipeline_async
 from .schemas import (BuildRequest, OfferIn, ParseResponse, PositionIn,
                       ResearchReportRequest)
 
-app = FastAPI(title="КАЦ-генератор (локальный движок)")
+@asynccontextmanager
+async def _app_lifespan(application: FastAPI):
+    """Resume optional CONTROL archive uploads independently of runner lifetime."""
+    worker = None
+    stop = threading.Event()
+    application.state.capture_spool = None
+    if _remote_control() and settings.s3_capture_source_archive_via_control:
+        try:
+            worker = await run_in_threadpool(_start_capture_spool, application, stop)
+        except (OSError, sqlite3.OperationalError):
+            # The optional handoff does not own service readiness or reports.
+            application.state.capture_spool = None
+    try:
+        yield
+    finally:
+        application.state.capture_spool = None
+        stop.set()
+        if worker is not None:
+            await run_in_threadpool(worker.join, 12)
+
+
+def _start_capture_spool(application: FastAPI, stop: threading.Event) -> threading.Thread | None:
+    """Start the single archive worker only with confirmed local spool and explicit writer settings."""
+    from .runner_capture_transfer import ControlCaptureSpool, work_capture_spool
+    from .search.acquisition_source_archive import configured_archive_writer
+
+    writer = configured_archive_writer(CACHE_DIR)
+    if writer.client is None or not writer.bucket:
+        return None
+    store = _runner_store()
+    spool = ControlCaptureSpool(store.root / "capture-spool")
+    spool.recover(store)
+    worker = threading.Thread(target=work_capture_spool,
+                              args=(spool, store, writer.client, writer.bucket, stop),
+                              name="control-capture-archive", daemon=True)
+    worker.start()
+    application.state.capture_spool = spool
+    return worker
+
+
+app = FastAPI(title="КАЦ-генератор (локальный движок)", lifespan=_app_lifespan)
 from .server_auth import ServerAuthMiddleware,policy_from_settings
 _SERVER_POLICY=policy_from_settings(settings)
 if _SERVER_POLICY.mode=='local':
@@ -3914,6 +3954,65 @@ async def runner_job_action(job_id:str,action:str,request:Request):
                                        body.get('public_snapshot'),renew_lease=body.get('renew_lease',True))
     if action=='complete':return await run_in_threadpool(_runner_call,'complete',*base,body.get('manifest'),body.get('public_snapshot'),body.get('outcome'))
     raise HTTPException(404,'runner_action_unknown')
+
+@app.put('/runner/v1/jobs/{job_id}/capture-sources/{operation}')
+async def runner_capture_upload(job_id: str, operation: str, request: Request):
+    """Accept private source bytes only from the active machine lease, off the ASGI loop."""
+    from .server_auth import _MACHINE
+    from .search.acquisition_source_archive import MAX_ARCHIVE_BYTES, _digest
+    if not _remote_control() or not _MACHINE.get():
+        raise HTTPException(403, 'runner_machine_required')
+    spool = getattr(request.app.state, 'capture_spool', None)
+    if spool is None:
+        raise HTTPException(503, 'runner_capture_archive_unavailable')
+    try:
+        reference = json.loads(request.headers.get('X-Capture-Reference', ''))
+        checksum = request.headers.get('X-Capture-SHA256')
+        fence = int(request.headers.get('X-Runner-Fence', ''))
+        if type(reference) is not dict or not _digest(checksum):
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(422, 'runner_capture_invalid') from None
+    if not spool.staging.acquire(blocking=False):
+        raise HTTPException(429, 'runner_capture_archive_busy')
+    try:
+        store = await run_in_threadpool(_runner_store)
+        token = request.headers.get('X-Runner-Lease')
+        await run_in_threadpool(_runner_call, lambda: store.check_capture_source_owner(job_id, token, fence))
+        raw = bytearray()
+        async for part in request.stream():
+            if len(raw) + len(part) > MAX_ARCHIVE_BYTES:
+                raise HTTPException(413, 'runner_capture_too_large')
+            raw.extend(part)
+        args = (store, job_id, token, fence, operation, reference, checksum, bytes(raw))
+        try:
+            return await run_in_threadpool(_runner_call, lambda: spool.accept(*args))
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(422, 'runner_capture_invalid') from None
+        except (OSError, sqlite3.OperationalError):
+            raise HTTPException(503, 'runner_capture_archive_unavailable') from None
+    finally:
+        spool.staging.release()
+
+
+@app.get('/runner/v1/jobs/{job_id}/capture-sources/{operation}')
+def runner_capture_status(job_id: str, operation: str):
+    """Read durable CONTROL receipt metadata after the runner has stopped."""
+    from .server_auth import _MACHINE
+    if not _remote_control() or not _MACHINE.get():
+        raise HTTPException(403, 'runner_machine_required')
+    return _runner_call('capture_source_status', job_id, operation)
+
+
+@app.get('/research/{job_id}/capture-sources/{operation}')
+def research_capture_archive_status(job_id: str, operation: str):
+    """Let an authenticated operator inspect one hash-bound handoff without waking the runner."""
+    from .server_auth import approval_actor
+    if not _remote_control():
+        raise HTTPException(409, 'remote_execution_required')
+    approval_actor()
+    return _runner_call('capture_source_status', job_id, operation)
+
 
 @app.put('/runner/v1/jobs/{job_id}/artifacts/{sha}')
 async def runner_artifact_upload(job_id:str,sha:str,request:Request):

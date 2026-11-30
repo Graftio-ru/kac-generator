@@ -1,5 +1,7 @@
 """Private, bounded S3 copies of evidence already captured by the ordinary runner."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import base64
 import hashlib
 import json
@@ -18,12 +20,32 @@ MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 MAX_ATTEMPTS_PER_INVOCATION = 8
 MAX_ATTEMPTS_PER_PRODUCT_SUPPLIER = 2
 STORAGE_BUDGET_SECONDS = 6
-UNAVAILABLE_STATES = frozenset({"pending", "unconfigured", "limit", "incomplete", "no_budget", "unconfirmed"})
+UNAVAILABLE_STATES = frozenset({"pending", "unconfigured", "limit", "incomplete", "no_budget", "unconfirmed", "transfer_unconfirmed"})
+_remote_archive = ContextVar("capture_archive_control", default=None)
 _SOURCE_PATH = re.compile(r"(?:captured_inputs|rendered_cards|http_cards|main_facts)/[a-f0-9]{32}\.json")
 
 
+@contextmanager
+def archive_control_session(transfer):
+    """Bind the job's asynchronous handoff to native acquisition workers."""
+    token = _remote_archive.set(transfer)
+    try:
+        yield
+    finally:
+        _remote_archive.reset(token)
+
+
 def configured_archive(root: Path):
-    """Use the existing bucket and short S3 transport when the runner opts in."""
+    """Route new captures to CONTROL when enabled, otherwise keep the legacy S3 writer."""
+    from ..config import settings
+    if settings.s3_capture_source_archive_via_control:
+        return CaptureSourceArchive(root, None, "", transfer=_remote_archive.get())
+
+    return configured_archive_writer(root)
+
+
+def configured_archive_writer(root: Path):
+    """Use the explicit S3 writer credentials on whichever service owns publication."""
     from .catalogue_storage import ScreenshotStorageConfigurationError, create_image_store
 
     try:
@@ -167,11 +189,12 @@ def _validate_dependency(data: bytes, hashes: tuple[str, str | None], reference:
 class CaptureSourceArchive:
     """Store a bounded set of verified capture files per acquisition invocation."""
 
-    def __init__(self, root: Path, client, bucket: str):
+    def __init__(self, root: Path, client, bucket: str, *, transfer=None):
         """Share one budget across the job's acquisition workers."""
         self.root = root.resolve()
         self.client = client
         self.bucket = bucket
+        self.transfer = transfer
         self._attempts = 0
         self._attempts_by_product_supplier: dict[tuple[str, str], int] = {}
         self._lock = Lock()
@@ -179,24 +202,27 @@ class CaptureSourceArchive:
     def retain(
         self, job: str, operation: str, reference: dict, *, product_id: str, supplier_host: str,
     ) -> dict:
-        """Reserve an attempt for the bound product and canonical supplier before reading files.
+        """Package validated source bytes for the configured archive transport.
 
-        Charge both limits even on an incomplete bundle or lost S3 reply. The
-        caller supplies the product and supplier already checked by the catalogue.
-        Return stored only after the existing conditional write is acknowledged.
+        A CONTROL transfer only acknowledges admission to the runner-local send
+        queue here. Legacy writes charge both attempt ceilings before preparation
+        and return stored only after an acknowledged conditional S3 write.
         """
-        if self.client is None or not self.bucket:
-            return {"status": "unconfigured"}
-        if bounded_timeout(STORAGE_BUDGET_SECONDS) < STORAGE_BUDGET_SECONDS:
-            return {"status": "no_budget"}
-        scope = (product_id, supplier_host)
-        with self._lock:
-            attempts = self._attempts_by_product_supplier.get(scope, 0)
-            if (self._attempts >= MAX_ATTEMPTS_PER_INVOCATION
-                    or attempts >= MAX_ATTEMPTS_PER_PRODUCT_SUPPLIER):
-                return {"status": "limit"}
-            self._attempts += 1
-            self._attempts_by_product_supplier[scope] = attempts + 1
+        if self.transfer is None:
+            if self.client is None or not self.bucket:
+                return {"status": "unconfigured"}
+            if bounded_timeout(STORAGE_BUDGET_SECONDS) < STORAGE_BUDGET_SECONDS:
+                return {"status": "no_budget"}
+            scope = (product_id, supplier_host)
+            with self._lock:
+                attempts = self._attempts_by_product_supplier.get(scope, 0)
+                if (self._attempts >= MAX_ATTEMPTS_PER_INVOCATION
+                        or attempts >= MAX_ATTEMPTS_PER_PRODUCT_SUPPLIER):
+                    return {"status": "limit"}
+                self._attempts += 1
+                self._attempts_by_product_supplier[scope] = attempts + 1
+        else:
+            bounded_timeout(0)
         try:
             key = _object_key(job, operation, reference["record_sha256"])
             capture = _read_member(self.root, reference["ref"], reference["record_sha256"])
@@ -213,6 +239,9 @@ class CaptureSourceArchive:
                 return {"status": "limit"}
         except (OSError, ValueError, TypeError, KeyError):
             return {"status": "incomplete"}
+        if self.transfer is not None:
+            accepted = self.transfer.enqueue(job, operation, reference, blob)
+            return {"status": "transfer_unconfirmed" if accepted else "limit"}
         try:
             if bounded_timeout(STORAGE_BUDGET_SECONDS) < STORAGE_BUDGET_SECONDS:
                 return {"status": "no_budget"}
@@ -245,22 +274,27 @@ class CaptureSourceArchive:
             stream.close()
         if len(raw) != receipt["bytes"] or _sha256(raw) != receipt["sha256"]:
             raise ValueError("capture_archive_changed")
-        data = json.loads(raw)
-        if set(data) != {"job", "operation", "files"} or data["job"] != job or data["operation"] != operation:
-            raise ValueError("capture_archive_binding")
-        files = data["files"]
-        capture = base64.b64decode(files[reference["ref"]], validate=True)
-        def archived_member(ref, checksum):
-            """Decode a declared member and verify its original record hash."""
-            if not _SOURCE_PATH.fullmatch(ref):
-                raise ValueError("capture_archive_member_binding")
-            contents = base64.b64decode(files[ref], validate=True)
-            if not 0 < len(contents) <= MAX_MEMBER_BYTES or _sha256(contents) != checksum:
-                raise ValueError("capture_archive_member_changed")
-            return contents
+        return verified_members(raw, job, operation, reference)
 
-        result = _source_files(_capture_facts(capture, reference), reference, archived_member)
-        result[reference["ref"]] = capture
-        if set(files) != set(result):
-            raise ValueError("capture_archive_dependencies")
-        return result
+
+def verified_members(raw: bytes, job: str, operation: str, reference: dict) -> dict[str, bytes]:
+    """Verify the exact archive envelope and all capture dependencies without local cache."""
+    data = json.loads(raw)
+    if set(data) != {"job", "operation", "files"} or data["job"] != job or data["operation"] != operation:
+        raise ValueError("capture_archive_binding")
+    files = data["files"]
+    capture = base64.b64decode(files[reference["ref"]], validate=True)
+    def archived_member(ref, checksum):
+        """Decode a declared member and verify its original record hash."""
+        if not _SOURCE_PATH.fullmatch(ref):
+            raise ValueError("capture_archive_member_binding")
+        contents = base64.b64decode(files[ref], validate=True)
+        if not 0 < len(contents) <= MAX_MEMBER_BYTES or _sha256(contents) != checksum:
+            raise ValueError("capture_archive_member_changed")
+        return contents
+
+    result = _source_files(_capture_facts(capture, reference), reference, archived_member)
+    result[reference["ref"]] = capture
+    if set(files) != set(result):
+        raise ValueError("capture_archive_dependencies")
+    return result

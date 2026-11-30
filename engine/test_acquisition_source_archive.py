@@ -257,11 +257,12 @@ class CaptureSourceArchiveTests(unittest.TestCase):
                                       acquisition=acquisition, owner=self.job, receipt={"status": "unconfirmed"})
         self.assertEqual(store.pending_acquisition_input(acquisition, owner=self.job, host=host, url=url), pending)
 
-    def native_job_archive(self, *, refuse_report):
+    def native_job_archive(self, *, refuse_report, via_control=False, stall_transfer=False):
         """Exercise capture, snapshot and report publication, optionally refusing its artifact ACK."""
         from openpyxl import load_workbook
         from . import app
         from .runner_control import RunnerControl
+        from .runner_capture_transfer import ControlCaptureSpool
         from .runner_executor import DirectControl, NativeResearchRunner
         from .runner_protocol import digest
         from .schemas import PositionIn
@@ -280,8 +281,10 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         fixture.stack.enter_context(patch.object(app, "CACHE_DIR", self.cache))
         fixture.stack.enter_context(patch.object(agent, "CACHE_DIR", self.cache))
         fixture.stack.enter_context(patch.object(http_card, "CACHE_DIR", self.cache))
-        fixture.stack.enter_context(patch("engine.search.acquisition_source_archive.configured_archive",
-                                          return_value=self.archive))
+        fixture.stack.enter_context(patch.object(settings, "s3_capture_source_archive_via_control", via_control))
+        if not via_control:
+            fixture.stack.enter_context(patch("engine.search.acquisition_source_archive.configured_archive",
+                                              return_value=self.archive))
         position = PositionIn(number=55, name="Изделие", type_mark="ABC123", unit="шт", qty=1)
 
         def capture(_browser, url, *_args, **_kwargs):
@@ -303,6 +306,34 @@ class CaptureSourceArchiveTests(unittest.TestCase):
                               "test-capture-archive-1", "fixture")
         claim = control.claim("fixture", seal)
         client = DirectControl(control)
+        holder = ControlCaptureSpool(control.root / "capture-spool")
+        if via_control:
+            from threading import Event
+
+            handed_off = Event()
+            blocked = Event()
+            release = Event()
+            self.addCleanup(release.set)
+
+            def synchronized_artifact(*args):
+                """Schedule the simulated handoff before report submission without touching production."""
+                self.assertTrue(handed_off.wait(3))
+                return control.put_artifact(*args)
+
+            if not stall_transfer:
+                fixture.stack.enter_context(patch.object(client, "put_artifact", side_effect=synchronized_artifact))
+
+            def send(job, token, fence, operation, reference, raw):
+                """Use real durable acceptance without sockets in the native fixture."""
+                if stall_transfer:
+                    blocked.set()
+                    release.wait(10)
+                    raise TimeoutError("fixture transport without confirmation")
+                receipt = holder.accept(control, job, token, fence, operation, reference, _hash(raw), raw)
+                handed_off.set()
+                return receipt
+
+            fixture.stack.enter_context(patch.object(client, "put_capture_source", side_effect=send, create=True))
         runner = NativeResearchRunner(self.root / "executor", client, app, clock=lambda: now[0],
                                       heartbeat_seconds=0.03 if refuse_report else 5)
         self.addCleanup(bind_remote, None)
@@ -338,15 +369,45 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         self.assertFalse(row["offers"])
         capture_attempts = [item["card_operation"] for item in row["catalogue_refresh_attempts"]
                             if "capture_archive" in item.get("card_operation", {}).get("evidence", {})]
+        expected_status = "transfer_unconfirmed" if via_control else "stored"
         self.assertEqual([item["evidence"]["capture_archive"]["status"] for item in capture_attempts],
-                         ["pending", "stored"])
+                         ["pending", expected_status])
         attempt = capture_attempts[-1]
         evidence = attempt["evidence"]
         self.assertEqual(evidence["job_id"], job)
         cold = CaptureSourceArchive(self.root / "no-runner-files", self.bucket, "fixture")
-        files = cold.read(job, attempt["operation_id"], evidence["captured_input"], evidence["capture_archive"])
-        self.assertEqual(len(files), 3)
-        self.assertNotIn(base64.b64encode(next(iter(files.values()))).decode(), json.dumps(snapshot))
+        operation = attempt["operation_id"]
+        receipt = evidence["capture_archive"]
+        if stall_transfer:
+            self.assertTrue(blocked.is_set())
+            self.assertFalse(release.is_set())
+            self.assertFalse(handed_off.is_set())
+            self.assertEqual(cold_control.capture_source_status(job, operation), {"status": "not_accepted"})
+            release.set()
+        elif via_control:
+            from shutil import rmtree
+
+            self.assertEqual(cold_control.capture_source_status(job, operation)["status"], "accepted")
+            self.assertFalse(self.bucket.objects)
+            rmtree(self.cache)
+            from fastapi.testclient import TestClient
+
+            self.bucket.lose_ack = True
+            with (patch.object(app, "_remote_control", return_value=True),
+                  patch.object(app, "_runner_store", return_value=cold_control),
+                  patch("engine.search.acquisition_source_archive.configured_archive_writer", return_value=cold),
+                  TestClient(app.app) as control_http):
+                self.assertEqual(control_http.get("/healthz").status_code, 200)
+                until = time.monotonic() + 3
+                uploaded = cold_control.capture_source_status(job, operation)
+                while uploaded["status"] != "stored" and time.monotonic() < until:
+                    time.sleep(0.01)
+                    uploaded = cold_control.capture_source_status(job, operation)
+            receipt = {"status": uploaded["status"], "sha256": uploaded["sha256"], "bytes": uploaded["size"]}
+        if not stall_transfer:
+            files = cold.read(job, operation, evidence["captured_input"], receipt)
+            self.assertEqual(len(files), 3)
+            self.assertNotIn(base64.b64encode(next(iter(files.values()))).decode(), json.dumps(snapshot))
         reports = {entry["name"]: cold_control.artifact(job, entry["sha256"])[0].read_bytes()
                    for entry in snapshot["downloads"]}
         if refuse_report:
@@ -371,3 +432,112 @@ class CaptureSourceArchiveTests(unittest.TestCase):
     def test_native_job_archive_is_readable_after_report_failure(self):
         """The confirmed source outlives a later report failure and released runner."""
         self.native_job_archive(refuse_report=True)
+
+
+    def test_native_report_and_control_archive_survive_runner_shutdown(self):
+        """Open the real native XLSX and ZIP after cold CONTROL reconciles a lost S3 ACK."""
+        self.native_job_archive(refuse_report=False, via_control=True)
+
+
+    def test_control_route_fences_private_sources_and_recovers_spool(self):
+        """Exercise the guarded ASGI path, restart cleanup, refusal and immutable recovery."""
+        from fastapi.testclient import TestClient
+        from pydantic import SecretStr
+        from . import app, config
+        from .runner_control import RunnerControl
+        from .runner_capture_transfer import ControlCaptureSpool
+        from .server_auth import ServerAuthMiddleware, policy_from_settings
+        from .test_runner_dispatch378 import BOT, HUMAN, MACHINE, PASS, password_hash
+
+        control = RunnerControl(self.root / "control", "a" * 64)
+        with control.lifecycle_fence("fixture", "start", "test-archive-route") as grant:
+            grant.publish_intent("fixture")
+            control.reconcile_lifecycle(grant, "running")
+        job = control.enqueue({"positions": [{"number":1,"name":"Fixture","type_mark":"ABC123",
+                                              "qty":1,"unit":"шт"}],
+                               "acquisition_mode":"missing_data"}, "capture-route-test-safe", "fixture")
+        claim = control.claim("fixture", "a" * 64)
+        control.begin(job, claim["lease_token"], claim["fence"])
+        _, reference = self.captured("https://s0.test/карточка", rendered=True)
+        receipt = self.archive.retain(job, self.operation, reference,
+                                      product_id="fixture-product", supplier_host="s0.test")
+        self.assertEqual(receipt["status"], "stored")
+        raw = next(iter(self.bucket.objects.values()))
+        self.bucket.objects.clear()
+        spool = ControlCaptureSpool(control.root / "capture-spool")
+        spool.recover(control)
+        settings = config.Settings.model_construct(
+            deployment_mode="server", execution_mode="remote", runner_role="control",
+            server_username="ivan", server_password_hash=SecretStr(password_hash(PASS)),
+            server_public_origin="https://estimator.test", runner_username="runner",
+            runner_password_hash=SecretStr(password_hash(MACHINE)))
+        headers = {**BOT, "X-Runner-Lease": claim["lease_token"], "X-Runner-Fence": str(claim["fence"]),
+                   "X-Capture-Reference": json.dumps(reference, ensure_ascii=True), "X-Capture-SHA256": _hash(raw)}
+        path = f"/runner/v1/jobs/{job}/capture-sources/{self.operation}"
+        wrapped = ServerAuthMiddleware(app.app, policy_from_settings(settings))
+        with (patch.object(app, "_remote_control", return_value=True),
+              patch.object(app, "_runner_store", return_value=control),
+              patch.object(app.app.state, "capture_spool", spool, create=True),
+              TestClient(wrapped, base_url="https://estimator.test") as client):
+            # The CONTROL lifespan sets a new state. Inject this test writer only.
+            app.app.state.capture_spool = spool
+            self.assertEqual(client.put(path, content=raw, headers={**headers, **HUMAN}).status_code, 401)
+            self.assertEqual(client.put(path, content=raw, headers={**headers, "X-Runner-Fence":"0"}).status_code, 409)
+            self.assertEqual(client.put(path, content=raw+b"x", headers=headers).status_code, 422)
+            self.assertEqual(client.put(path, content=raw, headers=headers).json(),
+                             {"accepted": True, "sha256": _hash(raw)})
+            self.assertEqual(client.put(path, content=raw, headers=headers).status_code, 200)
+            self.assertEqual(client.get(path, headers=BOT).json()["status"], "accepted")
+            status_path = f"/research/{job}/capture-sources/{self.operation}"
+            self.assertEqual(client.get(status_path, headers=BOT).status_code, 401)
+            self.assertEqual(client.get(status_path, headers=HUMAN).json()["status"], "accepted")
+        self.assertEqual(len(list(spool.root.glob("*.blob"))), 1)
+        orphan = spool.root / "capture-orphan.blob"
+        orphan.write_bytes(b"unacknowledged")
+        cold = ControlCaptureSpool(spool.root)
+        cold.recover(control)
+        self.assertFalse(orphan.exists())
+        self.bucket.fail = True
+        self.assertTrue(cold.upload_one(control, self.bucket, "fixture", now=lambda: 2))
+        self.assertEqual(control.capture_source_status(job, self.operation)["status"], "s3_unconfirmed")
+        self.assertEqual(len(list(spool.root.glob("*.blob"))), 1)
+        self.assertFalse(cold.upload_one(control, self.bucket, "fixture", now=lambda: 3))
+        self.bucket.fail = False
+        self.assertTrue(cold.upload_one(control, self.bucket, "fixture", now=lambda: 63))
+        self.assertEqual(control.capture_source_status(job, self.operation)["status"], "stored")
+        self.assertEqual(list(spool.root.glob("*.blob")), [])
+        missing_operation = "c" * 32
+        self.assertEqual(control.capture_source_status(job, missing_operation), {"status": "not_accepted"})
+
+        from .runner_control import DispatchError
+
+        missing_blob = json.dumps({**json.loads(raw), "operation": missing_operation}).encode()
+        args = (control, job, claim["lease_token"], claim["fence"], missing_operation, reference,
+                _hash(missing_blob), missing_blob)
+        cold.accept(*args)
+        pending = tuple(spool.root.glob("*.blob"))
+        self.assertEqual(len(pending), 1)
+        pending[0].unlink()
+        self.assertTrue(cold.upload_one(control, self.bucket, "fixture", now=lambda: 64))
+        self.assertEqual(control.capture_source_status(job, missing_operation)["status"], "spool_irrecoverable")
+        with self.assertRaisesRegex(DispatchError, "runner_capture_spool_lost"):
+            cold.accept(*args)
+        self.assertEqual(list(spool.root.glob("*.blob")), [])
+
+
+    def test_native_report_does_not_wait_for_capture_sender(self):
+        """Publish both native reports while the separate sender remains blocked."""
+        self.native_job_archive(refuse_report=False, via_control=True, stall_transfer=True)
+
+
+    def test_optional_spool_start_failure_does_not_block_control(self):
+        """Keep CONTROL available if the optional local spool cannot open."""
+        from fastapi.testclient import TestClient
+        from . import app
+
+        with (patch.object(app.settings, "s3_capture_source_archive_via_control", True),
+              patch.object(app, "_remote_control", return_value=True),
+              patch.object(app, "_start_capture_spool", side_effect=OSError("fixture spool unavailable")),
+              TestClient(app.app) as client):
+            self.assertEqual(client.get("/healthz").status_code, 200)
+            self.assertIsNone(app.app.state.capture_spool)

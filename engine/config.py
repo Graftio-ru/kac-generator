@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     s3_secret_access_key: SecretStr = SecretStr("")
     s3_screenshot_prefix: str = "catalogue/screenshots"
     s3_capture_source_archive_enabled: bool = False
+    s3_capture_source_archive_via_control: bool = False
 
     # Провайдер LLM: anthropic, deepseek или cloudru.
     # Cloud.ru распознаёт сканы отдельной OCR-моделью перед текстовой моделью.

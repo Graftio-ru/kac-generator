@@ -4,7 +4,7 @@ STARTED uncertainty is terminal for automatic dispatch. Lease loss is never
 proof that paid work stopped. Queue and publication use separate control data.
 """
 import hashlib,json,os,re,secrets,sqlite3,time,uuid
-from contextlib import contextmanager
+from contextlib import closing,contextmanager
 from pathlib import Path
 from .runner_protocol import bounded,canonical,digest,identifier,manifest,public_snapshot,MAX_ARTIFACT,command,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import catalogue_admission_stop_valid
@@ -25,6 +25,10 @@ class RunnerControl:
    db.execute('CREATE TABLE IF NOT EXISTS runner_drained_work(job TEXT PRIMARY KEY,fence INTEGER NOT NULL)')
    db.execute('CREATE TABLE IF NOT EXISTS runner_renewals(job TEXT PRIMARY KEY,fence INTEGER NOT NULL,sequence INTEGER NOT NULL)')
    db.execute("CREATE TABLE IF NOT EXISTS runner_lease_reports(job TEXT PRIMARY KEY,fence INTEGER NOT NULL,sequence INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('ready','unavailable')))")
+   db.execute("""CREATE TABLE IF NOT EXISTS runner_capture_sources(
+       object_key TEXT PRIMARY KEY, job TEXT NOT NULL, operation TEXT NOT NULL, sha256 TEXT NOT NULL,
+       size INTEGER NOT NULL, filename TEXT NOT NULL, status TEXT NOT NULL, available REAL NOT NULL, attempts INTEGER NOT NULL, UNIQUE(job, operation))""")
+   db.execute('CREATE INDEX IF NOT EXISTS runner_capture_ready ON runner_capture_sources (status, available)')
    db.execute('CREATE TABLE IF NOT EXISTS artifacts(job TEXT,name TEXT,payload TEXT,PRIMARY KEY(job,name))')
    db.execute('CREATE TABLE IF NOT EXISTS approval_recoveries(job TEXT PRIMARY KEY,token TEXT,original_state TEXT,original_outcome TEXT,original_fence INTEGER,original_token TEXT,input_sha TEXT,source_seal TEXT,status TEXT,receipt_sha TEXT)')
  @contextmanager
@@ -176,6 +180,82 @@ class RunnerControl:
    lease=min(row['deadline'],self.clock()+self.lease_seconds) if renew_lease else row['lease']
    db.execute('UPDATE dispatch SET sequence=?,snapshot=?,lease=? WHERE id=?',(sequence,raw,lease,job))
    return {'persisted':True,'cancel_requested':bool(row['cancel'])}
+ def check_capture_source_owner(self, job, token, fence):
+  """Reject stale or non-research senders before CONTROL spends time on their bytes."""
+  with self.tx() as db:
+   self._capture_source_owner(db, job, token, fence)
+
+ def _capture_source_owner(self, db, job, token, fence):
+  """Require an uncancelled, active research dispatch inside the caller transaction."""
+  row = self._owned(db, job, token, fence, compact=True)
+  if row['state'] != 'started' or row['cancel']:
+   raise DispatchError('runner_capture_not_owned')
+  # enqueue validates both normalized envelopes and the older plain research input.
+  kind = db.execute("SELECT COALESCE(json_extract(input, '$.kind'), 'research') FROM dispatch WHERE id=?",
+                    (job,)).fetchone()[0]
+  if kind != 'research':
+   raise DispatchError('runner_capture_scope_invalid')
+
+ def register_capture_source(self, job, token, fence, operation, key, checksum, size, filename, *, limit):
+  """Register already-synced private bytes in a short live-fence transaction."""
+  with self.tx() as db:
+   self._capture_source_owner(db, job, token, fence)
+   existing = db.execute('SELECT object_key, sha256, size, status FROM runner_capture_sources WHERE job=? AND operation=?',
+                         (job, operation)).fetchone()
+   if existing:
+    if existing['status'] == 'spool_irrecoverable':
+     raise DispatchError('runner_capture_spool_lost')
+    if existing['object_key'] != key or existing['sha256'] != checksum or existing['size'] != size:
+     raise DispatchError('runner_capture_conflict')
+    return False
+   count = db.execute("SELECT count(*) FROM runner_capture_sources WHERE status NOT IN ('stored','spool_irrecoverable')").fetchone()[0]
+   if count >= limit:
+    raise DispatchError('runner_capture_spool_full')
+   db.execute("INSERT INTO runner_capture_sources VALUES (?,?,?,?,?,?,'accepted',0,0)",
+              (key, job, operation, checksum, size, filename))
+   return True
+
+ def next_capture_source(self, now):
+  """Return one ready job-independent archive; the single CONTROL worker owns upload."""
+  with closing(sqlite3.connect(self.path, timeout=2)) as db:
+   db.row_factory = sqlite3.Row
+   row = db.execute("SELECT * FROM runner_capture_sources WHERE status NOT IN ('stored','spool_irrecoverable') AND available <= ? ORDER BY available, rowid LIMIT 1",
+                    (now,)).fetchone()
+   return dict(row) if row else None
+
+ def defer_capture_source(self, key, available, status):
+  """Retain bytes while recording a bounded retry time without altering dispatch."""
+  with self.tx() as db:
+   db.execute("UPDATE runner_capture_sources SET status=?, available=?, attempts=attempts+1 WHERE object_key=? AND status != 'stored'",
+              (status, available, key))
+
+ def lose_capture_source(self, key):
+  """Close a missing or corrupt blob without claiming that S3 received it."""
+  with self.tx() as db:
+   db.execute("UPDATE runner_capture_sources SET status='spool_irrecoverable' WHERE object_key=? AND status != 'stored'",
+              (key,))
+
+ def finish_capture_source(self, key):
+  """Record confirmed object availability before the worker releases local bytes."""
+  with self.tx() as db:
+   db.execute("UPDATE runner_capture_sources SET status='stored' WHERE object_key=?", (key,))
+
+ def capture_source_status(self, job, operation):
+  """Expose status and content identity for one operation without returning raw or paths."""
+  identifier(job)
+  if not re.fullmatch(r'[a-f0-9]{32}', operation):
+   raise DispatchError('runner_capture_operation_invalid')
+  with closing(sqlite3.connect(self.path, timeout=2)) as db:
+   db.row_factory = sqlite3.Row
+   row = db.execute("SELECT object_key, sha256, size, status FROM runner_capture_sources WHERE job=? AND operation=?",
+                    (job, operation)).fetchone()
+   return dict(row) if row else {'status': 'not_accepted'}
+
+ def capture_spool_filenames(self):
+  """Return the bounded set of live blobs protected from startup cleanup."""
+  with closing(sqlite3.connect(self.path, timeout=2)) as db:
+   return {row[0] for row in db.execute("SELECT filename FROM runner_capture_sources WHERE status NOT IN ('stored','spool_irrecoverable')")}
+
  def put_artifact(self,job,token,fence,entry,raw):
   manifest([entry])
   if type(raw)is not bytes or len(raw)!=entry['bytes']or hashlib.sha256(raw).hexdigest()!=entry['sha256']:raise DispatchError('runner_artifact_changed')
