@@ -428,17 +428,18 @@ class NativeResearchRunner:
    native_terminal = snapshot
    catalogue_report = not known_cards and _catalogue_admission_report(snapshot,positions,job)
    model_stop_reason = None if known_cards else _model_interruption(snapshot)
+   model_report = model_stop_reason is not None
    time_reserved = reserve_stop.is_set()
    deadline_report = time_reserved and not known_cards
-   # A timer export uses the acknowledged snapshot without requalifying
-   # prices or reading images from the mutable catalogue during the reserve.
-   saved_report = catalogue_report or (deadline_report and model_stop_reason is None)
+   # Interrupted research uses the acknowledged snapshot without reopening
+   # the catalogue, requalifying prices or attaching cached images.
+   saved_report = catalogue_report or deadline_report or model_report
    interruption_reason = model_stop_reason
    if catalogue_report:
     interruption_reason = 'Каталог изменился перед сбором; показаны сохранённые результаты'
    elif deadline_report and interruption_reason is None:
     interruption_reason = 'Лимит времени сбора исчерпан'
-   partial_report_allowed = catalogue_report or time_reserved or model_stop_reason is not None
+   partial_report_allowed = saved_report or time_reserved
    if snapshot['status'] in {'error','cancelled'} and (
        not partial_report_allowed or lost.is_set() or external_cancel.is_set()
    ):
@@ -447,15 +448,15 @@ class NativeResearchRunner:
    if ownership_lost():raise RunnerExecutionError('runner_lease_lost')
    if snapshot['status']=='done'and check():raise RunnerExecutionError('runner_cancelled')
    outcome=snapshot['status']
-   if model_stop_reason is not None:
+   if model_report:
     snapshot = dict(snapshot, partial=True, finalization_reason='llm_unavailable', business_complete=False)
    elif catalogue_report:
     snapshot=dict(snapshot,partial=True,finalization_reason=CATALOGUE_ADMISSION_REPORT,business_complete=False)
    elif time_reserved:
     snapshot=dict(snapshot,partial=True,finalization_reason='research_time_reserved',business_complete=False)
-   if deadline_report or catalogue_report:
+   if saved_report:
     # Persist the final prices and interruption reason before optional export work.
-    # Later heartbeats keep publishing this same snapshot within the lease.
+    # Later checkpoints keep publishing this same snapshot within the lease.
     with checkpoint_lock:
      if ownership_lost():
       raise RunnerExecutionError('runner_lease_lost')
@@ -528,8 +529,8 @@ class NativeResearchRunner:
        else:images(child)
      elif isinstance(value,list):
       for child in value:images(child)
-    # Publish only the two reports under the timer or admission fallback.
-    if not (deadline_report or catalogue_report):
+    # Saved-report delivery has only two files regardless of cached evidence count.
+    if not saved_report:
      images(snapshot)
     entries=[{'name':name,'content_type':kind,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}for name,kind,raw in artifacts];manifest(entries)
    except Exception as error:

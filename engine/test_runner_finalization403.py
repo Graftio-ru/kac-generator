@@ -394,6 +394,199 @@ class RunnerFinalization403Tests(unittest.TestCase):
                   error=str(failure), first_stop=failure.diagnostic())
   return save_job(job, **kwargs)
 
+ def save_with_cloudru_404(self, save_job, job, **kwargs):
+  """Persist the genuine provider diagnostic at the fixture's native terminal boundary."""
+  from . import cloudru, llm
+  snapshot = self.native.RESEARCH_JOBS[job]
+  if snapshot['status'] == 'done':
+   with self.assertRaises(llm.LLMUnavailable) as caught:
+    cloudru._request({'model': 'offline-fixture'}, 10, model_kind='text_fast',
+                     compatible_models='deepseek-ai/DeepSeek-V4-Pro')
+   failure = caught.exception
+   self.assertEqual(failure.http_status, 404)
+   snapshot.update(status='error', error_code='llm_unavailable',
+                   error=str(failure), first_stop=failure.diagnostic())
+  return save_job(job, **kwargs)
+
+ def test_model_404_uses_saved_prices_despite_over_limit_screenshot_candidates(self):
+  """Publish the raw report pair from a frozen terminal result even with excess local images."""
+  from httpx import Response
+  from openpyxl import load_workbook
+  from . import cloudru
+  from .runner_protocol import MAX_MEMBERS
+  job, claim, runner = self.setup_job()
+  store = self.native._research_store()
+  original_public = store.public
+  screenshot_refs = []
+  for index in range(MAX_MEMBERS + 1):
+   name = f'interrupted-proof-{index}.png'
+   (self.native.CACHE_DIR / name).write_bytes(b'disposable attachment fixture')
+   screenshot_refs.append({'screenshot_product': name})
+
+  def with_old_screenshots(job_id):
+   """Simulate irrelevant cached attachment references on the persisted terminal snapshot."""
+   snapshot = original_public(job_id)
+   if snapshot.get('status') == 'error':
+    snapshot['fixture_cached_evidence'] = screenshot_refs
+   return snapshot
+
+  original_run = self.native._run_research_job
+
+  def run_with_saved_timing(job_id):
+   """Persist representative page work time alongside the native saved price."""
+   from .telemetry import record_stage
+   # No external control heartbeat is needed for this fixture's synthetic timings.
+   with self.native._catalogue_operation_metrics(job_id, 0, lambda: None):
+    record_stage('navigation', 1.25)
+    record_stage('navigation', .75, ok=False)
+   return original_run(job_id)
+
+  save_stop = partial(self.save_with_cloudru_404, self.native._save_research_job)
+  with patch.object(cloudru.settings, 'cloudru_api_key', 'offline-only'), \
+       patch.object(cloudru, 'provider_post', return_value=Response(404)) as post, \
+       patch.object(self.native, '_run_research_job', side_effect=run_with_saved_timing) as native_run, \
+       patch.object(self.native, '_save_research_job', side_effect=save_stop), \
+       patch.object(store, 'public', side_effect=with_old_screenshots), \
+       patch.object(self.native, '_catalogue_export_snapshot', wraps=self.native._catalogue_export_snapshot) as export, \
+       patch.object(self.native, '_catalogue_image_store', side_effect=AssertionError('unexpected_s3')) as images:
+   ack = runner.execute(claim, self.seal)
+   post.assert_called_once()
+   native_run.assert_called_once_with(job)
+   images.assert_not_called()
+
+  self.assertEqual(ack['state'], 'error')
+  # The cold reader shares the settled test clock, without using the runner object.
+  cold = RunnerControl(self.root/'control', self.seal, clock=lambda: self.now[0])
+  state = cold.public(job)
+  self.assertTrue(state['partial'])
+  self.assertFalse(state['business_complete'])
+  self.assertEqual(state['first_stop']['http_status'], 404)
+  self.assertEqual(state['finalization_reason'], 'llm_unavailable')
+  artifacts = {entry['name']: cold.artifact(job, entry['sha256'])[0].read_bytes()
+               for entry in state['downloads']}
+  self.assertEqual(set(artifacts), {'supplier-research-summary.xlsx', 'supplier-research-package.zip'})
+  self.assertEqual(export.call_count, 0)
+  with ZipFile(BytesIO(artifacts['supplier-research-package.zip'])) as package:
+   self.assertIsNone(package.testzip())
+   self.assertEqual(set(package.namelist()), {'supplier-research-summary.xlsx', 'README.txt'})
+   packed = package.read('supplier-research-summary.xlsx')
+  self.assertEqual(packed, artifacts['supplier-research-summary.xlsx'])
+  for raw in (artifacts['supplier-research-summary.xlsx'], packed):
+   workbook = load_workbook(BytesIO(raw), read_only=True)
+   try:
+    self.assertEqual(workbook['Состояние сбора']['A2'].value, 'Сбор прерван')
+    self.assertIn('HTTP 404', workbook['Состояние сбора']['B2'].value)
+    position = self.fixture.position.number
+    self.assertEqual(list(workbook['Время открытия карточек'].values)[1], (position, 2, 2, 1))
+    quote, = [row for row in list(workbook['Предложения'].values)[1:]
+              if row[12] == 100 and row[11] == 'уп']
+    self.assertEqual((quote[0], quote[6], quote[16], quote[19]),
+                     (position, None, 'Нет', 'Основание не перепроверено'))
+    self.assertTrue(quote[8])
+    self.assertTrue(quote[24].endswith(' UTC'))
+   finally:
+    workbook.close()
+
+ def test_model_stop_at_timer_reserve_keeps_first_stop_and_frozen_report(self):
+  """A model failure persisted first wins over the work timer's later reserve latch."""
+  from .search.session import bounded_timeout, SearchBudgetExceeded
+  job, claim, runner = self.setup_job()
+  original_run = self.native._run_research_job
+  save_stop = partial(self.save_with_model_stop, self.native._save_research_job)
+
+  def finish_at_reserve(job_id):
+   """Reach the timer boundary after the model diagnosis is already persisted."""
+   original_run(job_id)
+   self.now[0] = claim['deadline'] - RESEARCH_FINALIZATION_SECONDS
+   with self.assertRaises(SearchBudgetExceeded):
+    bounded_timeout(1)
+
+  with patch.object(self.native, '_save_research_job', side_effect=save_stop), \
+       patch.object(self.native, '_run_research_job', side_effect=finish_at_reserve), \
+       patch.object(self.native, '_catalogue_export_snapshot', wraps=self.native._catalogue_export_snapshot) as export:
+   runner.execute(claim, self.seal)
+   self.assertEqual(export.call_count, 0)
+  state = self.control.public(job)
+  self.assertEqual(state['dispatch_state'], 'error')
+  self.assertEqual(state['finalization_reason'], 'llm_unavailable')
+  self.assertEqual(state['first_stop']['code'], 'llm_unavailable')
+  self.assertEqual(len(state['downloads']), 2)
+
+ def test_model_checkpoint_cancel_never_builds_reports(self):
+  """Cancellation visible at the freeze acknowledgment overrides optional report delivery."""
+  job, claim, runner = self.setup_job()
+  action = runner.client.action
+  save_stop = partial(self.save_with_model_stop, self.native._save_research_job)
+  checkpoint_ids = []
+
+  def cancel_before_save(job_id, operation, *args, **kwargs):
+   """Ask the real CONTROL to cancel just before its model-stop checkpoint acknowledgment."""
+   if operation == 'checkpoint':
+    checkpoint_ids.append(job_id)
+    self.control.cancel(job_id)
+   return action(job_id, operation, *args, **kwargs)
+
+  with patch.object(self.native, '_save_research_job', side_effect=save_stop), \
+       patch.object(runner.client, 'action', side_effect=cancel_before_save), \
+       patch('engine.builders.research_report_xlsx.build_research_report') as build:
+   runner.execute(claim, self.seal)
+   build.assert_not_called()
+  self.assertEqual(checkpoint_ids, [job])
+  state = self.control.public(job)
+  self.assertTrue(state['cancel_requested'])
+  self.assertTrue(state['rows'][0]['candidates'])
+  self.assertEqual(state['first_stop']['code'], 'llm_unavailable')
+  self.assertEqual(state['downloads'], [])
+
+ def test_model_stop_cancel_at_final_renew_does_not_publish_downloads(self):
+  """The final runner authority check catches cancellation after the saved report build."""
+  job, claim, runner = self.setup_job()
+  action = runner.client.action
+  save_stop = partial(self.save_with_model_stop, self.native._save_research_job)
+
+  def cancel_at_final_renew(job_id, operation, *args, **kwargs):
+   """Report operator cancellation before terminal completion despite the earlier freeze."""
+   if operation == 'renew':
+    self.control.cancel(job_id)
+   return action(job_id, operation, *args, **kwargs)
+
+  with patch.object(self.native, '_save_research_job', side_effect=save_stop), \
+       patch.object(runner.client, 'action', side_effect=cancel_at_final_renew):
+   runner.execute(claim, self.seal)
+  state = self.control.public(job)
+  self.assertTrue(state['cancel_requested'])
+  self.assertEqual(state['finalization_reason'], 'llm_unavailable')
+  self.assertTrue(state['rows'][0]['candidates'])
+  self.assertEqual(state['downloads'], [])
+
+ def test_model_checkpoint_lost_ack_retains_rows_and_refuses_replay(self):
+  """Preserve the accepted snapshot after loss of its reply, and keep the original dispatch spent."""
+  job, claim, runner = self.setup_job()
+  action = runner.client.action
+  save_stop = partial(self.save_with_model_stop, self.native._save_research_job)
+  checkpoint_ids = []
+
+  def lose_checkpoint_reply(job_id, operation, *args, **kwargs):
+   """Hide the single successful freeze receipt without changing server-side persistence."""
+   reply = action(job_id, operation, *args, **kwargs)
+   if operation == 'checkpoint':
+    checkpoint_ids.append(job_id)
+    raise TimeoutError('fixture lost model checkpoint receipt')
+   return reply
+
+  with patch.object(self.native, '_save_research_job', side_effect=save_stop), \
+       patch.object(runner.client, 'action', side_effect=lose_checkpoint_reply), \
+       patch('engine.builders.research_report_xlsx.build_research_report') as build:
+   with self.assertRaises(TimeoutError):
+    runner.execute(claim, self.seal)
+   with self.assertRaisesRegex(RunnerExecutionError, 'runner_execution_already_attempted'):
+    runner.execute(claim, self.seal)
+   build.assert_not_called()
+  self.assertEqual(checkpoint_ids, [job])
+  self.assertEqual(self.control.public(job)['finalization_reason'], 'llm_unavailable')
+  self.assertTrue(self.control.public(job)['rows'][0]['candidates'])
+  self.assertEqual(self.downloads(job), [])
+
  def test_saved_prices_and_stop_reason_reach_both_reports_after_model_dns_error(self):
   """Verify both actual report files and the terminal error without any outbound requests."""
   from openpyxl import load_workbook
