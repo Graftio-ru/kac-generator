@@ -1348,6 +1348,103 @@ def read_identity_source(evidence):
  """Owned immutable identity only; grants no financial/source-price admission."""
  return _read_rendered_source(evidence,identity_only=True)
 
+
+def _structured_primary_mpn(owned, url):
+    """Corroborate one visible article with the unambiguous main product's MPN.
+
+    The legacy DOM projection may expose a generic article alongside a separate
+    shop SKU. Only a direct Product declaration naming the exact owned H1 can
+    establish its manufacturer role here. Complex structured data is left to
+    the existing product validators.
+    """
+    def unique_fields(pairs):
+        """Reject duplicate fields before using supplier JSON as issuer evidence."""
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError('duplicate_structured_identity_field')
+        return data
+
+    def declared_products(value):
+        """Find competing Product declarations even inside recommendation graphs."""
+        product_types = ('Product', 'https://schema.org/Product', 'http://schema.org/Product')
+        stack = [value]
+        for _ in range(10000):
+            if not stack:
+                return
+            child = stack.pop()
+            if isinstance(child, dict):
+                declared = child.get('@type')
+                kinds = declared if isinstance(declared, list) else [declared]
+                if any(kind in product_types for kind in kinds):
+                    yield child
+                stack.extend(child.values())
+            elif isinstance(child, list):
+                stack.extend(child)
+        raise ValueError('structured_identity_too_large')
+
+    products = []
+    for node in owned['_parser'].root.descendants():
+        if node.tag != 'script' or node.attrs.get('type', '').lower() != 'application/ld+json':
+            continue
+        data = json.loads(''.join(part for part in node.text if isinstance(part, str)), object_pairs_hook=unique_fields)
+        declarations = list(declared_products(data))
+        if declarations and (len(declarations) != 1 or declarations[0] is not data):
+            return ''
+        products.extend(declarations)
+    if len(products) != 1:
+        return ''
+    product = products[0]
+    variant_fields = {'hasVariant', 'isVariantOf', 'productGroupID', 'inProductGroupWithID'}
+    conflicting_url = 'url' in product and canonical_card_url(product['url']) != url
+    if (product.get('@context') not in ('https://schema.org', 'https://schema.org/', 'http://schema.org', 'http://schema.org/')
+            or product.get('@type') != 'Product' or variant_fields.intersection(product)
+            or conflicting_url or product.get('name') != owned['title']):
+        return ''
+    return owned['article'] if product.get('mpn') == owned['article'] else ''
+
+
+def captured_manufacturer_article(facts):
+    """Read an independently owned manufacturer code from the same capture generation.
+
+    Return an empty code on incomplete bindings, competing identity roles, or
+    unavailable evidence. The result is only evidence for a rejection gate.
+    """
+    try:
+        source = facts.get('http_source')
+        if source:
+            retained = read_source(source)
+        else:
+            reference = facts.get('main_facts')
+            if not reference:
+                return ''
+            source = facts.get('rendered_source') or rendered_source(_read_render_frame(reference), reference)
+            if not source or source.get('main_facts') != reference:
+                return ''
+            retained = _validated_rendered_owner(source)
+        if not retained:
+            return ''
+        record, owned = retained
+        url = canonical_card_url(facts.get('url'))
+        requested = canonical_card_url(facts.get('requested_url'))
+        if (not url or not requested or canonical_card_url(record['url']) != url
+                or canonical_card_url(record['requested_url']) != requested
+                or record['observed_at'] != facts.get('captured_at')
+                or owned['title'] != facts.get('main_title') or not owned['article']
+                or ' '.join(owned['text'].split()) != ' '.join(facts['text'].split())):
+            return ''
+        observed = facts.get('identity_evidence') or {}
+        article = owned['article']
+        if (not isinstance(observed, dict) or facts.get('page_article') not in (None, '', article)
+                or observed.get('main_article') not in (None, '', article)):
+            return ''
+        if owned.get('identity_basis') == 'manufacturer_code':
+            return article
+        if not facts.get('http_source') and owned.get('identity_basis') == 'legacy_article':
+            return _structured_primary_mpn(owned, url)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return ''
+    return ''
+
 @_immutable_dom
 def primary_characteristics(html, *, title, code):
  """Characteristics ownership only; never reinterpret SKU as a maker article."""

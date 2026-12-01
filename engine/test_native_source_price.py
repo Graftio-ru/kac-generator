@@ -126,6 +126,146 @@ class NativeSourcePriceTests(unittest.TestCase):
         multiple = self.snapshot(extra='<p>Другая текущая цена 250 ₽</p>')
         self.assertIsNone(_native_source_price(self.position, multiple, image_store=self.images))
 
+    def article_capture(self, url, supplier_article, labelled_code):
+        """Build a real owned HTTP capture without asserting an identity match."""
+        body = (
+            '<main itemscope itemtype="https://schema.org/Product">'
+            f'<h1>Кабель {supplier_article}</h1>{labelled_code}'
+            '<section itemprop="offers" itemscope itemtype="https://schema.org/Offer">'
+            '<meta itemprop="priceCurrency" content="RUB">'
+            '<p><span itemprop="price">95</span> ₽</p><p>Единица измерения: шт</p>'
+            '</section></main>'
+        )
+        response = httpx.Response(200, text=body, request=httpx.Request('GET', url),
+                                  headers={'content-type': 'text/html; charset=utf-8'})
+        record, source = http_card.save_response(response, url)
+        owned = http_card.main_product(body, url)
+        self.assertIsNotNone(owned)
+        facts = self.snapshot().facts()
+        facts.update(url=url, requested_url=url, supplier_host=http_card.card_host(url),
+                     main_title=owned['title'], title=owned['title'], text=owned['text'],
+                     captured_at=record['observed_at'], http_source=source, identity_evidence={},
+                     page_article=owned['article'])
+        return card_batch.CardSnapshot.create(facts)
+
+    def test_explicit_foreign_article_is_retained_and_skipped_before_model(self):
+        """Skip two owned foreign codes without publishing either neutral packet or paid reply."""
+        from .search import catalogue_producer
+
+        for article, url in (('XYZ789', self.url), ('8402K', 'https://other.example/owned')):
+            with self.subTest(article=article, url=url):
+                capture = self.article_capture(url, article, f'<p itemprop="mpn">{article}</p>')
+                self.assertIsNone(agent._deterministic_card_data(capture))
+                retained = []
+
+                def deliver(*args, render_consumer, **kwargs):
+                    """Leave a neutral packet present when acquisition receives the capture."""
+                    render_consumer({'coherent': {'host_independent': True}})
+                    return capture
+
+                def retained_input(snapshot, reference):
+                    """Prove the capture was retained before the article refusal."""
+                    self.assertEqual(snapshot.card_id, capture.card_id)
+                    self.assertTrue((self.root/reference['ref']).is_file())
+                    retained.append(reference['card_id'])
+
+                def collect(*args, **kwargs):
+                    """Exercise the normal collector with its existing retained-input hook."""
+                    return collect_current(*args, on_retained=retained_input, **kwargs)
+
+                with (native_source_price_scope(), agent.capture_card_diagnostics() as diagnostics,
+                      patch.object(agent, '_capture_card', side_effect=deliver),
+                      patch.object(card_batch, 'extract_batch') as model,
+                      patch.object(catalogue_producer, 'publish_facts') as publish):
+                    result = capture_and_publish(self.store, self.identity, self.position, url,
+                        browser=object(), image_store=self.images, capture=collect, acquisition=self.admission)
+                self.assertIsNone(result)
+                self.assertEqual(retained, [capture.card_id])
+                model.assert_not_called()
+                publish.assert_not_called()
+                mismatch, = [line for line in diagnostics if line['code'] == 'article_mismatch']
+                self.assertEqual((mismatch['observed_article'], mismatch['failure_cause']), (article, 'identity_conflict'))
+        self.assertEqual(self.store.lookup(self.identity)['heads'], [])
+        # A subsequent compatible capture still runs through the normal publisher.
+        accepted = self.publish_through_capture(self.snapshot(), card_batch.CardBatchSchemaInvalid('cards'))
+        self.assertEqual((accepted.raw_amount, accepted.sale_unit), (120, 'шт'))
+
+    def test_matching_alternative_and_untyped_article_keep_normal_extraction(self):
+        """An exact match, approved alternative or shop-only SKU cannot trip the guard."""
+        from .search.card_attachments import capture_current
+
+        article = 'XYZ789'
+        typed = self.article_capture(self.url, article, f'<p itemprop="mpn">{article}</p>')
+        seller = self.article_capture(self.url, article, f'<p itemprop="sku">{article}</p>')
+        matching = card_batch.CardSnapshot.create({**typed.facts(), 'expected_type_mark': article})
+        with patch.object(card_batch, 'extract_batch', side_effect=llm.LLMUnavailable('test')) as model:
+            for position, capture in (
+                (self.position.model_copy(update={'type_mark': article}), matching),
+                (self.position.model_copy(update={'alternative_articles': [article]}), typed),
+                (self.position, seller),
+                (self.position, matching),
+            ):
+                with (self.subTest(position=position.type_mark, card=capture.card_id),
+                      patch.object(agent, '_capture_card', return_value=capture),
+                      self.assertRaises(llm.LLMUnavailable)):
+                    capture_current(object(), position, self.url, photos=False, source_price=self.no_source_price)
+        self.assertEqual(model.call_count, 4)
+
+    def test_structured_article_requires_one_bound_primary_manufacturer(self):
+        """Reject ambiguous, unrelated or changed DOM claims without inferring an MPN."""
+        from hashlib import sha256
+        import time
+        from uuid import uuid4
+
+        title = 'Кабель XYZ789'
+        structured = {'@context': 'https://schema.org', '@type': 'Product',
+                      'name': title, 'mpn': 'XYZ789', 'sku': '99999'}
+        body = f'<main><h1>{title}</h1><p>Артикул: XYZ789</p></main>'
+        data = json.dumps(structured, ensure_ascii=False)
+        nested = json.dumps({'@type': 'ItemList', 'itemListElement': [structured]}, ensure_ascii=False)
+        expanded = json.dumps({**structured, '@type': ['https://schema.org/Product'], 'mpn': 'ABC123'},
+                              ensure_ascii=False)
+        cases = (
+            (data, '', 'XYZ789'),
+            (json.dumps({**structured, 'name': 'Похожий товар'}, ensure_ascii=False), '', ''),
+            (json.dumps({**structured, 'url': 'https://other.example/owned'}, ensure_ascii=False), '', ''),
+            (data, nested, ''),
+            (data, expanded, ''),
+            (data[:-1] + ', "mpn": "XYZ789"}', '', ''),
+            (data.replace('"mpn": "XYZ789", ', ''), '', ''),
+            (json.dumps({**structured, 'isVariantOf': 'another'}, ensure_ascii=False), '', ''),
+        )
+        for description, extra, expected in cases:
+            with self.subTest(description=description, extra=bool(extra)):
+                html = f'{body}<script type="application/ld+json">{description}</script>'
+                if extra:
+                    html += f'<script type="application/ld+json">{extra}</script>'
+                owner = http_card._neutral_owner(html, self.url)
+                frame = {'version': 1, 'role': 'main_card_facts', 'document_url': self.url,
+                         'main_title': title, 'article': 'XYZ789', 'owner_text': owner['text'],
+                         'purchase_text': '', 'owner_bound': True, 'owner_truncated': False,
+                         'observed_at': time.time()}
+                frame['rendered_source'] = http_card.save_rendered_dom(html, frame, self.url)
+                path = self.root/'main_facts'/f'{uuid4().hex}.json'
+                path.parent.mkdir(exist_ok=True)
+                raw = json.dumps(frame).encode()
+                path.write_bytes(raw)
+                facts = dict(url=self.url, requested_url=self.url, main_title=title,
+                             captured_at=frame['observed_at'], text=frame['owner_text'],
+                             main_facts=dict(ref=f'main_facts/{path.name}', sha256=sha256(raw).hexdigest(),
+                                             observed_at=frame['observed_at']))
+                self.assertEqual(http_card.captured_manufacturer_article(facts), expected)
+                if expected:
+                    changes = ({'page_article': 'ABC123'}, {'captured_at': frame['observed_at'] + 1},
+                               {'identity_evidence': {'main_article': 'ABC123'}}, {'text': 'Другой товар'})
+                    for change in changes:
+                        self.assertEqual(http_card.captured_manufacturer_article({**facts, **change}), '')
+
+    @staticmethod
+    def no_source_price(_snapshot):
+        """Activate the ordinary mode without granting independent price authority."""
+        return None
+
     def test_paid_unknown_and_non_reply_errors_leave_no_observation(self):
         """Global failures, unresolved sends, and input refusals still propagate unchanged."""
         for fault in (

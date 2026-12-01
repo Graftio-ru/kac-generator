@@ -276,6 +276,24 @@ def native_article_reason(position,title,article, *, mark=None,name=None):
     return ''
 
 
+def contradicts_requested_article(position, article, title):
+    """Test a proved manufacturer article against the request's article policy.
+
+    Native model-only requests and unresolved source cells have no article
+    obligation. A manual single-SKU request follows the existing legacy policy.
+    Conflicting heading evidence is left to ordinary review.
+    """
+    if not article or native_request_role(position) == 'model':
+        return False
+    binding = _native_constraints(position)
+    expected = binding['article'] if binding else position.type_mark if legacy_article_request(position) else ''
+    if not expected or permitted_article(position, article, original=expected):
+        return False
+    allowed = [expected, *alternative_policy(position)['alternative_articles']]
+    return not any(re.search(r'(?<![\w./-])' + re.escape(value) + r'(?![\w./-])', title, re.I)
+                   for value in allowed)
+
+
 def native_source_spec_reason(position,title,source_text,article='', *, mark=None,name=None):
     reason=native_article_reason(position,title,article,mark=mark,name=name)
     if reason:return reason

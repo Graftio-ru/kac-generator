@@ -571,9 +571,9 @@ def capture_and_publish(store,identity,position,url,*,browser,image_store,captur
         return _capture_and_publish_owned(store,identity,position,url,browser=browser,image_store=image_store,capture=capture,acquisition=acquisition,supplier_host=supplier_host,observation_id=observation_id,photo_only=photo_only)
 
 def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store,capture=None,acquisition=None,supplier_host=None,observation_id=None,photo_only=False):
-    """Keep the optional source-only behavior restricted to ordinary acquired cards."""
+    """Keep ordinary source-only handling and explicit refusals inside acquisition."""
     from . import agent
-    from .card_attachments import capture_current
+    from .card_attachments import OwnedArticleConflict, capture_current
     records=[]
     if type(photo_only) is not bool:raise ValueError('Explicit photo publication mode required')
     native_source_price = _NATIVE_SOURCE_PRICE.get()
@@ -638,7 +638,13 @@ def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store
             from functools import partial
             options.update(source_price=partial(_native_source_price, position, image_store=image_store),
                            on_source_review=source_review.append)
-        snapshot,offer=(capture or capture_current)(browser,position,url,neutral_sink=records.append,**options)
+        try:
+            snapshot,offer=(capture or capture_current)(browser,position,url,neutral_sink=records.append,**options)
+        except OwnedArticleConflict:
+            if not native_source_price:
+                raise
+            # The retained foreign main product is diagnostic evidence only.
+            return None
     if snapshot is not None:
         review = {'source_review': source_review[0]} if source_review else {}
         return publish_snapshot(store,identity,position,snapshot,image_store=image_store,offer=offer,acquisition=acquisition,supplier_host=supplier_host,observation_id=observation_id,**review)

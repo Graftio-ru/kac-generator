@@ -15,6 +15,9 @@ class CaptureFinancialResult:
     outcome: CaptureFinancialOutcome
     raw_rejection: object = None
 
+class OwnedArticleConflict(Exception):
+    """The retained primary product explicitly contradicts the request's article."""
+
 from ..offer_selection import select_top_offers, offer_is_comparable, source_count
 from .session import bounded_timeout, deadline_scope, supplier_transport
 from .failure_policy import ResearchControlError
@@ -71,6 +74,7 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
     Native cancellation, seller, ownership and financial failures are unchanged.
     The internal on_retained hook links the exact snapshot before price work.
     The ordinary catalogue producer can supply verified source price and review hooks.
+    A proved article contradiction after retention stops before model or publication.
     """
     from . import agent
     from .card_batch import SourceOnlyCardFields, extract_batch
@@ -163,6 +167,8 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
             data = _ready_source_price_fields(agent, snapshot, owned_amount)
         origin='current_owned_row' if row and data is not None else 'existing_deterministic' if data is not None else 'none'
         if data is None and extract:
+            if source_price is not None:
+                _reject_contradictory_article(position, snapshot)
             from ..llm import ModelOutputInvalid
             from .card_batch import CardBatchInputLimit
             origin='model'
@@ -208,6 +214,30 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
             financial_outcome(CaptureFinancialResult(CaptureFinancialOutcome.REJECTED,raw_rejections[0]) if raw_rejections else CaptureFinancialResult(CaptureFinancialOutcome.INSUFFICIENT if review_only else CaptureFinancialOutcome.ACCEPTED if offer else CaptureFinancialOutcome.REJECTED))
         bounded_timeout(1)
         return snapshot,bind_photo(offer) if offer else None
+
+
+def _reject_contradictory_article(position, snapshot):
+    """Stop paid extraction on a same-generation primary manufacturer conflict."""
+    from . import agent
+    from .failure_policy import FailureContext
+    from .http_card import captured_manufacturer_article
+    from .product_identity import card_host, contradicts_requested_article
+
+    bounded_timeout(1)
+    facts = snapshot.facts()
+    if (facts.get('expected_name'), facts.get('expected_type_mark')) != (position.name, position.type_mark):
+        return
+    article = captured_manufacturer_article(facts)
+    bounded_timeout(1)
+    if not contradicts_requested_article(position, article, facts['main_title']):
+        return
+    stamp = facts['captured_at']
+    source = 'supplier_http' if facts.get('http_source') else 'supplier_navigation'
+    context = FailureContext(source, 'local', 'identity_conflict', stamp, host=card_host(facts['url']))
+    agent._reject_card(facts['url'], 'article_mismatch',
+                       'Артикул производителя основного товара противоречит спецификации',
+                       observed_article=article, failure_context=context)
+    raise OwnedArticleConflict()
 
 
 def _ready_source_price_fields(agent, snapshot, amount):
