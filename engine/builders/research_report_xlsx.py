@@ -239,6 +239,7 @@ def _catalogue_tax_notice(offer):
 
 
 def _site_status(position, issues):
+    """Summarize technical issue codes without asserting current product presence."""
     from ..equipment_output_policy import is_graftio_equipment, missing_own_price, MISSING_PRICE
     if position.is_unique or is_graftio_equipment(position):
         return "Поиск не нужен", MISSING_PRICE if missing_own_price(position, position.offers) else position.research_reason or "Цена из письма"
@@ -250,8 +251,6 @@ def _site_status(position, issues):
         return "Поиск не завершён", reason
     if "not_found" in codes:
         return "Не найдено по проверенным запросам", reason
-    if "price_on_request" in codes:
-        return "На карточке цена по запросу", reason
     if "out_of_stock" in codes:
         return "На карточке нет в наличии", reason
     if codes & {"article_mismatch", "page_article_mismatch", "product_mismatch", "listing", "not_direct_supplier"}:
@@ -328,7 +327,8 @@ def build_research_report(
     request: ResearchReportRequest, screenshot_links=None, context_links=None, *,
     interruption_reason=None, navigation_timings: list[tuple[int, int, float, int]] | None = None,
 ) -> bytes:
-    """Build the workbook from saved evidence, including any interruption and runner navigation metrics."""
+    """Build saved and partial reports, including source-bound quote requests and navigation."""
+    from ..source_quote import bound_price_on_request_url
     # A retained browser draft cannot bypass a newer server-known refusal.
     # This is review projection, not the final minimum-three admission gate.
     from ..search.base_db import refresh_receipt_snapshot, project_refresh_offers
@@ -525,6 +525,7 @@ def build_research_report(
             for offer in bucket or [None]:
                 chosen = offer is not None and _offer_key(offer) in selected
                 check = checks.get(host, {})
+                quote_source = ""
                 if offer is not None:
                     status = "Цена найдена" if offer_is_comparable(offer, position) else "Цена требует проверки"
                     reason = "; ".join(filter(None,[offer.unit_review_reason,unit_capture_review_reason(offer, position),seller_review_reason(offer, good_offers)]))
@@ -555,6 +556,9 @@ def build_research_report(
                         check = checks[host]
                         status = check_labels.get(check.get('status'), 'Проверка не завершена')
                         reason = check.get('reason','')
+                        quote_source = bound_price_on_request_url(check) if check.get('code') == 'price_on_request' else ''
+                        if quote_source:
+                            status = 'На карточке цена по запросу'
                     shot = ""
                 attempt = _latest_catalogue_attempt(position, host, offer)
                 if attempt and attempt.get('outcome') != 'observed':
@@ -565,7 +569,7 @@ def build_research_report(
                 values = [position.number, position.name, position.type_mark, host, group, status,
                           displayed_price, displayed_unit,
                           "Выбрано предварительно" if chosen else "Нет",
-                          offer.url if offer else next((i.url for i in issues_by_host.get(host, []) if i.url), ""),
+                          offer.url if offer else quote_source or next((i.url for i in issues_by_host.get(host, []) if i.url), ""),
                           shot or (("Нет доступного файла скриншота" if packaged else "В пакете со скриншотами") if offer and offer.screenshot_product else ""),
                           "; ".join(filter(None, [reason, _seller_origin_notice(offer)])), position.review_issue if position.needs_review and not position.review_accepted else "",
                           _checked_date(check.get('checked_at') or check.get('observed_at')),

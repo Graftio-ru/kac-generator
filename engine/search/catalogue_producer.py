@@ -96,10 +96,8 @@ def _interpret(text, raw):
         review = 'conditional_purchase_price'
     return raw, currency, vat, availability, terms, bool(review)
 
-def _bound_purchase(facts, image_store):
-    """Reparse the immutable producer frame, never caller/model price fields."""
-    text=facts.get('purchase_text','')
-    if not text:return None
+def _bound_main_facts(facts, image_store, *, allow_full_url=False):
+    """Read the exact, untruncated frame, with full-URL support only for diagnostics."""
     reference=(facts.get('main_facts') or {}).get('ref','')
     if not re.fullmatch(r'main_facts/[a-f0-9]{32}\.json',reference):raise CataloguePublicationError('catalogue_source_binding_invalid')
     root=image_store.root.resolve();folder=image_store.root/'main_facts';path=folder/Path(reference).name
@@ -112,13 +110,38 @@ def _bound_purchase(facts, image_store):
             or any(owned.get(k)!=facts.get(v) for k,v in [('purchase_text','purchase_text'),('owner_text','text'),('main_title','main_title'),('article','page_article'),('observed_at','captured_at')])
             or facts['main_facts'].get('observed_at')!=facts['captured_at']):raise ValueError('frame_changed')
         from .product_identity import canonical_card_url
-        if canonical_card_url(owned.get('document_url'))!=canonical_card_url(facts['url']).split('?')[0] or canonical_card_url(owned.get('requested_url'))!=canonical_card_url(facts.get('requested_url',facts['url'])).split('?')[0]:raise ValueError('frame_url_changed')
-        from ..source_quote import owned_purchase_facts
-        return owned_purchase_facts(text)
+        actual = canonical_card_url(facts['url'])
+        requested = canonical_card_url(facts.get('requested_url', facts['url']))
+        seen = canonical_card_url(owned.get('document_url')), canonical_card_url(owned.get('requested_url'))
+        legacy = actual.split('?')[0], requested.split('?')[0]
+        if seen != legacy and not (allow_full_url and actual and requested and seen == (actual, requested)):
+            raise ValueError('frame_url_changed')
+        return owned
     except (OSError,KeyError,TypeError,ValueError):raise CataloguePublicationError('catalogue_source_binding_invalid') from None
 
+
+def _bound_purchase(facts, image_store):
+    """Reparse the immutable producer frame, never caller/model price fields."""
+    from ..source_quote import owned_purchase_facts
+    if not facts.get('purchase_text'):
+        return None
+    return owned_purchase_facts(_bound_main_facts(facts, image_store)['purchase_text'])
+
+
+def _quote_only_notice(facts, image_store):
+    """Verify an optional report notice without weakening current owned-price checks."""
+    from ..source_quote import owned_price_on_request
+    if not facts.get('main_facts'):
+        return False
+    try:
+        frame = _bound_main_facts(facts, image_store, allow_full_url=True)
+    except CataloguePublicationError:
+        # Diagnostic proof is optional and cannot change source or price admission.
+        return False
+    return owned_price_on_request(frame['owner_text'], frame['main_title'], frame['purchase_text'])
+
 def publish_facts(store, identity, position, facts, *, image_store, offer=None, acquisition=None, verified_owner=False, observation_id=None):
-    """Internal server capture interface, never an endpoint for arbitrary dicts."""
+    """Persist native main product observations and report independently owned quote-only text."""
     from ..source_quote import primary_text,verified_owned_text
     from .catalogue_projection import _identity_reason
     from .product_identity import canonical_card_url, card_host
@@ -139,6 +162,11 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
     row=from_facts(facts)
     purchase=None if row and row.get('version')==2 else _bound_purchase(facts,image_store)
     raw = offer.listed_price_with_vat if offer is not None else None
+    # Quote-only wording is scoped to the main product, so unrelated cards in
+    # a wider rendered owner cannot supply its numeric price.
+    quote_only = (verified_owner and raw is None and not row
+                  and (purchase is None or purchase['raw_amount'] is None)
+                  and _quote_only_notice(facts, image_store))
     if row:
         from ..price_capture import _unit
         if offer is not None and (raw is not None and raw!=row['raw_amount'] or _unit(offer.price_unit)!=_unit(row['sale_unit'])):
@@ -155,7 +183,7 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         conditional=conditional or bool(purchase['reason'])
         sale=purchase['sale_unit']
     else:
-        raw, currency, vat, availability, terms, conditional = _interpret(text, raw)
+        raw, currency, vat, availability, terms, conditional = _interpret('' if quote_only else text, raw)
         sale = offer.price_unit if offer is not None else facts.get('sale_unit','')
     if row and row.get('version')==2:
         # Full immutable owner text stays in source_text; only the selected
@@ -262,8 +290,11 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
     from ..region_policy import region_status
     _, reason = _facts(observation.payload(),position)
     found = not reason and not seller_evidence_reason(seller_evidence) and bool(observation.seller_name) and valid_inn(observation.seller_inn) and region_status(values)!='incompatible'
+    # A report notice cannot substitute for price, identity or source verification.
+    price_on_request = bool(quote_only and not identity_reason and observation.state == 'unpriced')
     bounded_timeout(1) # Cancellation after capture/upload forbids publication.
-    store.append_observation(identity.key,observation,acquisition=acquisition,coverage_status='found' if found else 'review')
+    store.append_observation(identity.key,observation,acquisition=acquisition,
+                             coverage_status='found' if found else 'review',price_on_request=price_on_request)
     if store.resolve_observation(identity.key,observation.observation_id) is None:
         from .catalogue import CatalogueConflict
         raise CatalogueConflict('Capture publication was not admitted')

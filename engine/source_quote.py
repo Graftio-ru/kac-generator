@@ -49,6 +49,86 @@ def _price_clauses(text):
   result.append(clause)
  return result
 
+def _individual_price_notice(clause: str) -> bool:
+ """Identify individualized product pricing without treating a starting price as a request."""
+ individual = re.search(r'(?:цен[ауы]|стоимость)[^.!?\n]{0,100}(?:рассчитыва\w*|определя\w*|уточня\w*)\s+индивидуально', clause, re.I)
+ final_request = re.search(r'(?:окончательн\w*|точн\w*|финальн\w*)\s+(?:цен[ауы]|стоимость)[^.!?\n]{0,160}(?:уточн|менеджер|заявк|запрос|расч[её]т)', clause, re.I)
+ return bool(individual or final_request)
+
+
+PRICE_ON_REQUEST_REASON = 'На основной карточке цена предоставляется по запросу'
+
+
+def _quote_only_price_clause(value: str) -> bool:
+ """Recognize an explicit product price notice without terms conditioned on a customer."""
+ if re.search(r'клуб|по\s+карт[еы]|оптов|доставк|перевозк|минимальн|заказ\w*\s+от', value, re.I):
+  return False
+ direct = r'(?:цена|стоимость)(?: (?:товара|продукции))?\s*[:：—-]?\s*(?:по запросу|уточняется)\s*[.!]?'
+ return bool(re.fullmatch(direct, value, re.I) or (
+     re.match(r'^(?:стоимость|цена) (?:продукции|товара)\b', value, re.I)
+     and _individual_price_notice(value)))
+
+
+def owned_price_on_request(text: str, main_title: str, purchase_text: str) -> bool:
+ """Recognize a quote-only notice within verified main product pricing text.
+
+ The caller checks source ownership and product identity. A native purchase
+ panel, exact title followed by the notice, or exact title-price heading
+ can bind it. Cash in the main price scope and notices detached from it
+ keep the general review state.
+ """
+ from .price_capture import visible_prices
+ primary = re.split(r'(?im)^\s*(?:Другие товары(?: категории)?|Рекомендованные товары|Ваша корзина)\b',
+                    primary_text(text), maxsplit=1)[0]
+ lines = [' '.join(line.split()) for line in primary.splitlines() if line.strip()]
+ nonproduct_cash = re.compile(
+     r'^(?:Доставка|Стоимость доставки|Минимальн\w* (?:сумм\w*|заказ\w*)|Заказ (?:от|не менее))\b', re.I)
+ if visible_prices(purchase_text) or visible_prices(
+     '\n'.join(line for line in lines if not nonproduct_cash.match(line))
+ ):
+  return False
+ title = ' '.join(main_title.split())
+ if title:
+  heading = re.compile(re.escape(title) + r'\s*[:—-]?\s+(?:цена|стоимость)(?: за (?:единицу|товар))?\s*[:：]?', re.I)
+  article = re.compile(r'(?:Артикул(?: производителя| товара)?|арт\.|Код производителя)\s*[:：]?\s+[\w.-]+', re.I)
+  for index, line in enumerate(lines[:-1]):
+   following = lines[index + 1]
+   if heading.fullmatch(line) and (
+       re.fullmatch(r'(?:по запросу|уточняется)\s*[.!]?', following, re.I)
+       or _quote_only_price_clause(following)
+   ):
+    return True
+   if line.casefold() == title.casefold():
+    if article.fullmatch(following) and index + 2 < len(lines):
+     following = lines[index + 2]
+    if _quote_only_price_clause(following):
+     return True
+ return any(_quote_only_price_clause(' '.join(clause.split())) for clause in _price_clauses(purchase_text))
+
+
+def bound_price_on_request_url(check: dict) -> str:
+ """Return the published card URL only for current observation-backed review coverage."""
+ from .search.product_identity import canonical_card_url, card_host
+ observation = check.get('observation_id')
+ observed_at = check.get('observed_at')
+ host = check.get('host')
+ diagnostics = check.get('diagnostics')
+ if (check.get('status') != 'review' or check.get('product_presence') != 'observed'
+     or type(observation) is not str or not re.fullmatch(r'[a-f0-9]{32}', observation)
+     or type(observed_at) not in (int, float) or not 0 < observed_at < 10**12
+     or type(host) is not str or not host or type(diagnostics) is not list):
+  return ''
+ for item in diagnostics:
+  if (type(item) is not dict or item.get('code') != 'price_on_request'
+      or item.get('observation_id') != observation or item.get('observed_at') != observed_at):
+   continue
+  url = canonical_card_url(item.get('url'))
+  actual_host = card_host(url)
+  if actual_host == host or actual_host.endswith('.' + host):
+   return url
+ return ''
+
+
 def firm_price_role_reason(price_text,unit_text='',terms_text=''):
  """Selected currency roles and product-price disclosures, never order quantities."""
  amount=r'(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,]\d{1,2})?'
@@ -59,9 +139,7 @@ def firm_price_role_reason(price_text,unit_text='',terms_text=''):
   # A logistical/quantity notice cannot redefine the selected product amount.
   if re.search(r'доставк|перевозк|минимальн\w*\s+(?:сумм|заказ)|от\s*\d+\s*(?:м(?:етр)?|шт)',line,re.I) and not re.search(r'(?:цен[ауы]|стоимость)\s+(?:товар|продукц)',line,re.I):continue
   indicative=re.search(r'(?:ориентировочн\w*|приблизительн\w*|индикативн\w*|минимальн\w*)\s+(?:цен[ауы]|стоимость)|(?:цен[ауы]|стоимость)\s*[:—-]?\s*(?:ориентировочн\w*|приблизительн\w*|индикативн\w*|минимальн\w*|по\s+запросу)',line,re.I)
-  individual=re.search(r'(?:цен[ауы]|стоимость)(?:[^.!?\n]{0,100})(?:рассчитыва\w*|определя\w*|уточня\w*)\s+индивидуально',line,re.I)
-  final_request=re.search(r'(?:окончательн\w*|точн\w*|финальн\w*)\s+(?:цен[ауы]|стоимость)[^.!?\n]{0,160}(?:уточн|менеджер|заявк|запрос|расч[её]т)',line,re.I)
-  if indicative or individual or final_request:return 'Цена предварительная или требует индивидуального расчёта'
+  if indicative or _individual_price_notice(line):return 'Цена предварительная или требует индивидуального расчёта'
  return ''
 
 def _pricing_terms(text,listed):

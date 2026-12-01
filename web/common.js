@@ -1099,19 +1099,25 @@ function reviewPricesHtml(candidates, pi, focused = false) {
   return `<details class="research-diagnostics review-prices" open><summary>Цены для проверки: ${candidates.length} · не выбраны для сметы</summary><ul>${rows}</ul></details>`;
 }
 
-/** Present explicit observed quote-by-request checks without creating an offer or accepting foreign links. */
+/** Render observation-backed quote requests, rejecting unbound saved checks and foreign links. */
 function quoteRequestCards(position) {
   const cards = new Map();
   for (const check of position._sourceChecks || []) {
     if (check?.status !== "review" || check.code !== "price_on_request" || typeof check.host !== "string"
+        || check.product_presence !== "observed" || typeof check.observation_id !== "string"
+        || !/^[a-f0-9]{32}$/.test(check.observation_id)
+        || typeof check.observed_at !== "number" || !(check.observed_at > 0 && check.observed_at < 1e12)
         || !Array.isArray(check.diagnostics)) continue;
+    const configuredHost = check.host.toLowerCase().replace(/^www\./, "");
+    if (!configuredHost) continue;
     for (const item of check.diagnostics) {
-      if (item?.code !== "price_on_request" || typeof item.url !== "string") continue;
+      if (item?.code !== "price_on_request" || typeof item.url !== "string"
+          || item.observation_id !== check.observation_id || item.observed_at !== check.observed_at) continue;
       try {
         const source = new URL(item.url);
         const host = source.hostname.replace(/^www\./, "");
         if (!["http:", "https:"].includes(source.protocol) || source.username || source.password
-            || host !== check.host.toLowerCase().replace(/^www\./, "")) continue;
+            || (host !== configuredHost && !host.endsWith("." + configuredHost))) continue;
         const stamp = Number(item.observed_at ?? check.observed_at);
         const date = new Date(stamp * 1000);
         const observed = stamp > 0 && Number.isFinite(date.getTime())

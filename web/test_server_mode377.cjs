@@ -155,3 +155,22 @@ test('375 bound approval survives server normalization without client boolean gr
 test('server preserves meaningful processing-unavailable status without revealing key/provider setup',async()=>{
  const h=harness('server');h.c.reply=healthReply({llm_key:false});await h.run('checkEngine()');assert.match(h.el('serverStatus').textContent,/распознавание и поиск временно недоступны/i);assert(!h.el('serverStatus').textContent.includes('ключ'));assert.equal(h.el('reqHint').textContent,'');
 });
+
+
+/** Require durable observations and retain the configured supplier boundary in legacy restore. */
+test('quote requests render only for a current article observation on the configured supplier', function checkQuoteRequests() {
+ const h = harness('server');
+ h.c.check = {status: 'review', code: 'price_on_request', host: 'supplier.test',
+  diagnostics: [{code: 'price_on_request', url: 'https://region.supplier.test/card?variant=one'}]};
+ assert.equal(h.run('quoteRequestCards({_sourceChecks: [check]})'), '');
+ Object.assign(h.c.check, {product_presence: 'observed', observation_id: 'a'.repeat(32), observed_at: 1700000000});
+ assert.equal(h.run('quoteRequestCards({_sourceChecks: [check]})'), '');
+ Object.assign(h.c.check.diagnostics[0], {observation_id: 'b'.repeat(32), observed_at: 1700000000});
+ assert.equal(h.run('quoteRequestCards({_sourceChecks: [check]})'), '');
+ h.c.check.diagnostics[0].observation_id = h.c.check.observation_id;
+ const observed = h.run('quoteRequestCards({_sourceChecks: [check]})');
+ assert.match(observed, /Цена по запросу/);
+ assert.match(observed, /https:\/\/region\.supplier\.test\/card\?variant=one/);
+ h.c.check.diagnostics[0].url = 'https://not-supplier.test/card';
+ assert.equal(h.run('quoteRequestCards({_sourceChecks: [check]})'), '');
+});

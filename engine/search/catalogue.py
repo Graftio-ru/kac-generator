@@ -68,6 +68,9 @@ def safe_diagnostics(values):
   if type(value.get('http_status')) is int and 100<=value['http_status']<=599:item['http_status']=value['http_status']
   stamp=value.get('observed_at')
   if type(stamp) in (float,int) and math.isfinite(stamp) and 0<stamp<=time.time():item['observed_at']=stamp
+  observation=value.get('observation_id')
+  if item.get('code')=='price_on_request' and type(observation) is str and re.fullmatch(r'[a-f0-9]{32}',observation):
+   item['observation_id']=observation
   for field in ('url','failure_host'):
    try:
     if value.get(field):item[field]=_url(value[field]) if field=='url' else _host(value[field])
@@ -677,11 +680,12 @@ class CatalogueStore:
    old=db.execute('SELECT product_id FROM aliases WHERE alias=?',(alias.key,)).fetchone()
    if old and old[0]!=target.key:raise CatalogueConflict('Ambiguous alias')
    db.execute('INSERT OR REPLACE INTO aliases VALUES(?,?,?)',(alias.key,target.key,_json(dict(identity=a,observed_identity=o,source_url=source_url,observed_at=observed_at,source_title=source_title))));self._revision(db)
- def append_observation(self,product_id,observation,*,acquisition=None,coverage_status=None):
+ def append_observation(self,product_id,observation,*,acquisition=None,coverage_status=None,price_on_request=False):
   """Append an immutable owned observation after native identity/financial-source checks.
 
   Explicit known-card captures additionally require a durable same-operation
-  input link; ordinary/document publication keeps its existing contract.
+  input link. An owned quote-only statement is review metadata attached to
+  the new unpriced observation in the same commit, never a financial value.
   """
   from .known_capture_intent import require_owned_observation_link
   require_owned_observation_link(self,product_id,observation.observation_id)
@@ -690,6 +694,9 @@ class CatalogueStore:
   encoded=_json(payload)
   if coverage_status is not None and coverage_status not in {'found','review'}:raise ValueError('Invalid observed coverage')
   if coverage_status=='found' and (payload['state']!='observed' or observation.raw_amount is None):raise ValueError('Found coverage needs current observed price')
+  if type(price_on_request) is not bool or price_on_request and (
+      coverage_status != 'review' or payload['state'] != 'unpriced' or observation.raw_amount is not None):
+   raise ValueError('Quote-only coverage requires an unpriced observation')
   with self._connection(True) as db:
    self._known(db,product_id)
    if acquisition is not None and not self._admitted(db,acquisition,product_id):return False
@@ -714,7 +721,13 @@ class CatalogueStore:
    if coverage_status:
     from .purchase_preview import preview_reason_text
     reason=preview_reason_text(observation.unit_basis_reason) if coverage_status=='review' else ''
-    coverage=_json(dict(status=coverage_status,observed_at=observation.observed_at,reason=reason or 'Source observation recorded',product_presence='observed',observation_id=observation.observation_id))
+    coverage=dict(status=coverage_status,observed_at=observation.observed_at,reason=reason or 'Source observation recorded',product_presence='observed',observation_id=observation.observation_id)
+    if price_on_request:
+     from ..source_quote import PRICE_ON_REQUEST_REASON
+     coverage.update(reason=PRICE_ON_REQUEST_REASON, diagnostics=[dict(
+         code='price_on_request', url=payload['url'], reason=PRICE_ON_REQUEST_REASON,
+         observation_id=observation.observation_id, observed_at=observation.observed_at)])
+    coverage=_json(coverage)
     prior=self._decode(db.execute('SELECT payload FROM coverage WHERE product_id=? AND host=?',(product_id,observation.supplier_host)).fetchone()[0])
     if not prior.get('observed_at') or observation.observed_at>=prior['observed_at']:db.execute('UPDATE coverage SET payload=? WHERE product_id=? AND host=?',(coverage,product_id,observation.supplier_host))
    return True

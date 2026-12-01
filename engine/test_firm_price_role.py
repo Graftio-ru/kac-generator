@@ -47,6 +47,33 @@ class FirmPriceTests(unittest.TestCase):
   for terms in ('Стоимость доставки\nрассчитывается индивидуально','Минимальная сумма заказа\nрассчитывается индивидуально','Стоимость продукции\nДоставка\nрассчитывается индивидуально','Цена\nДоставка и оплата\nпо запросу'):
    self.assertEqual(source.firm_price_role_reason('100 ₽','Цена за1м',terms),'',terms)
    pos,offer=self.produce('100 ₽\nЦена за1м\n'+terms);self.assertTrue(offer_is_comparable(offer,pos),source.quote_review_reason(offer,pos))
+ def test_quote_only_notice_requires_owned_price_scope(self):
+  """Require a narrow offer or exact main heading; never borrow cash or terms."""
+  title='Угол DKC ABC123'
+  heading=title+' цена за единицу:'
+  individual='Стоимость продукции рассчитывается индивидуально. Чтобы узнать окончательную цену, необходимо оставить заявку.'
+  for text,purchase in (
+      (f'{title}\n{heading}\n{individual}\nДругие товары категории\nОт 178 руб.', ''),
+      (f'{title}\n{heading}\nПо запросу\nМинимальная сумма заказа 3000 руб.', ''),
+      (f'{title}\nАртикул: ABC123\nЦена по запросу', ''),
+      (title, 'Цена товара: по запросу'),
+      (title, 'Стоимость товара\nопределяется индивидуально')):
+   with self.subTest(text=text,purchase=purchase):
+    self.assertTrue(source.owned_price_on_request(text,title,purchase))
+  for text,purchase in (
+      (f'Общие условия магазина\nЦена по запросу\n{title}', ''),
+      (f'{title}\nКомплектующие\nДержатель DKC 344\nЦена по запросу', ''),
+      (f'{title}\nОтзывы\nЦена по запросу', ''),
+      (f'{title}\n{heading}\nСтоимость доставки рассчитывается индивидуально', ''),
+      (f'{title}\n{heading}\nЦена по запросу\nТекущая цена 100 руб.', ''),
+      (f'{title}\n{heading}\n{individual}', 'Текущая цена 100 руб.'),
+      (title, 'Ориентировочная цена'),
+      (title, 'Доставка\nПо запросу'),
+      (title, 'Стоимость доставки определяется индивидуально'),
+      (title, 'Стоимость продукции рассчитывается индивидуально для участников клуба')):
+   with self.subTest(text=text,purchase=purchase):
+    self.assertFalse(source.owned_price_on_request(text,title,purchase))
+
  def test_old_price_role_cannot_contaminate_current_price(self):
   pos,offer=self.produce('Старая цена\nот 200 ₽\nТекущая цена\n100 ₽\nЦена за1м')
   self.assertTrue(offer_is_comparable(offer,pos),source.quote_review_reason(offer,pos));self.assertNotIn('200',offer.source_quote_evidence['price_text'])

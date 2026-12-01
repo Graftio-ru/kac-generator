@@ -70,8 +70,8 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         self.job = "a" * 12
         self.operation = "b" * 32
 
-    def captured(self, url, *, rendered, position=None):
-        """Record native DOM evidence without a usable current price."""
+    def captured(self, url, *, rendered, position=None, quote_only=False, raw_only=False):
+        """Record immutable main-card evidence, optionally with a raw, unqualified price."""
         from httpx import Request, Response
         from .search.product_identity import rendered_identity
 
@@ -79,12 +79,22 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         title = "Изделие " + code
         body = f"<main><h1>{title}</h1><p>Артикул: {code}</p><p>Уточнить стоимость</p></main>"
         text = f"{title}\nАртикул: {code}\nУточнить стоимость"
+        if quote_only:
+            notice = "Стоимость продукции рассчитывается индивидуально. Чтобы узнать окончательную цену, необходимо оставить заявку."
+            heading = f"{title} цена за единицу:"
+            unrelated = "Другие товары категории"
+            text += f"\n{heading}\n{notice}\n{unrelated}\nОт 178 руб./шт"
+            body = body.replace("</main>", f"<h2>{heading}</h2><p>{notice}</p><h2>{unrelated}</h2>"
+                                "<p>От 178 руб./шт</p></main>")
+        if raw_only:
+            text += "\n3 450 ₽\n1 шт. на сумму 3 450 ₽"
+            body = body.replace("</main>", "<p>3 450 ₽</p><p>1 шт. на сумму 3 450 ₽</p></main>")
         frame = dict(document_url=url, main_title=title, article=code, owner_text=text, purchase_text="",
                      owner_bound=True, owner_truncated=False, observed_at=time.time())
         with patch.object(http_card, "CACHE_DIR", self.cache):
             if rendered:
                 owner = http_card.save_rendered_dom(body, frame, url)
-                record = dict(frame, version=1, role="main_card_facts", rendered_source=owner)
+                record = dict(frame, version=1, role="main_card_facts", rendered_source=owner, requested_url=url)
                 path = self.cache / "main_facts" / ("c" * 32 + ".json")
                 path.parent.mkdir(exist_ok=True)
                 raw = json.dumps(record, ensure_ascii=False).encode()
@@ -257,7 +267,7 @@ class CaptureSourceArchiveTests(unittest.TestCase):
                                       acquisition=acquisition, owner=self.job, receipt={"status": "unconfirmed"})
         self.assertEqual(store.pending_acquisition_input(acquisition, owner=self.job, host=host, url=url), pending)
 
-    def native_job_archive(self, *, refuse_report, via_control=False, stall_transfer=False):
+    def native_job_archive(self, *, refuse_report, via_control=False, stall_transfer=False, quote_only=False, raw_only=False):
         """Exercise capture, snapshot and report publication, optionally refusing its artifact ACK."""
         from openpyxl import load_workbook
         from . import app
@@ -282,14 +292,19 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         fixture.stack.enter_context(patch.object(agent, "CACHE_DIR", self.cache))
         fixture.stack.enter_context(patch.object(http_card, "CACHE_DIR", self.cache))
         fixture.stack.enter_context(patch.object(settings, "s3_capture_source_archive_via_control", via_control))
+        if quote_only or raw_only:
+            from .search.catalogue_images import CatalogueImageStore
+
+            fixture.stack.enter_context(patch.object(app, "_catalogue_image_store", return_value=CatalogueImageStore(self.cache)))
         if not via_control:
             fixture.stack.enter_context(patch("engine.search.acquisition_source_archive.configured_archive",
                                               return_value=self.archive))
         position = PositionIn(number=55, name="Изделие", type_mark="ABC123", unit="шт", qty=1)
 
         def capture(_browser, url, *_args, **_kwargs):
-            """Supply only the native immutable supplier capture, with no cash amount."""
-            return self.captured(url, rendered=True, position=position)[0]
+            """Supply the immutable supplier capture without a proved normalized price."""
+            return self.captured(url, rendered=True, position=position,
+                                 quote_only=quote_only, raw_only=raw_only)[0]
 
         def extract(snapshots):
             """Return the deterministic fixture model observation, without any price."""
@@ -367,6 +382,16 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         row = snapshot["rows"][0]
         self.assertEqual(row["found"], 0)
         self.assertFalse(row["offers"])
+        if quote_only:
+            candidate = row["candidates"][0]
+            self.assertIsNone(candidate["listed_price_with_vat"])
+            current_check = next(check for check in row["source_checks"] if check["host"] == "s0.test")
+            self.assertEqual(current_check["code"], "price_on_request")
+        if raw_only:
+            candidate = row["candidates"][0]
+            self.assertEqual(candidate["listed_price_with_vat"], 3450)
+            self.assertEqual(candidate["price_unit"], "unknown")
+            self.assertTrue(candidate["unit_review_required"])
         capture_attempts = [item["card_operation"] for item in row["catalogue_refresh_attempts"]
                             if "capture_archive" in item.get("card_operation", {}).get("evidence", {})]
         expected_status = "transfer_unconfirmed" if via_control else "stored"
@@ -422,6 +447,23 @@ class CaptureSourceArchiveTests(unittest.TestCase):
             book = load_workbook(BytesIO(raw), read_only=True)
             try:
                 self.assertIn("Предложения", book.sheetnames)
+                if quote_only:
+                    matrix = book["Позиции × сайты"]
+                    row = next(values for values in matrix.values if values[3] == "s0.test")
+                    self.assertEqual(row[5], "На карточке цена по запросу")
+                    self.assertIsNone(row[6])
+                    self.assertEqual(row[8], "Нет")
+                    self.assertEqual(row[9], "https://s0.test/card?variant=one")
+                    self.assertIn("по запросу", row[11])
+                    self.assertTrue(row[13])
+                if raw_only:
+                    terms = list(book["Предложения"].values)
+                    priced = next(values for values in terms if values[8] == "https://s0.test/card?variant=one")
+                    self.assertEqual(priced[12], 3450)
+                    self.assertEqual(priced[7], "Не подтверждена")
+                    self.assertEqual(priced[16], "Нет")
+                    self.assertIsNone(priced[18])
+                    self.assertNotIn(" = ", priced[20])
             finally:
                 book.close()
 
@@ -541,3 +583,41 @@ class CaptureSourceArchiveTests(unittest.TestCase):
               TestClient(app.app) as client):
             self.assertEqual(client.get("/healthz").status_code, 200)
             self.assertIsNone(app.app.state.capture_spool)
+
+
+    def test_quote_only_frame_does_not_expand_financial_url_binding(self):
+        """Permit exact query-bearing frames for the notice, without qualifying a price."""
+        from .search.catalogue_images import CatalogueImageStore
+        from .search.catalogue_producer import CataloguePublicationError, _bound_purchase, _quote_only_notice
+
+        url = "https://s0.test/card?variant=one"
+        capture, _ = self.captured(url, rendered=True, quote_only=True)
+        facts = capture.facts()
+        images = CatalogueImageStore(self.cache)
+        self.assertTrue(_quote_only_notice(facts, images))
+
+        frame_path = self.cache / facts["main_facts"]["ref"]
+        frame = json.loads(frame_path.read_bytes())
+        panel = "Текущая цена 100 руб.\nЕдиница измерения: шт"
+        frame["purchase_text"] = facts["purchase_text"] = panel
+        exact = json.dumps(frame).encode()
+        frame_path.write_bytes(exact)
+        facts["main_facts"]["sha256"] = _hash(exact)
+        with self.assertRaisesRegex(CataloguePublicationError, "Привязка исходных данных"):
+            _bound_purchase(facts, images)
+
+        frame.update(document_url=url.split("?")[0], requested_url=url.split("?")[0])
+        legacy = json.dumps(frame).encode()
+        frame_path.write_bytes(legacy)
+        facts["main_facts"]["sha256"] = _hash(legacy)
+        self.assertEqual(_bound_purchase(facts, images)["raw_amount"], 100)
+        self.assertFalse(_quote_only_notice(facts, images))
+
+    def test_native_archived_quote_only_card_reaches_both_reports(self):
+        """Keep the original archived card and honest site status through native terminal delivery."""
+        self.native_job_archive(refuse_report=False, via_control=True, quote_only=True)
+
+
+    def test_native_archived_raw_amount_without_owned_unit_is_review_only(self):
+        """Keep verified raw cash in native XLSX/ZIP without selection or conversion."""
+        self.native_job_archive(refuse_report=False, via_control=True, raw_only=True)

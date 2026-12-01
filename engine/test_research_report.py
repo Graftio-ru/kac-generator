@@ -11,6 +11,43 @@ from engine.app import app
 
 
 class ResearchReportTests(unittest.TestCase):
+    def test_quote_only_matrix_requires_the_same_published_observation(self):
+        """Keep legacy and mixed diagnostics review-only and retain existing offers."""
+        url='https://supplier.test/card'
+        issue=dict(code='price_on_request',reason='Техническое замечание о цене',url=url)
+        observation='a'*32
+        stamp=1700000000
+        check=dict(status='review',code='price_on_request',host='supplier.test',
+                   reason='Требуется проверка',product_presence='observed',
+                   observation_id=observation,observed_at=stamp,diagnostics=[issue])
+        bound=dict(issue,observation_id=observation,observed_at=stamp)
+
+        def position(number, checks, *, offers=None):
+            """Keep the supplied pricing and diagnostic combinations in separate report rows."""
+            return dict(number=number,name='Изделие',type_mark='ABC123',unit='шт',qty=1,
+                        source_checks=checks,diagnostics=[issue],offers=offers or [])
+
+        positions=[
+            position(1,[]),
+            position(2,[check]),
+            position(3,[dict(check,diagnostics=[dict(bound,observation_id='b'*32)])]),
+            position(4,[dict(check,diagnostics=[bound])]),
+            position(5,[dict(check,code='supplier_card_network_error',diagnostics=[bound])]),
+            position(6,[check],offers=[dict(price_with_vat=555,url=url+'?variant=old',price_unit='шт')]),
+        ]
+        response=TestClient(app).post('/research/report',json={'positions':positions})
+        self.assertEqual(response.status_code,200)
+        with BytesIO(response.content) as stream:
+            workbook=load_workbook(stream,read_only=True)
+            try:
+                rows={row[0]:row for row in workbook['Позиции × сайты'].values if row[3]=='supplier.test'}
+                self.assertEqual([number for number,row in rows.items()
+                                  if row[5]=='На карточке цена по запросу'],[4])
+                self.assertEqual((rows[4][8],rows[4][9]),('Нет',url))
+                self.assertEqual((rows[6][6],rows[6][9]),(555,url+'?variant=old'))
+            finally:
+                workbook.close()
+
     def test_normalized_metre_price_is_not_labelled_as_piece_price(self):
         response = TestClient(app).post('/research/report', json={'positions': [{
             'number': 24, 'name': 'Лоток L3000', 'unit': 'м', 'qty': 16,

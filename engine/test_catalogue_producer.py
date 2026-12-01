@@ -227,6 +227,61 @@ class CatalogueProducerTests(unittest.TestCase):
         self.assertEqual(photo.call_count,1)
         self.assertEqual(records[0]['context_capture_review_reason'],'TimeoutError')
 
+    def test_native_early_quote_requests_publish_only_for_matched_main_article(self):
+        """Pass the browser's real early refusal through neutral source and catalogue publication."""
+        from unittest.mock import MagicMock
+        from .search import agent
+        from .app import _catalogue_source_checks
+
+        browser=MagicMock()
+        frame_root=self.root/'main_facts'
+        frame_root.mkdir()
+        for code in ('ABC123','XYZ789'):
+            with self.subTest(observed_article=code):
+                url='https://shop.test/product/neutral'
+                store=CatalogueStore(self.root/f'{code}.sqlite3')
+                store.acquire_unknown(self.identity,['shop.test'],owner='test')
+                title=f'Изделие {code}'
+                text=f'{title}\nАртикул: {code}\nЦена по запросу'
+                page=MagicMock()
+                page.url=page._kac_document_url=url
+                page._kac_response_status=200
+                page.inner_text.return_value=text
+                page.locator.return_value.count.return_value=1
+                page.locator.return_value.first.inner_text.return_value=title
+                browser.page.return_value.__enter__.return_value=page
+                coherent=dict(kind='explicit_price_on_request',owner_bound=True,owner_truncated=False,
+                    body=text,owner_text=text,purchase_text='',main_title=title,article=code,
+                    document_title='',document_url=url,observed_at=time.time())
+                stored=dict(coherent, requested_url=url, version=1, role='main_card_facts')
+                frame=frame_root/(uuid.uuid4().hex+'.json')
+                raw=json.dumps(stored,ensure_ascii=False).encode()
+                frame.write_bytes(raw)
+                locator=dict(ref='main_facts/'+frame.name,sha256=hashlib.sha256(raw).hexdigest(),
+                             observed_at=coherent['observed_at'])
+
+                def capture(actual_browser,position,requested_url,*,neutral_sink):
+                    """Enter the same native DOM-refusal path as the normal collector."""
+                    return agent._capture_rendered_card(actual_browser,requested_url,requested_url,
+                        'shop.test',position.type_mark,position.name,position.unit,position.qty,'',set(),
+                        time.monotonic()+10,neutral_sink=neutral_sink),None
+
+                with (patch.object(agent,'_render_observation',return_value=({'observation_status':'observed'},{})),
+                      patch.object(agent,'_wait_main_card_facts',return_value=(coherent,locator)),
+                      patch.object(agent,'_admit_card_text',side_effect=AssertionError('Price admission')),
+                      patch.object(agent,'CACHE_DIR',self.root)):
+                    observation=capture_and_publish(store,self.identity,self.pos,url,browser=browser,
+                                                    image_store=self.images,capture=capture)
+                self.assertIsNone(observation.raw_amount)
+                product=store.lookup(self.identity)
+                check=_catalogue_source_checks(product,['shop.test'])[0]
+                self.assertEqual(check['observation_id'],observation.observation_id)
+                self.assertEqual(check.get('code'),'price_on_request' if code=='ABC123' else None)
+                if code=='ABC123':
+                    self.assertEqual(check['diagnostics'][0]['url'],url)
+                else:
+                    self.assertEqual(observation.state,'identity_conflict')
+
     def test_native_success_reuses_early_owned_screenshot_once(self):
         from unittest.mock import MagicMock
         from .search import agent

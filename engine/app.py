@@ -322,6 +322,9 @@ def _catalogue_supplier_deferred_reason(saved, deferred):
 
 
 def _catalogue_source_checks(product,hosts=None,*,ambiguous=False,reason=''):
+    """Project supplier coverage, with quote-only status requiring a source observation."""
+    from .source_quote import bound_price_on_request_url
+
     checks = []
     for host in (list(product['coverage']) if hosts is None else list(dict.fromkeys(hosts))):
         missing=host not in product['coverage']
@@ -336,6 +339,8 @@ def _catalogue_source_checks(product,hosts=None,*,ambiguous=False,reason=''):
         if saved.get('diagnostics'):
             diagnostic = _catalogue_card_review_diagnostic(saved['diagnostics'])
             check.update({k:v for k,v in diagnostic.items() if k in {'code','failure_source','failure_scope','failure_cause','http_status','transport_error_code','failure_host'}})
+            if check.get('code') == 'price_on_request' and not bound_price_on_request_url(check):
+                check.pop('code')
         if check['status'] == 'unknown':
             check.update(status='incomplete', code='catalogue_unchecked',
                          reason=saved['reason'] if missing else 'В каталоге нет сохранённой проверки этого ресурса')
