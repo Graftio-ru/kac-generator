@@ -488,8 +488,26 @@ function refreshCoverage(p) {
   if (!p._catalogueRead) p._researchStatus = sources.size >= 3 ? "complete" : p._found ? "partial" : "failed";
 }
 
-const POSITION_FILTERS = { all: "Все", review: "Требуют проверки", active: "В работе", priced: "С ценой" };
-const estimatorReviewView = { positions: null, filter: "all", selected: null, previousIndex: 0 };
+const POSITION_FILTERS = { all: "Все", priced: "С найденной ценой", selected: "С выбранной ценой",
+  review: "Требуют проверки", active: "В работе", idle: "Ещё не искали" };
+const POSITION_PAGE_SIZE = 10;
+const estimatorReviewView = { positions: null, filter: "all", selected: null, previousIndex: 0, page: 0, query: "" };
+
+/** Count distinct positive observations; only currently eligible editor offers count as selected. */
+function estimatorPricingState(position) {
+  const found = [...position.offers, ...reviewPriceCandidates(position)].filter((offer) =>
+    [offer.raw_amount, offer.listed_price_with_vat, offer.price_with_vat].some((amount) =>
+      Number.isFinite(Number(amount)) && Number(amount) > 0));
+  return { found: new Set(found.map(reviewObservationKey)).size, selected: position.offers.filter(researchPriceEligible).length };
+}
+
+/** Keep pricing filters independent of the current review or progress status. */
+function estimatorFilterMatches(state, filter) {
+  if (filter === "all") return true;
+  if (filter === "priced") return state.prices.found > 0;
+  if (filter === "selected") return state.prices.selected > 0;
+  return state.filter === filter;
+}
 
 /** Detect the estimator's focused workspace without changing the base-manager view. */
 function hasEstimatorWorkspace() {
@@ -498,6 +516,12 @@ function hasEstimatorWorkspace() {
 
 /** Describe the next thing that needs attention without granting financial eligibility. */
 function estimatorPositionState(position) {
+  const state = estimatorPositionReviewState(position);
+  return { ...state, prices: estimatorPricingState(position) };
+}
+
+/** Explain what a position needs next, independently of saved or selected prices. */
+function estimatorPositionReviewState(position) {
   if (position._searching || ["pending", "running"].includes(position._researchStatus)) {
     return { filter: "active", text: position._researchStatus === "pending" ? "Ожидает поиска" : "Поиск продолжается" };
   }
@@ -516,13 +540,16 @@ function estimatorPositionState(position) {
   if (position.offers.some((offer) => Number(offer.price_with_vat) > 0)) {
     return { filter: "priced", text: "Есть цена в предложениях" };
   }
-  return { filter: "review", text: position.is_unique ? "Нет цены из письма" : "Нет выбранных цен" };
+  if (position.is_unique) return { filter: "review", text: "Нет цены из письма" };
+  if (!position._searched) return { filter: "idle", text: "Поиск не запускался" };
+  return { filter: "review", text: "Нет выбранной цены" };
 }
 
 /** Reset presentation state when a different estimate or draft replaces the position array. */
 function syncEstimatorReviewView() {
   if (estimatorReviewView.positions !== positions) {
-    Object.assign(estimatorReviewView, { positions, filter: "all", selected: null, previousIndex: 0 });
+    Object.assign(estimatorReviewView, { positions, filter: "all", selected: null, previousIndex: 0, page: 0, query: "" });
+    if ($("positionQuery")) $("positionQuery").value = "";
   }
 }
 
@@ -537,13 +564,37 @@ function selectEstimatorPosition(index, { showEvidence = false, focusHeading = f
     return;
   }
   syncEstimatorReviewView();
-  if (estimatorReviewView.filter !== "all" && estimatorReviewView.filter !== estimatorPositionState(position).filter) {
-    estimatorReviewView.filter = "all";
+  const view = estimatorReviewView;
+  if (!estimatorFilterMatches(estimatorPositionState(position), view.filter)) view.filter = "all";
+  if (!estimatorQueryMatches(position, view.query)) {
+    view.query = "";
+    $("positionQuery").value = "";
   }
-  estimatorReviewView.selected = position;
+  const matching = positions.filter((candidate) => estimatorFilterMatches(estimatorPositionState(candidate), view.filter)
+    && estimatorQueryMatches(candidate, view.query));
+  view.page = Math.floor(matching.indexOf(position) / POSITION_PAGE_SIZE);
+  view.selected = position;
   renderPositions();
-  if (focusHeading) $("positionDetailTitle")?.focus();
+  if (focusHeading) {
+    showEstimatorDetail();
+    $("positionDetailTitle")?.focus();
+  }
 }
+
+/** Open the native modal while keeping common editor controls mounted in it. */
+function showEstimatorDetail() {
+  const dialog = $("positionDetailDialog");
+  if (dialog && !dialog.open) dialog.showModal();
+}
+
+/** Return focus to the current source row or to search if the row was removed. */
+function restoreEstimatorDetailTrigger() {
+  const index = positions.indexOf(estimatorReviewView.selected);
+  const opener = $("positionPicker").querySelector(`[data-position-select="${index}"]`);
+  (opener || $("positionQuery"))?.focus();
+}
+
+$("positionDetailDialog")?.addEventListener?.("close", restoreEstimatorDetailTrigger);
 
 /** Place keyboard focus at the first editable field after manual entry or adding a row. */
 function focusEstimatorPosition(index, field = "name") {
@@ -554,6 +605,7 @@ function focusEstimatorPosition(index, field = "name") {
   }
   positions[index]._editorOpen = true;
   selectEstimatorPosition(index);
+  showEstimatorDetail();
   const control = Array.from($("posList")?.querySelectorAll?.("[data-p][data-f]") || [])
     .find((element) => Number(element.dataset.p) === index && element.dataset.f === field);
   (control || $("positionDetailTitle"))?.focus();
@@ -568,13 +620,14 @@ function estimatorPositionMeta(position) {
 function updateEstimatorPositionLabel(index) {
   if (!hasEstimatorWorkspace()) return;
   const position = positions[index];
-  const option = $("positionPicker").querySelector(`[data-position-select="${index}"]`);
+  const option = $("positionPicker").querySelector(`[data-position-select="${index}"]`)?.closest("tr");
   if (option) {
     option.querySelector(".position-select-number").textContent = `№${position.number}`;
     option.querySelector(".position-select-name > span").textContent = position.name.trim() || "Новая позиция";
     const meta = option.querySelector(".position-select-meta");
-    meta.textContent = estimatorPositionMeta(position);
+    meta.textContent = position.type_mark;
     meta.hidden = !meta.textContent;
+    option.querySelector(".position-select-qty").textContent = position.qty > 0 ? `${position.qty} ${position.unit}` : "—";
   }
   const heading = $("positionDetailTitle");
   if (heading) heading.textContent = position.name.trim() || `Позиция №${position.number}`;
@@ -611,10 +664,16 @@ function renderEstimatorReviewWorkspace(list) {
   syncEstimatorReviewView();
   const view = estimatorReviewView;
   const rows = positions.map((position, index) => ({ position, index, state: estimatorPositionState(position) }));
-  const matching = rows.filter(({ state }) => view.filter === "all" || state.filter === view.filter);
-  const selected = rows.find(({ position }) => position === view.selected);
+  const matching = rows.filter(({ position, state }) => estimatorFilterMatches(state, view.filter)
+    && estimatorQueryMatches(position, view.query));
+  view.page = Math.min(view.page, Math.max(0, Math.ceil(matching.length / POSITION_PAGE_SIZE) - 1));
+  const start = view.page * POSITION_PAGE_SIZE;
+  const visible = matching.slice(start, start + POSITION_PAGE_SIZE);
+  const detail = $("positionDetailDialog");
+  const selected = (detail?.open ? rows : visible).find(({ position }) => position === view.selected);
+  if (detail?.open && !selected) detail.close();
   const focused = selected ? currentPositionControl(list) : null;
-  const nearest = matching.find(({ index }) => index >= view.previousIndex) || matching[matching.length - 1];
+  const nearest = visible.find(({ index }) => index >= view.previousIndex) || visible[0];
   const current = selected || nearest;
   if (!selected && current) current.position._open = true;
   view.selected = current?.position || null;
@@ -623,23 +682,50 @@ function renderEstimatorReviewWorkspace(list) {
   const picker = $("positionPicker");
   const priorFilter = filters.contains(document.activeElement) ? document.activeElement.dataset.positionFilter : "";
   const priorPicker = picker.contains(document.activeElement) ? document.activeElement.dataset.positionSelect : "";
-  const pickerScroll = picker.scrollTop;
   filters.innerHTML = Object.entries(POSITION_FILTERS).map(([key, title]) => {
-    const count = key === "all" ? rows.length : rows.filter(({ state }) => state.filter === key).length;
+    const count = rows.filter(({ state }) => estimatorFilterMatches(state, key)).length;
     return `<button type="button" class="ghost position-filter" data-position-filter="${key}" aria-pressed="${view.filter === key}">${title} <span>${count}</span></button>`;
   }).join("");
-  picker.innerHTML = matching.length ? matching.map(({ position, index, state }) => `
-    <button type="button" class="ghost position-select" data-position-select="${index}" data-kind="${state.filter}" aria-pressed="${position === view.selected}" aria-controls="posList">
-      <span class="position-select-number">№${esc(position.number)}</span>
-      <span class="position-select-name"><span>${esc(position.name.trim() || "Новая позиция")}</span><small class="position-select-meta" ${estimatorPositionMeta(position) ? "" : "hidden"}>${esc(estimatorPositionMeta(position))}</small></span>
-      <span class="position-select-status">${esc(state.text)}</span>
-    </button>`).join("") : '<p class="hint">В этой группе нет позиций.</p>';
-  picker.scrollTop = pickerScroll;
+  picker.innerHTML = visible.length ? visible.map(estimatorPositionTableRow).join("")
+    : '<tr><td colspan="6">Позиции по этому фильтру не найдены.</td></tr>';
+  $("positionRange").textContent = matching.length ? `${start + 1}–${Math.min(start + POSITION_PAGE_SIZE, matching.length)} из ${matching.length}` : "0 позиций";
+  $("positionPrevious").disabled = view.page === 0;
+  $("positionNext").disabled = start + POSITION_PAGE_SIZE >= matching.length;
   list.innerHTML = current ? posHtml(current.position, current.index, true)
     : '<p class="hint">Выберите другую группу, чтобы увидеть позиции.</p>';
   if (priorFilter) filters.querySelector(`[data-position-filter="${priorFilter}"]`)?.focus({ preventScroll: true });
   else if (priorPicker) picker.querySelector(`[data-position-select="${priorPicker}"]`)?.focus({ preventScroll: true });
   else restorePositionControl(list, focused);
+}
+
+/** Locate source numbers exactly, or match the name or article without mutating input. */
+function estimatorQueryMatches(position, query) {
+  if (!query) return true;
+  if (/^\d+$/.test(query)) return position.number === Number(query);
+  return [position.name, position.type_mark].some((value) => String(value).toLocaleLowerCase("ru").includes(query));
+}
+
+/** Provide readable full-width rows and the same accessible position selection action. */
+function estimatorPositionTableRow({ position, index, state }) {
+  return `<tr data-selected="${position === estimatorReviewView.selected}">
+    <td class="position-select-number">№${esc(position.number)}</td>
+    <td class="position-select-name"><span>${esc(position.name.trim() || "Новая позиция")}</span><small class="position-select-meta" ${position.type_mark ? "" : "hidden"}>${esc(position.type_mark)}</small></td>
+    <td class="position-select-qty">${position.qty > 0 ? esc(`${position.qty} ${position.unit}`) : "—"}</td>
+    <td>${state.prices.found || "—"}</td><td>${state.prices.selected || "—"}</td>
+    <td><span class="position-select-status" data-kind="${state.filter}">${esc(state.text)}</span>
+      <button type="button" class="workflow-button workflow-button-small" data-position-select="${index}" aria-pressed="${position === estimatorReviewView.selected}" aria-controls="posList" aria-label="Открыть позицию №${esc(position.number)}">Открыть</button></td>
+    </tr>`;
+}
+
+/** Apply a search or page change without altering positions or their source indices. */
+function browseEstimatorPositions(event) {
+  syncEstimatorReviewView();
+  const view = estimatorReviewView;
+  if (event.currentTarget.id === "positionQuery") {
+    view.query = event.currentTarget.value.trim().toLocaleLowerCase("ru");
+    view.page = 0;
+  } else view.page += event.currentTarget.id === "positionPrevious" ? -1 : 1;
+  renderPositions();
 }
 
 const positionFilters = $("positionFilters");
@@ -650,13 +736,17 @@ function filterEstimatorPositions(event) {
   syncEstimatorReviewView();
   const view = estimatorReviewView;
   view.filter = button.dataset.positionFilter;
-  if (view.filter !== "all" && view.selected && estimatorPositionState(view.selected).filter !== view.filter) {
+  view.page = 0;
+  if (view.selected && !estimatorFilterMatches(estimatorPositionState(view.selected), view.filter)) {
     view.selected = null;
     view.previousIndex = 0;
   }
   renderPositions();
 }
 if (positionFilters) positionFilters.addEventListener("click", filterEstimatorPositions);
+$("positionQuery")?.addEventListener?.("input", browseEstimatorPositions);
+$("positionPrevious")?.addEventListener?.("click", browseEstimatorPositions);
+$("positionNext")?.addEventListener?.("click", browseEstimatorPositions);
 
 const positionPicker = $("positionPicker");
 /** Open a master-list item with its evidence and give the detail heading keyboard focus. */
@@ -1289,7 +1379,10 @@ function _bindPosList() {
         positions[pi]._sourceReviewed = false;
         positions[pi].review_accepted = false;
       }
-      if (["number", "name", "type_mark", "unit", "qty"].includes(f)) updateEstimatorPositionLabel(pi);
+      if (["number", "name", "type_mark", "unit", "qty"].includes(f)) {
+        updateEstimatorPositionLabel(pi);
+        if (typeof onPositionsRendered === "function") onPositionsRendered();
+      }
       if (["is_unique", "reviewed", "review_accepted"].includes(f)) renderPositions();
     }
   });
@@ -1574,7 +1667,8 @@ function remoteCommands() { return window.KAC_RUNTIME?.executionMode === 'remote
 function pendingCommand(kind) {
   try { return JSON.parse(localStorage.getItem('estimator-command-'+kind)||'null'); } catch { return null; }
 }
-async function awaitCommand(kind, pending) {
+/** Observe an acknowledged command with GET and expose progress to the active stage. */
+async function awaitCommand(kind, pending, onUpdate) {
   if (!pending?.job_id || !/^[a-f0-9]{12}$/.test(pending.job_id)) throw new Error('Идентификатор задания не подтверждён');
   for (;;) {
     const response=await requireOk(await fetch(`${engineUrl()}/jobs/${pending.job_id}`));
@@ -1586,11 +1680,13 @@ async function awaitCommand(kind, pending) {
       throw new Error(state.error||'Задание остановлено; автоматический повтор запрещён');
     }
     const summary=document.getElementById('baseSummary');
-    if (summary) summary.textContent=state.dispatch_state==='queued'?'Задание в очереди; ожидаем runner.':state.step||'Runner обрабатывает задание…';
+    if (onUpdate) onUpdate(state);
+    else if (summary) summary.textContent=state.dispatch_state==='queued'?'Задание в очереди; ожидаем runner.':state.step||'Runner обрабатывает задание…';
     await new Promise(resolve=>setTimeout(resolve,1500));
   }
 }
-async function submitCommand(kind,body,fingerprint) {
+/** Persist the command key before POST and poll the acknowledged ID. */
+async function submitCommand(kind,body,fingerprint,onUpdate) {
   let pending=pendingCommand(kind);
   if (pending && pending.fingerprint!==fingerprint) throw new Error('Предыдущее задание не завершено. Восстановите его результат перед новой отправкой.');
   if (!pending) {
@@ -1604,7 +1700,7 @@ async function submitCommand(kind,body,fingerprint) {
     if (!ack || typeof ack.job_id!=='string'||!/^[a-f0-9]{12}$/.test(ack.job_id)) throw new Error('Отправка не подтверждена; ключ сохранён');
     pending.job_id=ack.job_id;localStorage.setItem('estimator-command-'+kind,JSON.stringify(pending));
   }
-  return awaitCommand(kind,pending);
+  return awaitCommand(kind,pending,onUpdate);
 }
 function consumeCommand(kind) { const pending=pendingCommand(kind); if(pending?.job_id) localStorage.setItem('estimator-command-last-'+kind,JSON.stringify(pending)); localStorage.removeItem('estimator-command-'+kind); }
 function lastCommand(kind) { try { return JSON.parse(localStorage.getItem('estimator-command-last-'+kind)||'null'); } catch { return null; } }

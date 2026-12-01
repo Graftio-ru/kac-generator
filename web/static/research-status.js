@@ -10,7 +10,7 @@ const researchPresentation = (() => {
     complete: "цены найдены",
     partial: "частичный результат",
     review: "есть предложения для проверки",
-    failed: "цен нет",
+    failed: "подтверждённых цен нет",
     skipped: "поиск пропущен",
     stale: "данные изменены",
     error: "ошибка поиска",
@@ -22,15 +22,15 @@ const researchPresentation = (() => {
    */
   function hasCandidatePrice(candidate) {
     if (!candidate || typeof candidate !== "object") return false;
-    const amounts = [candidate.listed_price_with_vat, candidate.price_with_vat];
+    const amounts = [candidate.raw_amount, candidate.listed_price_with_vat, candidate.price_with_vat];
     // A numeric raw price is evidence of a candidate, never financial approval.
     return amounts.some((amount) => typeof amount === "number" && Number.isFinite(amount) && amount > 0);
   }
 
   /**
    * Map native/API or position-view state to a display state without mutation.
-   * Only terminal failed-with-price becomes review; active work and actual
-   * error/stale states retain their meaning. Existing coverage rules stay intact.
+   * Only terminal failed-with-price becomes review, including saved/editor offers.
+   * Active work and actual error/stale states retain their meaning.
    */
   function displayStatus(record) {
     if (!record || typeof record !== "object") return "";
@@ -41,7 +41,8 @@ const researchPresentation = (() => {
     }
     const candidates = Array.isArray(record._candidates) ? record._candidates
       : Array.isArray(record.candidates) ? record.candidates : [];
-    return status === "failed" && candidates.some(hasCandidatePrice) ? "review" : status;
+    const offers = Array.isArray(record.offers) ? record.offers : [];
+    return status === "failed" && (candidates.some(hasCandidatePrice) || offers.some(hasCandidatePrice)) ? "review" : status;
   }
 
   /** Return a centralized Russian label; an unknown native state remains visible. */

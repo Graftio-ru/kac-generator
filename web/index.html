@@ -25,7 +25,7 @@
             <h2>Как пользоваться</h2>
             <ol>
               <li>Загрузите спецификацию или введите позиции вручную.</li>
-              <li>Сверьте позиции с оригиналом и проверьте предложения.</li>
+              <li>Сверьте позиции с оригиналом. На сервере запустите поиск кнопкой «Найти цены», затем проверьте предложения.</li>
               <li>Сформируйте и скачайте КАЦ в Excel и том ТКП в PDF.</li>
             </ol>
             <section class="workflow-help-more" aria-labelledby="help-more-title">
@@ -55,10 +55,25 @@
     </nav>
 
     <section id="startStage" data-workflow-stage="start" aria-labelledby="startTitle">
-      <div class="workflow-head">
+      <div class="workflow-head" id="startHeading">
         <div><h1 id="startTitle" tabindex="-1">Начать расчёт</h1><p>Загрузите спецификацию, чтобы распознать позиции и найти цены.</p></div>
         <p class="hint service-status" id="serverStatus" role="status" data-server-only hidden>Подключение к сервису…</p>
       </div>
+      <section id="parseActivity" aria-labelledby="parseActivityTitle" hidden>
+        <div class="workflow-head"><div><h1 id="parseActivityTitle">Обрабатываем спецификацию</h1>
+          <p>Следующий шаг станет доступен после распознавания файла.</p></div></div>
+        <div class="workflow-layout">
+          <section class="workflow-surface workflow-pad" aria-label="Ход обработки">
+            <h2 id="parseActivityPhase">Распознавание</h2>
+            <p id="parseActivityStatus" role="status"></p>
+            <p id="parseActivityNext" class="hint">После распознавания запустите поиск со страницы сверки.</p>
+          </section>
+          <aside class="workflow-surface workflow-pad" aria-labelledby="parseActivityFilesTitle">
+            <h2 id="parseActivityFilesTitle">Исходные данные</h2>
+            <p id="parseActivityFiles" class="hint"></p>
+          </aside>
+        </div>
+      </section>
       <div class="workflow-layout" id="startCard">
         <section class="workflow-surface workflow-pad" aria-labelledby="specTitle">
           <h2 id="specTitle">Спецификация</h2>
@@ -130,16 +145,25 @@
           <span class="workflow-badge workflow-badge-warning" id="workflowReviewStatus" role="status" hidden></span>
         </div>
         <p class="workflow-source-notice" id="sourceParseSummary" role="status"></p>
-        <div id="reviewSummary" class="review-summary" style="display:none"></div>
-        <section id="estimatorReviewWorkspace" aria-label="Сверка позиций">
-          <div class="position-workspace">
-            <div class="workflow-surface position-sidebar">
-              <div id="positionFilters" class="position-filters" role="group" aria-label="Фильтр позиций"></div>
-              <nav id="positionPicker" class="position-picker" aria-label="Позиции"></nav>
-            </div>
-            <div id="posList"></div>
+        <details id="sourceDocumentNotes" class="workflow-source-notice" hidden>
+          <summary id="sourceDocumentNotesTitle"></summary>
+          <ul id="sourceDocumentNotesItems"></ul>
+        </details>
+        <section id="searchActivity" class="workflow-surface workflow-pad workflow-search-activity" aria-labelledby="searchActivityTitle" hidden>
+          <div>
+            <h2 id="searchActivityTitle"></h2>
+            <p id="searchActivityStatus" role="status"></p>
           </div>
+          <button type="button" class="workflow-button workflow-primary" id="startResearchBtn" hidden>Найти цены</button>
+          <button type="button" class="workflow-button" id="focusResearchBlocker" hidden>Проверить позицию</button>
         </section>
+        <dl id="reviewPriceTotals" class="workflow-review-totals" hidden>
+          <div><dt>Позиций</dt><dd id="totalPositions"></dd></div>
+          <div><dt>С найденной ценой</dt><dd id="totalFoundPrices"></dd></div>
+          <div><dt>С выбранной ценой</dt><dd id="totalSelectedPrices"></dd></div>
+          <div><dt>Нужно выбрать цену</dt><dd id="totalUnselectedPrices"></dd></div>
+        </dl>
+        <div id="reviewSummary" class="review-summary" style="display:none"></div>
         <div class="workflow-footer workflow-review-footer">
           <div class="workflow-actions">
             <button type="button" class="workflow-button workflow-button-small" id="addPosBtn">+ Добавить позицию</button>
@@ -153,6 +177,34 @@
             <button type="button" class="workflow-button workflow-primary" id="buildBtn">Сформировать документы</button>
           </div>
         </div>
+        <section id="estimatorReviewWorkspace" aria-label="Сверка позиций">
+          <div class="position-workspace">
+            <div class="workflow-surface position-sidebar">
+              <div id="positionFilters" class="position-filters" role="group" aria-label="Фильтр позиций"></div>
+              <div class="position-table-tools">
+                <input type="search" id="positionQuery" aria-label="Номер, название или артикул" placeholder="Номер, название или артикул">
+                <nav aria-label="Страницы списка позиций">
+                  <button type="button" class="workflow-button workflow-button-small" id="positionPrevious" aria-label="Предыдущая страница" disabled>←</button>
+                  <span id="positionRange" role="status"></span>
+                  <button type="button" class="workflow-button workflow-button-small" id="positionNext" aria-label="Следующая страница" disabled>→</button>
+                </nav>
+              </div>
+              <div class="position-table-scroll" tabindex="0" role="region" aria-label="Таблица позиций">
+                <table class="position-table" aria-label="Позиции спецификации">
+                  <thead><tr><th scope="col">№</th><th scope="col">Наименование и артикул</th><th scope="col">Количество</th>
+                    <th scope="col">Найдено цен</th><th scope="col">Выбрано в смету</th><th scope="col">Состояние и действие</th></tr></thead>
+                  <tbody id="positionPicker"></tbody>
+                </table>
+              </div>
+            </div>
+            <dialog id="positionDetailDialog" class="workflow-surface position-detail-dialog" aria-labelledby="positionDetailTitle">
+              <form method="dialog" class="position-dialog-actions">
+                <button type="submit" class="workflow-button workflow-button-small" id="positionDetailClose">Закрыть позицию</button>
+              </form>
+              <div id="posList"></div>
+            </dialog>
+          </div>
+        </section>
         <details class="workflow-review-tools">
           <summary>Подробности поиска</summary>
           <div class="workflow-review-actions">
