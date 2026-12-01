@@ -2508,6 +2508,7 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                                 def capture_independent(browser):
                                     """Link and optionally archive same-operation input before price work."""
                                     from .search.card_link_discovery import receive_sources
+                                    from .search.catalogue_producer import native_source_price_scope
                                     def received(record,source):
                                         """Bind discovered links to the current card before exposing them to its frontier."""
                                         bounded_timeout(0);guard.check();check()
@@ -2520,7 +2521,7 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                                         if reference is not None and reference not in state.get('card_links',[]):
                                             bounded_timeout(0);guard.check();check()
                                             checkpoint(controller.accept_card_links(state['id'],reference))
-                                    with receive_sources(received):
+                                    with receive_sources(received), native_source_price_scope():
                                         retain = partial(link_input, store, admission, capture_binding, job_id,
                                                          CACHE_DIR, position, archive=capture_archive)
                                         return capture_and_publish(store,producer_identity,position,url,browser=browser,image_store=image_store,capture=partial(collect_current,http_preflight=True,on_retained=retain),acquisition=admission,supplier_host=host,observation_id=operation)

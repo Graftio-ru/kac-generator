@@ -7,6 +7,8 @@ import math
 import re
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING
 from concurrent.futures import CancelledError
@@ -140,8 +142,8 @@ def _quote_only_notice(facts, image_store):
         return False
     return owned_price_on_request(frame['owner_text'], frame['main_title'], frame['purchase_text'])
 
-def publish_facts(store, identity, position, facts, *, image_store, offer=None, acquisition=None, verified_owner=False, observation_id=None):
-    """Persist native main product observations and report independently owned quote-only text."""
+def publish_facts(store, identity, position, facts, *, image_store, offer=None, acquisition=None, verified_owner=False, observation_id=None, source_review=None):
+    """Persist native main product facts and bound quote-only or source-price review metadata."""
     from ..source_quote import primary_text,verified_owned_text
     from .catalogue_projection import _identity_reason
     from .product_identity import canonical_card_url, card_host
@@ -207,6 +209,11 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         if len(denominations) == 1:
             sale = denominations.pop().strip()
             sale = re.sub(r'^1\s+','',sale)
+    if source_review is not None and not sale and purchase is None:
+        from ..source_quote import labelled_sale_units
+        labelled = labelled_sale_units(text)
+        if len(labelled) == 1:
+            sale = labelled[0]
     if row:
         sale=row['sale_unit']
     sale = sale or 'unknown'
@@ -281,6 +288,10 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         if not verified_owner:
             raise CataloguePublicationError('catalogue_owner_unconfirmed')
         values['state']='review' if identity_reason=='Производитель основного товара не подтверждён' else 'identity_conflict'
+    if source_review is not None:
+        if not verified_owner or offer is not None or raw is None or identity_reason:
+            raise CataloguePublicationError('catalogue_owner_unconfirmed')
+        values['state'] = 'review'
     if offer is not None:
         values.update(region_status=offer.region_status or 'unknown',region_evidence=offer.region_evidence,
                       in_moscow_region=offer.in_moscow_region)
@@ -289,12 +300,13 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
     from ..requisites.supplier import valid_inn
     from ..region_policy import region_status
     _, reason = _facts(observation.payload(),position)
-    found = not reason and not seller_evidence_reason(seller_evidence) and bool(observation.seller_name) and valid_inn(observation.seller_inn) and region_status(values)!='incompatible'
+    found = source_review is None and not reason and not seller_evidence_reason(seller_evidence) and bool(observation.seller_name) and valid_inn(observation.seller_inn) and region_status(values)!='incompatible'
     # A report notice cannot substitute for price, identity or source verification.
     price_on_request = bool(quote_only and not identity_reason and observation.state == 'unpriced')
     bounded_timeout(1) # Cancellation after capture/upload forbids publication.
+    review = {'source_review': source_review} if source_review is not None else {}
     store.append_observation(identity.key,observation,acquisition=acquisition,
-                             coverage_status='found' if found else 'review',price_on_request=price_on_request)
+                             coverage_status='found' if found else 'review',price_on_request=price_on_request, **review)
     if store.resolve_observation(identity.key,observation.observation_id) is None:
         from .catalogue import CatalogueConflict
         raise CatalogueConflict('Capture publication was not admitted')
@@ -417,20 +429,60 @@ def _publication_offer(
     return None
 
 
+def _owned_firm_card_price(facts, image_store):
+    """Resolve one ordinary positive RUB price from the verified main owner, without conversion."""
+    from ..source_quote import primary_text, verified_owned_text
+    from .owned_purchase_row import from_facts
+
+    source = facts.get('http_source') or facts.get('rendered_source')
+    if not source:
+        return None
+    try:
+        text = verified_owned_text(facts['text'], source, url=facts['url'], observed_at=facts['captured_at'])
+        row = from_facts(facts)
+        purchase = None if row and row.get('version') == 2 else _bound_purchase(facts, image_store)
+        if purchase is not None and (purchase['reason'] or purchase['raw_amount'] is None):
+            return None
+        amount, currency, _, _, _, conditional = _interpret(text, None)
+        # A detached recommendation, conditional amount, or conflicting price
+        # cannot establish financial authority over the card's main product.
+        if (amount is None or currency != 'RUB' or conditional or primary_text(text) != text
+                or _quote_only_notice(facts, image_store)
+                or (row and row['raw_amount'] != amount)
+                or (purchase is not None and purchase['raw_amount'] != amount)):
+            return None
+    except (CataloguePublicationError, OSError, KeyError, TypeError, ValueError):
+        return None
+    return amount
+
+
+def _native_source_price(position, snapshot, *, image_store):
+    """Verify the captured product and immutable source before using an independent fallback."""
+    try:
+        facts = _validated_snapshot_facts(position, snapshot, image_store)
+    except (CataloguePublicationError, OSError, KeyError, TypeError, ValueError):
+        return None
+    return _owned_firm_card_price(facts, image_store)
+
+
 def publish_snapshot(
     store: CatalogueStore, identity: ProductIdentity, position: SpecPosition,
     snapshot: CardSnapshot, *, image_store: CatalogueImageStore,
     offer: PriceOffer | None = None, acquisition: Acquisition | None = None,
     supplier_host: str | None = None, observation_id: str | None = None,
+    source_review: dict | None = None,
 ) -> SourceObservation:
     """Validate a captured source and persist its facts with an optional bound quote.
 
     Source, identity and seller validation remain mandatory for raw observations.
     Quote absence discards caller financial fields; independently derived facts
     remain subject to native projection. Present conflicting quote evidence fails
-    before any observation is appended.
+    before any observation is appended. A local invalid model reply or an unconfirmed conversion may retain
+    verified raw evidence as review only and keeps any existing source head.
     """
     facts = _validated_snapshot_facts(position, snapshot, image_store)
+    if source_review is not None and _owned_firm_card_price(facts, image_store) is None:
+        raise CataloguePublicationError('catalogue_source_binding_invalid')
     proof = facts.get('identity_evidence') or {}
     if 'purchase_row_v2' not in facts:
         facts = dict(facts, issuer='supplier_http' if proof.get('provenance') == 'http_main_product'
@@ -445,7 +497,7 @@ def publish_snapshot(
                      if _unit(offer.price_unit) == 'уп' else None)
     return publish_facts(store, identity, position, facts, image_store=image_store,
                          offer=offer, acquisition=acquisition, verified_owner=True,
-                         observation_id=observation_id)
+                         observation_id=observation_id,source_review=source_review)
 
 def _neutral_facts(record, requested_url, root):
     """Verify the existing immutable main-facts file, not a diagnostic string."""
@@ -487,7 +539,21 @@ def _neutral_facts(record, requested_url, root):
         screenshot_context=record.get('screenshot_context',''),context_capture_evidence=record.get('context_capture_evidence') or {},
         context_capture_review_reason=record.get('context_capture_review_reason') or 'native_pre_admission_capture_missing')
 
+_NATIVE_SOURCE_PRICE = ContextVar('catalogue_native_source_price', default=False)
+
+
+@contextmanager
+def native_source_price_scope():
+    """Enable owned-price policy for one ordinary scheduled card capture."""
+    token = _NATIVE_SOURCE_PRICE.set(True)
+    try:
+        yield
+    finally:
+        _NATIVE_SOURCE_PRICE.reset(token)
+
+
 def capture_and_publish(store,identity,position,url,*,browser,image_store,capture=None,acquisition=None,supplier_host=None,observation_id=None,photo_only=False):
+    """Run the selected card producer and publish only evidence owned by this acquisition."""
     from . import agent
     from .card_attachments import capture_current
     if observation_id is not None and (type(observation_id) is not str or not re.fullmatch(r"[0-9a-f]{32}",observation_id)):
@@ -505,10 +571,15 @@ def capture_and_publish(store,identity,position,url,*,browser,image_store,captur
         return _capture_and_publish_owned(store,identity,position,url,browser=browser,image_store=image_store,capture=capture,acquisition=acquisition,supplier_host=supplier_host,observation_id=observation_id,photo_only=photo_only)
 
 def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store,capture=None,acquisition=None,supplier_host=None,observation_id=None,photo_only=False):
+    """Keep the optional source-only behavior restricted to ordinary acquired cards."""
     from . import agent
     from .card_attachments import capture_current
     records=[]
     if type(photo_only) is not bool:raise ValueError('Explicit photo publication mode required')
+    native_source_price = _NATIVE_SOURCE_PRICE.get()
+    if native_source_price and (photo_only or capture is None or acquisition is None):
+        raise ValueError('Owned source-price mode needs an ordinary acquisition')
+    source_review = []
     if photo_only:
         if capture is not None:raise ValueError('Photo publication requires native capture')
         from .card_attachments import CaptureFinancialOutcome,CaptureFinancialResult
@@ -562,9 +633,15 @@ def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store
                             'out_of_stock','minimum_price','minimum_order'}
             if not any(d.get('code') in contradictions for d in diagnostics):return None
     else:
-        snapshot,offer=(capture or capture_current)(browser,position,url,neutral_sink=records.append)
+        options = {}
+        if native_source_price:
+            from functools import partial
+            options.update(source_price=partial(_native_source_price, position, image_store=image_store),
+                           on_source_review=source_review.append)
+        snapshot,offer=(capture or capture_current)(browser,position,url,neutral_sink=records.append,**options)
     if snapshot is not None:
-        return publish_snapshot(store,identity,position,snapshot,image_store=image_store,offer=offer,acquisition=acquisition,supplier_host=supplier_host,observation_id=observation_id)
+        review = {'source_review': source_review[0]} if source_review else {}
+        return publish_snapshot(store,identity,position,snapshot,image_store=image_store,offer=offer,acquisition=acquisition,supplier_host=supplier_host,observation_id=observation_id,**review)
     if records:
         facts=_neutral_facts(records[-1],url,agent.CACHE_DIR)
         if supplier_host is not None:

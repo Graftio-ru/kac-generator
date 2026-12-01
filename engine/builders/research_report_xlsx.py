@@ -223,6 +223,44 @@ def _latest_catalogue_attempt(position, host, offer):
     return max(attempts, key=lambda a: a.get('attempted_at') or 0, default={})
 
 
+def _attempt_kept_source_price(position, offer, check, attempt):
+    """Recognize a dated raw review only for the displayed source and its own native event."""
+    from ..search.catalogue_projection import _SCOPED_SNAPSHOT, catalogue_raw_facts
+
+    if offer is None or check.get('status') != 'review' or attempt.get('outcome') != 'unknown':
+        return False
+    observation_id = offer.catalogue_ref.get('observation_id')
+    operation = attempt.get('card_operation')
+    if (not observation_id or check.get('observation_id') != observation_id
+            or type(operation) is not dict or operation.get('operation_id') != observation_id
+            or type(operation.get('evidence')) is not dict):
+        return False
+    evidence = operation['evidence']
+    recorded_input = operation.get('state') == 'pending' and evidence.get('captured_input')
+    recorded_observation = operation.get('state') == 'resolved' and evidence.get('basis') == 'observation'
+    if not (recorded_input or recorded_observation):
+        return False
+    frozen = _SCOPED_SNAPSHOT.get()
+    if type(frozen) is not dict:
+        return False
+    products = frozen['products'].values() if 'products' in frozen else [frozen]
+    product = next((p for p in products if p.get('product_id') == offer.catalogue_ref.get('product_id')), None)
+    if (product is None or product.get('revision') != position.catalogue_revision
+            or attempt not in product.get('refresh_attempts', [])):
+        return False
+    coverage = product.get('coverage', {}).get(attempt.get('host'), {})
+    if coverage.get('status') != 'review' or coverage.get('observation_id') != observation_id:
+        return False
+    diagnostics = coverage.get('diagnostics')
+    if type(diagnostics) is not list:
+        return False
+    bound = any(type(item) is dict and item.get('code') in {'model_output_invalid', 'price_or_unit_unconfirmed'}
+                and item.get('observation_id') == observation_id
+                and item.get('observed_at') == offer.catalogue_observed_at
+                and item.get('url') == offer.url for item in diagnostics)
+    return bound and catalogue_raw_facts(offer, position) is not None
+
+
 def _seller_origin_notice(offer):
     if offer is None:return ""
     if offer.from_letter:return "Цена из письма"
@@ -561,7 +599,11 @@ def build_research_report(
                             status = 'На карточке цена по запросу'
                     shot = ""
                 attempt = _latest_catalogue_attempt(position, host, offer)
-                if attempt and attempt.get('outcome') != 'observed':
+                attempt_text = '; '.join(filter(None, [attempt.get('outcome'), attempt.get('reason')]))
+                if _attempt_kept_source_price(position, offer, check, attempt):
+                    attempt_text = 'Исходная цена сохранена для проверки'
+                    reason = '; '.join(filter(None, [reason, attempt_text]))
+                elif attempt and attempt.get('outcome') != 'observed':
                     reason = '; '.join(filter(None, [reason,
                         'Последнее обновление не дало новых данных; показана сохранённая цена' if offer else 'Последнее обновление не дало новых данных',
                         attempt.get('reason') or attempt.get('outcome')]))
@@ -581,7 +623,7 @@ def build_research_report(
                 details = _quote_details(offer, position) if offer else {}
                 values.extend([_checked_date(details.get('observed_at')) if offer else '',
                                _checked_date(attempt.get('attempted_at')) if attempt else '',
-                               '; '.join(filter(None, [attempt.get('outcome'), attempt.get('reason')]))])
+                               attempt_text])
                 values.append(_catalogue_tax_notice(offer))
                 row = matrix_row
                 matrix_row += 1

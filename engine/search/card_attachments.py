@@ -63,16 +63,17 @@ def reusable_photo(offer):
     except (OSError,ValueError,TypeError):return False
 
 
-def capture_current(browser, position, url, *, extract=True, neutral_sink=None, http_preflight=False, photos=True, financial_outcome=None, on_retained=None):
+def capture_current(browser, position, url, *, extract=True, neutral_sink=None, http_preflight=False, photos=True, financial_outcome=None, on_retained=None, source_price=None, on_source_review=None):
     """Capture with existing transport/authority, then separately apply native quote rules.
 
     An active fact scope observes retained HTTP input before expected-product
     admission. Those raw observations cannot qualify or replace an offer.
     Native cancellation, seller, ownership and financial failures are unchanged.
     The internal on_retained hook links the exact snapshot before price work.
+    The ordinary catalogue producer can supply verified source price and review hooks.
     """
     from . import agent
-    from .card_batch import extract_batch
+    from .card_batch import SourceOnlyCardFields, extract_batch
     from .product_identity import card_host
     if type(http_preflight) is not bool:raise ValueError('Explicit HTTP preflight boolean required')
     if type(photos) is not bool:raise ValueError('Explicit photograph mode required')
@@ -157,23 +158,46 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
         row=from_facts(snapshot.facts())
         raw_rejections=[]
         data=agent._deterministic_card_data(snapshot) if financial_outcome is None else agent._deterministic_card_data(snapshot,financial_outcome=raw_rejections.append)
+        owned_amount = source_price(snapshot) if data is None and extract and source_price is not None else None
+        if owned_amount is not None:
+            data = _ready_source_price_fields(agent, snapshot, owned_amount)
         origin='current_owned_row' if row and data is not None else 'existing_deterministic' if data is not None else 'none'
         if data is None and extract:
+            from ..llm import ModelOutputInvalid
+            from .card_batch import CardBatchInputLimit
             origin='model'
             try:
                 data,error=extract_batch([snapshot])[snapshot.card_id]
                 if error is not None:raise error
+            except ModelOutputInvalid as error:
+                if (owned_amount is None or on_source_review is None
+                        or isinstance(error, CardBatchInputLimit)):
+                    raise
+                bounded_timeout(1)
+                retain_decision(snapshot,None,operation_id=operation_id,origin=origin,outcome='extraction_failed')
+                on_source_review(error.diagnostic())
+                return snapshot,None
             except ResearchControlError:
                 raise
             except Exception:
                 retain_decision(snapshot,None,operation_id=operation_id,origin=origin,outcome='extraction_failed')
                 raise
+        source_only = isinstance(data, SourceOnlyCardFields)
+        if source_only:
+            data = dict(data)  # Keep the existing plain-data extraction journal contract.
         retain_decision(snapshot,data,operation_id=operation_id,origin=origin,outcome='fields_selected' if data is not None else 'no_fields')
         if data is None:
             if financial_outcome is not None:
                 financial_outcome(CaptureFinancialResult(CaptureFinancialOutcome.REJECTED,raw_rejections[0]) if raw_rejections else CaptureFinancialResult(CaptureFinancialOutcome.INSUFFICIENT))
             return snapshot,None
         offer=agent._finish_captured_card(browser,snapshot,data,enrich_seller=extract)
+        if (source_only and owned_amount is not None and on_source_review is not None
+                and offer is not None and offer.unit_review_required and not offer.source_quote_evidence
+                and offer.listed_price_with_vat == owned_amount):
+            bounded_timeout(1)
+            on_source_review({'code': 'price_or_unit_unconfirmed',
+                             'reason': 'Пересчёт исходной цены в единицу сметы требует проверки'})
+            offer = None  # The catalogue can retain the owned amount, never the placeholder conversion.
         retain_decision(snapshot,data,operation_id=operation_id,origin=origin,outcome='offer_created' if offer else 'finish_no_offer')
         if financial_outcome is not None:
             # A native unit-review placeholder is still useful to ordinary
@@ -186,14 +210,30 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
         return snapshot,bind_photo(offer) if offer else None
 
 
-def collect_current(browser, position, url, *, extract=True, neutral_sink=None, http_preflight=False, on_retained=None):
+def _ready_source_price_fields(agent, snapshot, amount):
+    """Use native readonly fields when supported price, unit, and region already suffice."""
+    from ..region_policy import region_approval
+
+    if not region_approval({'url': snapshot.facts()['url']}):
+        return None
+    fields = agent._literal_card_fields(snapshot)
+    normalized = fields.get('price_with_vat')
+    if (fields.get('matches_requested_product') is True
+            and fields.get('listed_price_with_vat') == amount
+            and type(normalized) in (float, int) and normalized > 0
+            and fields.get('price_unit')):
+        return agent._validate_extraction_fields(fields)
+    return None
+
+
+def collect_current(browser, position, url, *, extract=True, neutral_sink=None, http_preflight=False, on_retained=None, source_price=None, on_source_review=None):
     """Collect source facts without photographs, preserving them independently of quote admission.
 
     The ordinary capture/extraction/catalogue path remains the quote authority.
     Additive fact-journal references are emitted even if matching later refuses
     the item. Facts are neither a normalized price nor a catalogue-head update.
     Context and diagnostics are settled on cancellation/error without retry.
-    Forward the internal hook so acquisition can link the pre-extraction input.
+    Forward internal hooks for capture provenance and optional source-price review.
     """
     from . import agent
     from .observed_fact_capture import fact_capture_scope, observe_rendered
@@ -207,9 +247,12 @@ def collect_current(browser, position, url, *, extract=True, neutral_sink=None, 
 
     with fact_capture_scope(agent.CACHE_DIR, position.type_mark) as facts:
         try:
+            options = ({'source_price': source_price, 'on_source_review': on_source_review}
+                       if source_price is not None else {})
             snapshot, offer = capture_current(
                 browser, position, url, extract=extract, neutral_sink=sink,
                 http_preflight=http_preflight, photos=False, on_retained=on_retained,
+                **options,
             )
         finally:
             diagnostics = agent._CARD_DIAGNOSTICS.get()

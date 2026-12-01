@@ -16,6 +16,61 @@ class CardBatchInputLimit(ModelOutputInvalid):
 
 
 _KNOWN_FIELDS={'product_title','matches_requested_product','match_reason','price_unit','listed_price_with_vat','price_with_vat','package_quantity','listed_price_covers_multiple_requested_units','seller_inn','region_status','region_evidence','city','moscow_pickup'}
+_REGION_FIELDS = frozenset({'region_status', 'region_evidence', 'city', 'moscow_pickup', 'in_moscow_region'})
+_CONVERSION_FIELDS = frozenset({'price_with_vat', 'package_quantity', 'listed_price_covers_multiple_requested_units'})
+_LEGACY_BATCH_REPLY = ('\nReturn {"cards":[{"id":"exact request id","extraction":{...}}]}. One independent '
+                       'extraction per request. Never mix cards. Preserve exact IDs. Return ONLY unresolved_fields; '
+                       'readonly_observed_fields cannot be changed. Use null prices when uncertain.')
+_BATCH_REPLY = ('\nВерни JSON {"cards":[{"id":"точный входной id","extraction":{...}}]}. '
+                'Обработай карточки независимо, сохрани точные id. Возвращай только ключи из '
+                'unresolved_fields каждой карточки. Не меняй readonly_observed_fields.')
+_SOURCE_ONLY_SYSTEM = (
+    'Извлеки буквальные сведения основной карточки. listed_price_with_vat — числовая сумма, '
+    'как она напечатана, без предположений о НДС, либо null. Цена «от», диапазон, цена по '
+    'запросу и стоимость доставки не являются текущей ценой товара. price_unit — буквальная '
+    'единица продажи, если она указана. product_title — название товара; matches_requested_product '
+    '— соответствие запрошенной модели и назначению; match_reason — краткое обоснование; '
+    'seller_inn — ИНН продавца, если прямо указан. Пропускай неизвестные строковые и логические поля, '
+    'не заполняй их null. Не угадывай отсутствующие сведения.'
+)
+
+
+class SourceOnlyCardFields(dict):
+    """Validated extraction marked by the local server-approved request policy."""
+
+
+def _prepare_native_model_cards(requests, legacy_system):
+    """Set per-card instructions once from server approval, without splitting model batches."""
+    from .catalogue_producer import _NATIVE_SOURCE_PRICE
+
+    default_system = legacy_system + _LEGACY_BATCH_REPLY
+    if not _NATIVE_SOURCE_PRICE.get():
+        return default_system, frozenset()
+    from ..llm import captured_request_guard
+    from ..region_policy import region_approval
+
+    guard = captured_request_guard()
+    if guard is not None and guard.run_limits is not None:
+        return default_system, frozenset()
+    approved = frozenset(card['id'] for card in requests if region_approval({'url': card['url']}))
+    if not approved:
+        return default_system, approved
+    for card in requests:
+        if card['id'] in approved:
+            card['readonly_observed_fields'] = {
+                key: value for key, value in card['readonly_observed_fields'].items() if key not in _REGION_FIELDS
+            }
+            card['unresolved_fields'] = [key for key in card['unresolved_fields']
+                                         if key not in _REGION_FIELDS | _CONVERSION_FIELDS]
+            card['price_policy'] = 'source_only'
+    if len(approved) == len(requests):
+        return _SOURCE_ONLY_SYSTEM + _BATCH_REPLY, approved
+    system = ('Обрабатывай правила отдельно для каждого id. Для карточек с price_policy=source_only '
+              'применяй только первый раздел. Второй раздел применяй только к остальным карточкам.\n'
+              'Первый раздел. ' + _SOURCE_ONLY_SYSTEM + '\nВторой раздел. ' + legacy_system)
+    return system + _BATCH_REPLY, approved
+
+
 def json_type(value):
  return {type(None):'null',bool:'boolean',int:'number',float:'number',str:'string',list:'array',dict:'object'}.get(type(value),'other')
 class CardBatchSchemaInvalid(ModelOutputInvalid):
@@ -108,14 +163,14 @@ def batch_payload(snapshots):
  return requests,json.dumps({'cards':requests},ensure_ascii=False)
 
 def extract_batch(snapshots):
- """One ordinary text call; response IDs never become source facts."""
+ """One text call with server-bound per-card fields and exact response IDs."""
  from ..llm import complete_json,ModelOutputInvalid,MODEL_OPERATION_TIMEOUT_SECONDS
  from .agent import EXTRACT_SYSTEM,_validate_extraction_fields
- requests,payload=batch_payload(snapshots)
+ requests=[extraction_request(snapshot) for snapshot in snapshots]
+ system,approved=_prepare_native_model_cards(requests,EXTRACT_SYSTEM)
+ payload=json.dumps({'cards':requests},ensure_ascii=False)
  if len(payload)>60000:raise CardBatchInputLimit()
- value=complete_json(payload,
-   system=EXTRACT_SYSTEM+'\nReturn {"cards":[{"id":"exact request id","extraction":{...}}]}. One independent extraction per request. Never mix cards. Preserve exact IDs. Return ONLY unresolved_fields; readonly_observed_fields cannot be changed. Use null prices when uncertain.',
-   timeout_seconds=MODEL_OPERATION_TIMEOUT_SECONDS,max_tokens=4096)
+ value=complete_json(payload,system=system,timeout_seconds=MODEL_OPERATION_TIMEOUT_SECONDS,max_tokens=4096)
  from ..cloudru_failover import ModelDict
  # Trusted provider metadata is an attribute, never a JSON/source field.
  # Normalize only this exact outer wrapper; all nested checks stay strict.
@@ -136,13 +191,17 @@ def extract_batch(snapshots):
    if snapshot.card_id not in mapped:raise CardBatchSchemaInvalid('missing_id',count=len(value['cards']))
    request=next(r for r in requests if r['id']==snapshot.card_id)
    if type(mapped[snapshot.card_id]) is not dict:raise CardBatchSchemaInvalid('extraction',received=json_type(mapped[snapshot.card_id]),expected='object')
-   supplied=_validate_extraction_fields(mapped[snapshot.card_id])
+   supplied=mapped[snapshot.card_id]
+   if snapshot.card_id in approved:
+    supplied={key:value for key,value in supplied.items() if key not in _REGION_FIELDS | _CONVERSION_FIELDS}
+   supplied=_validate_extraction_fields(supplied)
    readonly=request['readonly_observed_fields']
    mismatch=next((k for k,v in supplied.items() if k not in request['unresolved_fields'] and (k not in readonly or v!=readonly[k])),None)
    if mismatch is not None:raise CardBatchSchemaInvalid('readonly_mismatch',field=mismatch,received=json_type(supplied[mismatch]))
    try:data=_validate_extraction_fields(dict(readonly,**supplied))
    except CardBatchSchemaInvalid as error:
     error.details['batch_schema_stage']='merged_fields';raise
+   if snapshot.card_id in approved:data=SourceOnlyCardFields(data)
    result[snapshot.card_id]=(data,None)
   except ModelOutputInvalid as error:result[snapshot.card_id]=(None,error)
  return result

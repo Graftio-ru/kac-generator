@@ -69,7 +69,7 @@ def safe_diagnostics(values):
   stamp=value.get('observed_at')
   if type(stamp) in (float,int) and math.isfinite(stamp) and 0<stamp<=time.time():item['observed_at']=stamp
   observation=value.get('observation_id')
-  if item.get('code')=='price_on_request' and type(observation) is str and re.fullmatch(r'[a-f0-9]{32}',observation):
+  if item.get('code') in {'price_on_request','model_output_invalid','price_or_unit_unconfirmed'} and type(observation) is str and re.fullmatch(r'[a-f0-9]{32}',observation):
    item['observation_id']=observation
   for field in ('url','failure_host'):
    try:
@@ -680,12 +680,14 @@ class CatalogueStore:
    old=db.execute('SELECT product_id FROM aliases WHERE alias=?',(alias.key,)).fetchone()
    if old and old[0]!=target.key:raise CatalogueConflict('Ambiguous alias')
    db.execute('INSERT OR REPLACE INTO aliases VALUES(?,?,?)',(alias.key,target.key,_json(dict(identity=a,observed_identity=o,source_url=source_url,observed_at=observed_at,source_title=source_title))));self._revision(db)
- def append_observation(self,product_id,observation,*,acquisition=None,coverage_status=None,price_on_request=False):
+ def append_observation(self,product_id,observation,*,acquisition=None,coverage_status=None,price_on_request=False,source_review=None):
   """Append an immutable owned observation after native identity/financial-source checks.
 
   Explicit known-card captures additionally require a durable same-operation
   input link. An owned quote-only statement is review metadata attached to
   the new unpriced observation in the same commit, never a financial value.
+  A source-price review stores the raw observation and diagnostic atomically,
+  without replacing an existing source head.
   """
   from .known_capture_intent import require_owned_observation_link
   require_owned_observation_link(self,product_id,observation.observation_id)
@@ -697,6 +699,16 @@ class CatalogueStore:
   if type(price_on_request) is not bool or price_on_request and (
       coverage_status != 'review' or payload['state'] != 'unpriced' or observation.raw_amount is not None):
    raise ValueError('Quote-only coverage requires an unpriced observation')
+  review = None
+  if source_review is not None:
+   if (type(source_review) is not dict or source_review.get('code') not in {'model_output_invalid','price_or_unit_unconfirmed'}
+       or not source_review.get('reason') or type(source_review['reason']) is not str
+       or coverage_status != 'review' or payload['state'] != 'review'
+       or acquisition is None or observation.raw_amount is None):
+    raise ValueError('Invalid source-price review')
+   review = safe_diagnostics([{**source_review, 'url': payload['url'],
+       'observation_id': observation.observation_id, 'observed_at': observation.observed_at,
+       'automatic_replay': False}])[0]
   with self._connection(True) as db:
    self._known(db,product_id)
    if acquisition is not None and not self._admitted(db,acquisition,product_id):return False
@@ -711,9 +723,15 @@ class CatalogueStore:
    redirected=None
    if payload['requested_url']!=payload['url']:
     redirected=db.execute('SELECT h.*,o.observed_at FROM heads h JOIN observations o ON h.current_id=o.id WHERE h.product_id=? AND h.host=? AND h.url=?',(product_id,observation.supplier_host,payload['requested_url'])).fetchone()
-    if redirected and redirected['observed_at']>=observation.observed_at:return False
-    if redirected:db.execute('DELETE FROM heads WHERE product_id=? AND host=? AND url=?',(product_id,observation.supplier_host,payload['requested_url']))
+    if review is None:
+     if redirected and redirected['observed_at']>=observation.observed_at:return False
+     if redirected:db.execute('DELETE FROM heads WHERE product_id=? AND host=? AND url=?',(product_id,observation.supplier_host,payload['requested_url']))
    head=db.execute('SELECT h.*,o.observed_at FROM heads h JOIN observations o ON h.current_id=o.id WHERE h.product_id=? AND h.host=? AND h.url=?',(product_id,observation.supplier_host,payload['url'])).fetchone()
+   if review is not None and (head or redirected):
+    previous=self._decode(db.execute('SELECT payload FROM coverage WHERE product_id=? AND host=?',(product_id,observation.supplier_host)).fetchone()[0])
+    previous['diagnostics']=safe_diagnostics([*previous.get('diagnostics', [])[-31:], review])
+    db.execute('UPDATE coverage SET payload=? WHERE product_id=? AND host=?',(_json(previous),product_id,observation.supplier_host))
+    return True
    if head and head['observed_at']>=observation.observed_at:return False
    good=payload['state']=='observed' and observation.raw_amount is not None
    last=observation.observation_id if good else head['last_good_id'] if head else redirected['last_good_id'] if redirected else None
@@ -727,6 +745,8 @@ class CatalogueStore:
      coverage.update(reason=PRICE_ON_REQUEST_REASON, diagnostics=[dict(
          code='price_on_request', url=payload['url'], reason=PRICE_ON_REQUEST_REASON,
          observation_id=observation.observation_id, observed_at=observation.observed_at)])
+    if review is not None:
+     coverage.update(reason=review['reason'], diagnostics=[review])
     coverage=_json(coverage)
     prior=self._decode(db.execute('SELECT payload FROM coverage WHERE product_id=? AND host=?',(product_id,observation.supplier_host)).fetchone()[0])
     if not prior.get('observed_at') or observation.observed_at>=prior['observed_at']:db.execute('UPDATE coverage SET payload=? WHERE product_id=? AND host=?',(coverage,product_id,observation.supplier_host))
