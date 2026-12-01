@@ -6,12 +6,10 @@
 <title>Генрих · Сметчик</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
-<body>
-<a href="/supplier-methods" style="display:inline-block;margin:12px">Способы получения данных поставщиков</a>
-<div class="wrap">
-  <header class="app-header">
-    <span class="mark">
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="720 10 160 155" fill="none" width="52" height="52">
+<body class="estimator">
+  <header class="workflow-top">
+    <div class="workflow-top-inner">
+      <div class="workflow-brand"><span aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="720 10 160 155" fill="none" width="52" height="52">
         <defs>
           <linearGradient id="g" x1="724.694" y1="84.4382" x2="876.988" y2="84.4382" gradientUnits="userSpaceOnUse">
             <stop stop-color="#45B649"/><stop offset="1" stop-color="#D7DF23"/>
@@ -19,100 +17,194 @@
         </defs>
         <path d="M857.934 69.4473L843.774 79.6171C844.054 81.8341 844.194 84.051 844.194 86.3384C844.194 113.61 825.349 136.765 796.086 136.765C784.968 136.765 775.354 133.422 767.732 127.686C767.138 128.003 766.788 128.179 766.788 128.179C761.859 130.642 757.104 132.93 752.559 135.006C763.502 145.211 778.361 151.404 796.051 151.404C834.579 151.404 859.856 122.302 859.856 86.3384C859.856 79.8986 859.472 75.324 857.899 69.4473H857.934ZM796.086 21.167C757.733 21.167 732.456 50.4448 732.456 86.3735C732.456 92.6021 733.155 97.9158 734.623 103.617C738.609 99.9216 743.294 96.7193 748.503 92.5669C748.259 90.5259 748.154 88.4497 748.154 86.3384C748.154 58.9256 766.998 35.8059 796.086 35.8059C807.064 35.8059 816.539 39.0786 824.16 44.5682C829.44 41.8937 834.474 39.4656 839.334 37.2839C828.426 27.2548 813.637 21.167 796.086 21.167Z" fill="white"/>
         <path d="M876.743 35.7005C873.317 30.3164 836.572 47.7706 794.653 74.6555C752.734 101.576 721.513 127.722 724.939 133.141C728.365 138.525 765.11 121.071 807.029 94.1858C848.948 67.2657 880.169 41.1197 876.743 35.7005Z" fill="url(#g)"/>
-      </svg>
-    </span>
-    <h1>Генрих</h1>
-    <a class="nav link" href="base.html">База-менеджер →</a>
+      </svg></span>Генрих</div>
+      <div class="workflow-top-actions">
+        <details class="estimator-help workflow-help">
+          <summary>Как пользоваться</summary>
+          <div class="workflow-surface workflow-help-panel">
+            <h2>Как пользоваться</h2>
+            <ol>
+              <li>Загрузите спецификацию или введите позиции вручную.</li>
+              <li>Сверьте позиции с оригиналом и проверьте предложения.</li>
+              <li>Сформируйте и скачайте КАЦ в Excel и том ТКП в PDF.</li>
+            </ol>
+            <section class="workflow-help-more" aria-labelledby="help-more-title">
+              <h3 id="help-more-title">Что ещё есть в сервисе</h3>
+              <dl>
+                <dt>База цен</dt><dd>Сохранённые предложения помогают подобрать цены. Перед использованием сверяйте артикул, дату и единицу продажи.</dd>
+                <dt>Черновики</dt><dd>Сохраните расчёт, чтобы вернуться к нему позже. Открыть черновик можно на стартовом экране.</dd>
+                <dt>Письма и счета</dt><dd>Прикрепите PDF с ценами на уникальное оборудование в разделе «Дополнительно».</dd>
+                <dt>Сводка ZIP</dt><dd>Когда сводка доступна, в ней можно посмотреть проверенные источники, сохранённые предложения и причины пропусков.</dd>
+              </dl>
+              <a class="workflow-link workflow-methods" href="/supplier-methods" data-server-only hidden>Способы получения данных поставщиков</a>
+            </section>
+          </div>
+        </details>
+        <a class="workflow-link" href="base.html">База цен</a>
+      </div>
+    </div>
   </header>
-  <h2 style="font-size:20px; margin:14px 0 4px">Сметчик</h2>
-  <p class="sub">Распознаёт спецификацию, автоматически проверяет цены по всем позициям и собирает Том ТКП (PDF) + КАЦ (Excel).</p>
 
-  <!-- Шаг 1: параметры и файлы -->
-  <div class="card">
-    <h2><span class="step">1</span> Параметры и спецификация</h2>
-    <div class="row">
-      <div data-local-only>
-        <label>Адрес локального движка</label>
-        <input type="text" id="engine" value="http://127.0.0.1:8765" />
-        <div class="hint" id="engineStatus">проверка…</div>
+  <main class="workflow-shell">
+    <nav aria-label="Этапы расчёта">
+      <ol class="workflow-steps">
+        <li><button type="button" aria-current="step" data-stage-target="start" aria-controls="startStage">Начать расчёт</button></li>
+        <li><button type="button" data-stage-target="review" aria-controls="reviewStage" disabled>Сверить позиции</button></li>
+        <li><button type="button" data-stage-target="result" aria-controls="resultStage" disabled>Скачать документы</button></li>
+      </ol>
+    </nav>
+
+    <section id="startStage" data-workflow-stage="start" aria-labelledby="startTitle">
+      <div class="workflow-head">
+        <div><h1 id="startTitle" tabindex="-1">Начать расчёт</h1><p>Загрузите спецификацию, чтобы распознать позиции и найти цены.</p></div>
+        <p class="hint service-status" id="serverStatus" role="status" data-server-only hidden>Подключение к сервису…</p>
       </div>
-      <div data-server-only hidden><div class="hint" id="serverStatus" role="status">Подключение к сервису…</div></div>
-      <div>
-        <label>Дисциплина (лист КАЦ)</label>
-        <select id="discipline"><option>ЭМ</option><option>АК</option></select>
+      <div class="workflow-layout" id="startCard">
+        <section class="workflow-surface workflow-pad" aria-labelledby="specTitle">
+          <h2 id="specTitle">Спецификация</h2>
+          <div class="drop workflow-drop" id="dropSpec">
+            <h3>Перетащите файлы сюда</h3>
+            <p class="workflow-filetypes" id="specFileTypes">PDF, Excel, Word или изображения. Можно выбрать несколько.</p>
+            <button type="button" class="workflow-button workflow-primary" id="specPickBtn" aria-describedby="specFileTypes">Выбрать спецификацию</button>
+          </div>
+          <input type="file" id="specInput" accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.docx,.xlsx,.xlsm,.xls" multiple hidden />
+          <ul class="files workflow-files" id="specFiles" aria-label="Файлы спецификации"></ul>
+          <div class="workflow-alternatives">
+            <button type="button" class="workflow-button" id="manualBtn">Заполнить вручную</button>
+            <button type="button" class="workflow-button" id="loadDraftBtn">Открыть черновик</button>
+            <input type="file" id="draftInput" accept=".json,application/json" hidden />
+          </div>
+          <div class="workflow-footer">
+            <p id="specFileNote" aria-live="polite">После загрузки станет доступен поиск цен.</p>
+            <button type="button" class="workflow-button workflow-primary" id="parseBtn" disabled>Распознать и найти цены</button>
+          </div>
+          <span class="pill" id="reqHint" role="status" hidden></span>
+        </section>
+
+        <aside class="workflow-surface workflow-pad" aria-labelledby="paramsTitle">
+          <h2 id="paramsTitle">Параметры расчёта</h2>
+          <div class="workflow-fields">
+            <div class="workflow-field">
+              <label for="objectName">Объект строительства</label>
+              <textarea id="objectName" rows="1" placeholder="Например, офисный центр в Москве"></textarea>
+            </div>
+            <div class="workflow-split">
+              <div class="workflow-field">
+                <label for="discipline">Дисциплина КАЦ</label>
+                <select id="discipline"><option>ЭМ</option><option>АК</option></select>
+              </div>
+              <div class="workflow-field">
+                <label for="fixDate">Дата фиксации</label>
+                <input type="date" id="fixDate" />
+              </div>
+            </div>
+            <div class="workflow-field" data-local-only>
+              <label for="engine">Адрес локального движка</label>
+              <input type="text" id="engine" value="http://127.0.0.1:8765" />
+              <div class="hint" id="engineStatus" role="status">проверка…</div>
+            </div>
+          </div>
+          <details class="workflow-options">
+            <summary>Дополнительно</summary>
+            <div class="workflow-fields">
+              <div class="workflow-field">
+                <label for="uniqueNames">Уникальное оборудование</label>
+                <input type="text" id="uniqueNames" placeholder="Названия через точку с запятой" />
+              </div>
+              <div class="workflow-field">
+                <button type="button" class="workflow-button workflow-letter-drop" id="dropLetter">Выбрать письма и счета (PDF)</button>
+                <input type="file" id="letterInput" accept="application/pdf" multiple hidden />
+                <ul class="files workflow-files" id="letterFiles" aria-label="Письма и счета"></ul>
+              </div>
+              <p>Письма нужны, если цены на уникальное оборудование указаны в них.</p>
+            </div>
+          </details>
+        </aside>
       </div>
-    </div>
-    <label>Наименование объекта строительства</label>
-    <textarea id="objectName" placeholder="ОФИСНО-ДЕЛОВОЕ ЗДАНИЕ…, г. Москва"></textarea>
-    <div class="row">
-      <div><label>Дата фиксации</label><input type="date" id="fixDate" /></div>
-      <div>
-        <label>Уникальное оборудование (подстроки через «;»)</label>
-        <input type="text" id="uniqueNames" placeholder="напр.: щит спецзаказа; уникальный модуль" />
-        <div class="hint">Цены берутся из писем, в базе не ищутся</div>
+    </section>
+
+    <section id="reviewStage" data-workflow-stage="review" aria-labelledby="reviewTitle" hidden>
+      <div id="posCard" style="display:none">
+        <div class="workflow-head">
+          <div><h1 id="reviewTitle" tabindex="-1">Сверить позиции</h1><p id="workflowSummary"></p></div>
+          <span class="workflow-badge workflow-badge-warning" id="workflowReviewStatus" role="status" hidden></span>
+        </div>
+        <p class="workflow-source-notice" id="sourceParseSummary" role="status"></p>
+        <div id="reviewSummary" class="review-summary" style="display:none"></div>
+        <section id="estimatorReviewWorkspace" aria-label="Сверка позиций">
+          <div class="position-workspace">
+            <div class="workflow-surface position-sidebar">
+              <div id="positionFilters" class="position-filters" role="group" aria-label="Фильтр позиций"></div>
+              <nav id="positionPicker" class="position-picker" aria-label="Позиции"></nav>
+            </div>
+            <div id="posList"></div>
+          </div>
+        </section>
+        <div class="workflow-footer workflow-review-footer">
+          <div class="workflow-actions">
+            <button type="button" class="workflow-button workflow-button-small" id="addPosBtn">+ Добавить позицию</button>
+            <button type="button" class="workflow-button workflow-button-small" id="saveDraftBtn">Сохранить черновик</button>
+            <button type="button" class="workflow-button workflow-button-small" id="researchReviewReportBtn" hidden>Скачать сводку ZIP</button>
+            <span class="workflow-report-status" id="researchReviewReportStatus" role="status"></span>
+          </div>
+          <div class="workflow-build-action">
+            <p id="buildBlockReason" role="status"></p>
+            <button type="button" class="workflow-button workflow-button-small" id="focusBuildBlocker" hidden>Перейти к проверке</button>
+            <button type="button" class="workflow-button workflow-primary" id="buildBtn">Сформировать документы</button>
+          </div>
+        </div>
+        <details class="workflow-review-tools">
+          <summary>Подробности поиска</summary>
+          <div class="workflow-review-actions">
+            <button type="button" class="workflow-button workflow-button-small" id="refillBtn">Обновить из базы</button>
+            <button type="button" class="workflow-button workflow-button-small" id="bulkPriceBtn">Найти цены по проверенным</button>
+            <button type="button" class="workflow-button workflow-button-small" id="researchContinueBtn" style="display:none">Продолжить проверки</button>
+          </div>
+          <div class="workflow-notices">
+            <p id="researchContinueMessage" role="status"></p>
+            <p id="baseSummary"></p>
+            <details id="researchWorkDetails" hidden>
+              <summary>Ход поиска</summary>
+              <p id="researchWorkText"></p>
+            </details>
+          </div>
+          <div id="researchIssues" class="research-issues" style="display:none"></div>
+          <span class="hint" id="posCount" aria-live="polite"></span>
+        </details>
       </div>
-    </div>
+    </section>
 
-    <label>Спецификация (PDF / JPG / PNG / TIFF / DOCX / XLSX, можно несколько)</label>
-    <div class="drop" id="dropSpec">Перетащите файлы спецификации или нажмите</div>
-    <input type="file" id="specInput" accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.docx,.xlsx,.xlsm,.xls" multiple hidden />
-    <ul class="files" id="specFiles"></ul>
+    <section id="resultStage" data-workflow-stage="result" aria-labelledby="resultTitle" hidden>
+      <div id="buildCard" style="display:none">
+        <div class="workflow-head">
+          <div><h1 id="resultTitle" tabindex="-1">Скачать документы</h1><p id="resultSummary"></p></div>
+          <span class="workflow-badge" id="resultState" role="status" hidden></span>
+        </div>
+        <div class="workflow-layout">
+          <section class="workflow-surface workflow-pad" id="resultDocuments" aria-labelledby="resultDocumentsTitle">
+            <h2 id="resultDocumentsTitle">Документы для сметы</h2>
+            <div id="progressWrap" style="display:none">
+              <div class="status" id="statusText" role="status"></div>
+              <div class="bar"><i id="barFill"></i></div>
+              <div id="stepText" class="hint"></div>
+              <div class="log" id="logBox"></div>
+            </div>
+            <div class="workflow-artifacts" id="downloads"></div>
+          </section>
+          <aside class="workflow-surface workflow-pad" id="resultResearchReport" aria-labelledby="resultResearchTitle">
+            <h2 id="resultResearchTitle">Материалы проверки</h2>
+            <p class="workflow-copy" id="resultResearchSummary">В сводке сохранены проверенные источники, предложения и причины пропусков.</p>
+            <div class="workflow-footer">
+              <button type="button" class="workflow-button" id="researchReportBtn">Скачать сводку ZIP</button>
+            </div>
+            <p id="researchReportStatus" role="status"></p>
+          </aside>
+        </div>
+      </div>
+    </section>
 
-    <label>Письма / счета с ценами на уникальное оборудование (PDF)</label>
-    <div class="drop" id="dropLetter">Перетащите письма/счета или нажмите</div>
-    <input type="file" id="letterInput" accept="application/pdf" multiple hidden />
-    <ul class="files" id="letterFiles"></ul>
-
-    <div class="btn-row">
-      <button id="parseBtn">Распознать и найти цены →</button>
-      <button class="ghost" id="manualBtn">Заполнить вручную</button>
-      <span class="pill" id="reqHint"></span>
-    </div>
-  </div>
-
-  <!-- Шаг 2: позиции -->
-  <div class="card" id="posCard" style="display:none">
-    <h2><span class="step">2</span> Позиции и результаты поиска</h2>
-    <p class="hint" style="margin-top:0">Поиск начинается при загрузке. Для каждой позиции появятся цены или причина неуспеха. Результаты OCR сверяйте с оригиналом перед сборкой.</p>
-    <div class="btn-row" style="margin-top:0">
-      <button class="ghost sm" id="refillBtn">↻ Обновить из базы</button>
-      <button class="ghost sm" id="bulkPriceBtn">🔎 Найти цены по проверенным</button>
-      <button class="ghost sm" id="researchContinueBtn" style="display:none">Продолжить проверки</button>
-      <span id="researchContinueMessage" role="status"></span>
-      <button class="ghost sm" id="researchReportBtn">⬇ Сводка и скриншоты (ZIP)</button>
-      <button class="ghost sm" id="saveDraftBtn">⬇ Сохранить черновик</button>
-      <button class="ghost sm" id="loadDraftBtn">⬆ Открыть черновик</button>
-      <input type="file" id="draftInput" accept=".json,application/json" hidden />
-      <span class="hint" id="baseSummary"></span>
-    <p id="sourceParseSummary" role="status"></p>
-    </div>
-    <div id="reviewSummary" class="review-summary" style="display:none"></div>
-    <div id="researchIssues" class="research-issues" style="display:none"></div>
-    <div id="posList" style="margin-top:14px"></div>
-    <div class="btn-row">
-      <button class="ghost sm" id="addPosBtn">+ Добавить позицию</button>
-      <span class="hint" id="posCount"></span>
-    </div>
-  </div>
-
-  <!-- Шаг 3: сборка -->
-  <div class="card" id="buildCard" style="display:none">
-    <h2><span class="step">3</span> Сборка документов</h2>
-    <p class="hint" style="margin-top:0">На выходе: Том ТКП (PDF) со скриншотами карточек и КАЦ (Excel).</p>
-    <div class="btn-row"><button id="buildBtn">Сформировать документы</button></div>
-    <div id="progressWrap" style="display:none; margin-top:16px">
-      <div class="status" id="statusText">—</div>
-      <div class="bar"><i id="barFill"></i></div>
-      <div id="stepText" class="hint"></div>
-      <div class="log" id="logBox"></div>
-      <div class="dl" id="downloads"></div>
-    </div>
-  </div>
-
-  <p class="sub" style="text-align:center">
-    <span data-local-only>UI и движок работают локально на вашей машине. База цен общая с Базой-менеджером.</span><span data-server-only hidden>Рабочие данные сохраняются на сервере. Для работы достаточно открыть этот сайт.</span>
-  </p>
-</div>
+    <footer class="workflow-storage hint" data-local-only>Движок работает локально. База цен общая с Базой-менеджером.</footer>
+  </main>
 <div class="lightbox" id="lightbox"><img id="lightboxImg" src="" alt=""></div>
 <script>window.POS = { showSearch: true, showTsn: false, baseBadge: true };</script>
 <script src="runtime-config.js"></script>

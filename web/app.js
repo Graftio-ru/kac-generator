@@ -36,30 +36,189 @@ function renderSourceSummary() {
 }
 let sourceUrls = [];
 let activeResearchJob = "";
+let researchEpoch = 0;
+let workflowStage = "start";
+let workspaceEpoch = 0;
+let buildState = "idle";
+let buildEpoch = 0;
+let parseBusy = false;
+let buildReportSnapshot = null;
+let buildDetails = "";
+let reportTransfer = null;
+let reportTransferError = "";
+const rejectedZipUrls = new Set();
+let researchView = { jobId: "", state: "idle", zip: null };
+const RESEARCH_ZIP = "supplier-research-package.zip";
+
+/** Accept only published native artifacts whose path identifies this exact job and hash. */
+function nativeDownloads(jobId, job) {
+  if (!/^[0-9a-f]{12}$/.test(jobId) || job?.job_id !== jobId || !Array.isArray(job.downloads)) return [];
+  return job.downloads.filter((entry) => entry && typeof entry.name === "string"
+    && /^[^/\\]+\.(xlsx|pdf|zip)$/i.test(entry.name) && /^[0-9a-f]{64}$/.test(entry.sha256)
+    && Number.isSafeInteger(entry.bytes) && entry.bytes > 0
+    && entry.url === `/runner-results/${jobId}/${entry.sha256}`);
+}
+
+/** Keep the cited report ID after polling ends and clear it when a new workspace takes over. */
+function attachResearch(jobId) {
+  activeResearchJob = /^[0-9a-f]{12}$/.test(jobId ?? "") ? jobId : "";
+  if (activeResearchJob !== researchView.jobId) rejectedZipUrls.clear();
+  researchEpoch += 1;
+  reportTransfer?.abort();
+  reportTransfer = null;
+  reportTransferError = "";
+  const coverage = $("researchWorkDetails");
+  if (coverage) {
+    coverage.hidden = true;
+    coverage.open = false;
+  }
+  researchView = { jobId: activeResearchJob, state: activeResearchJob ? "waiting" : "idle", zip: null };
+  renderResearchContinuation(activeResearchJob, null);
+  renderWorkflow();
+}
+
+/** Derive download availability from a bound native snapshot, including saved partial results. */
+function applyResearchDownload(jobId, job) {
+  const registered = nativeDownloads(jobId, job).find((entry) =>
+    entry.name === RESEARCH_ZIP && entry.content_type === "application/zip");
+  const revoked = registered && rejectedZipUrls.has(registered.url);
+  const zip = registered && !revoked ? registered : null;
+  const waiting = !revoked && (["queued", "claimed"].includes(job.dispatch_state)
+    || ["pending", "running"].includes(job.status) || job.recovered_report_status === "pending");
+  if (researchView.zip?.url !== zip?.url) reportTransferError = "";
+  researchView = { jobId, state: zip ? "ready" : waiting ? "waiting" : "unavailable",
+    zip, partial: job.partial === true || job.status === "cancelled" };
+  renderWorkflow();
+}
+
+/** Make a download link to a validated native artifact without rebuilding it from editor fields. */
+function nativeDownloadLink(entry, label = entry.name) {
+  const link = document.createElement("a");
+  link.href = entry.url;
+  link.download = entry.name;
+  link.textContent = label;
+  return link;
+}
+
+/** Preserve local package generation while remote controls only open the published ZIP. */
+function bindResearchReport(button, status) {
+  if (!button) return;
+  if (!remoteCommands()) {
+    button.hidden = false;
+    return;
+  }
+  const descriptions = {
+    idle: "ZIP появится после поиска по загруженной спецификации.",
+    waiting: "ZIP ещё готовится.",
+    unavailable: "Сводка ZIP для этого задания недоступна.",
+    ready: "",
+  };
+  button.hidden = false;
+  button.disabled = researchView.state !== "ready" || !!reportTransfer;
+  if (status) status.textContent = reportTransferError
+    || (reportTransfer ? "Скачиваем сводку ZIP…" : descriptions[researchView.state]);
+}
+
+/** Derive whether each navigation destination has real workspace data. */
+function stageAvailable(stage) {
+  if (stage === "start") return true;
+  if (stage === "review") return positions.length > 0 || sourceOutcomes.length > 0;
+  return stage === "result" && (buildState !== "idle" || researchView.state === "ready");
+}
+
+/** Synchronize stage visibility and status from current editor and server state. */
+function renderWorkflow() {
+  if (!stageAvailable(workflowStage)) workflowStage = stageAvailable("review") ? "review" : "start";
+  const sections = document.querySelectorAll("[data-workflow-stage]");
+  sections.forEach((section) => { section.hidden = section.dataset.workflowStage !== workflowStage; });
+  document.querySelectorAll("[data-stage-target]").forEach((button) => {
+    const target = button.dataset.stageTarget;
+    button.disabled = !stageAvailable(target);
+    if (target === workflowStage) button.setAttribute("aria-current", "step");
+    else button.removeAttribute("aria-current");
+  });
+  if ($("posCard") && !positions.length && sourceOutcomes.length) $("posCard").style.display = "block";
+  if ($("buildCard")) $("buildCard").style.display = stageAvailable("result") ? "block" : "none";
+  if ($("resultDocuments")) $("resultDocuments").hidden = buildState === "idle";
+  const name = $("objectName")?.value.trim();
+  const discipline = $("discipline")?.value;
+  const review = [name, discipline, positions.length ? `Позиций: ${positions.length}` : ""].filter(Boolean).join(" · ");
+  if ($("workflowSummary")) $("workflowSummary").textContent = review;
+  if ($("resultSummary")) $("resultSummary").textContent = buildDetails;
+  const reviewStatus = $("workflowReviewStatus");
+  if (reviewStatus) {
+    const issues = positions.filter(reviewPending).length;
+    reviewStatus.textContent = researchView.partial ? "Поиск завершён частично"
+      : issues ? `Требуют сверки: ${issues}` : "";
+    reviewStatus.hidden = !reviewStatus.textContent;
+  }
+  if ($("resultState") && buildState === "idle") $("resultState").hidden = true;
+  if ($("resultTitle")) $("resultTitle").textContent = buildState === "done" ? "Документы готовы"
+    : buildState === "idle" ? "Результаты поиска" : "Скачать документы";
+  bindResearchReport($("researchReportBtn"), $("researchReportStatus"));
+  bindResearchReport($("researchReviewReportBtn"), $("researchReviewReportStatus"));
+  const blocker = buildBlockReason();
+  $("buildBtn").disabled = !!blocker || buildState === "running";
+  if ($("buildBlockReason")) $("buildBlockReason").textContent = blocker?.message || "";
+  const focusBlocker = $("focusBuildBlocker");
+  if (focusBlocker) {
+    focusBlocker.hidden = !blocker?.label;
+    focusBlocker.textContent = blocker?.label || "";
+  }
+}
+
+/** Switch to a real stage and move focus to its heading after the user acts. */
+function showWorkflowStage(stage, focus = true) {
+  if (!stageAvailable(stage)) return;
+  workflowStage = stage;
+  renderWorkflow();
+  const heading = $(stage + "Title");
+  if (focus) heading?.focus();
+}
+
+/** Called by the shared position renderer after edits, review decisions and removals. */
+function onPositionsRendered() {
+  renderWorkflow();
+}
+
+document.querySelectorAll("[data-stage-target]").forEach((button) => {
+  // A stage tab never resets the calculation or submits a command.
+  button.addEventListener("click", () => showWorkflowStage(button.dataset.stageTarget));
+});
+
 /** Poll only the active job; allow a bounded wait for its saved recovery downloads. */
-async function pollResearch(jobId, recoveryUntil = 0) {
-  if (!jobId || jobId !== activeResearchJob) return;
+async function pollResearch(jobId, recoveryUntil = 0, epoch = researchEpoch) {
+  // Same-ID draft restoration also invalidates a prior in-flight read.
+  const current = () => jobId && jobId === activeResearchJob && epoch === researchEpoch;
+  if (!current()) return;
   try {
     const response = await fetch(`${engineUrl()}/research/${jobId}`);
-    if (jobId !== activeResearchJob) return;
+    if (!current()) return;
     if (response.status === 404) {
       renderResearchContinuation(jobId, null);
       activeResearchJob = "";
+      researchView = { jobId, zip: null, state: "unavailable" };
+      renderWorkflow();
       positions.forEach((p) => {
         if (["pending", "running"].includes(p._researchStatus)) {
           p._researchStatus = "error";
-          p._researchReason = "Задание исчезло после перезапуска движка; повторите поиск этой позиции";
+          p._researchReason = remoteCommands() ? "Задание поиска больше недоступно."
+            : "Задание исчезло после перезапуска движка; повторите поиск этой позиции";
         }
       });
       renderPositions();
-      $("baseSummary").textContent = "Задание поиска больше не найдено в движке. Уже полученные результаты сохранены; повторите поиск для незавершённых позиций.";
+      $("baseSummary").textContent = remoteCommands()
+        ? "Задание поиска больше недоступно. Проверьте уже полученные результаты."
+        : "Задание поиска больше не найдено в движке. Уже полученные результаты сохранены; повторите поиск для незавершённых позиций.";
       return;
     }
     await requireOk(response);
-    if (jobId !== activeResearchJob) return;
+    if (!current()) return;
     const job = await response.json();
-    if (jobId !== activeResearchJob) return;
+    if (!current()) return;
+    if (job?.job_id !== jobId || !Array.isArray(job.rows)) throw new Error("Ответ относится к другому заданию");
     renderResearchContinuation(jobId, job);
+    if (remoteCommands()) applyResearchDownload(jobId, job);
     let updated = false;
     job.rows.forEach((row, index) => {
       const version = `${jobId}:${row?.status}:${row?.revision || 0}`;
@@ -106,17 +265,21 @@ async function pollResearch(jobId, recoveryUntil = 0) {
         sum[key] += Number(row[key]) || 0;
       return sum;
     }, { sites_attempted: 0, sites_finished: 0, queries_attempted: 0, cards_attempted: 0 });
-    const workText = `Запросы: ${work.queries_attempted}, карточки: ${work.cards_attempted}; начаты проверки позиция–сайт: ${work.sites_attempted}, зафиксированы результаты: ${work.sites_finished}`;
-    $("baseSummary").textContent = `${workText}. Обработаны строки ${job.completed}/${job.total}: ${resultSummary}; сверить карточки: ${matchReviewRows}`;
+    if ($("researchWorkText")) {
+      $("researchWorkText").textContent = `Запросы: ${work.queries_attempted}, карточки: ${work.cards_attempted}; начаты проверки позиция–сайт: ${work.sites_attempted}, зафиксированы результаты: ${work.sites_finished}`;
+      $("researchWorkDetails").hidden = false;
+    }
+    const matchReview = matchReviewRows ? ` Сверьте карточки по ${matchReviewRows} поз.` : "";
+    $("baseSummary").textContent = `Обработаны строки ${job.completed}/${job.total}. ${resultSummary}.${matchReview}`;
     if (job.status === "cancelled") {
       activeResearchJob = "";
-      $("baseSummary").textContent = `Поиск остановлен; непроверенные сайты остаются незавершёнными. ${workText}.`;
+      $("baseSummary").textContent = "Поиск остановлен. Непроверенные сайты отмечены как незавершённые.";
     } else if (job.status === "error") {
       if (job.dispatch_state === "uncertain" && job.recovered_report_status === "pending") {
         recoveryUntil ||= Date.now() + 6 * 60 * 1000;
         if (Date.now() < recoveryUntil) {
           $("baseSummary").textContent = "Поиск прерван. Ждём частичные отчёты из сохранённых данных.";
-          setTimeout(() => pollResearch(jobId, recoveryUntil), 5000);
+          setTimeout(() => pollResearch(jobId, recoveryUntil, epoch), 5000);
           return;
         }
       }
@@ -124,7 +287,7 @@ async function pollResearch(jobId, recoveryUntil = 0) {
       positions.forEach((p) => {
         if (["pending", "running"].includes(p._researchStatus)) {
           p._researchStatus = "error";
-          p._researchReason = job.error || "Поиск прерван; повторите эту позицию";
+          p._researchReason = job.error || (remoteCommands() ? "Поиск прерван." : "Поиск прерван; повторите эту позицию");
         }
       });
       renderPositions();
@@ -133,40 +296,51 @@ async function pollResearch(jobId, recoveryUntil = 0) {
           ? "Частичные XLSX и ZIP доступны в ссылках." : "Частичные отчёты пока недоступны.";
         $("baseSummary").textContent = `Поиск прерван: ${job.error || "исход задания неизвестен"}. ${reports}`;
       } else {
-        $("baseSummary").textContent = `Поиск прерван: ${job.error || "ошибка движка"}. Сохраните черновик и повторите незавершённые позиции.`;
+        $("baseSummary").textContent = `Поиск прерван: ${job.error || "ошибка движка"}. `
+          + (remoteCommands() ? "Проверьте доступные результаты и сохраните черновик."
+            : "Сохраните черновик и повторите незавершённые позиции.");
       }
     } else if ((job.awaiting_provider === true || job.awaiting_supplier === true || job.awaiting_slice === true) && job.status === "running") {
       const reasons = [];
       if (job.awaiting_provider === true) reasons.push(job.awaiting_provider_reason || "поисковый сервис временно недоступен");
       if (job.awaiting_supplier === true) reasons.push(job.awaiting_supplier_reason || "обращение к поставщику временно отложено");
       if (job.awaiting_slice === true) reasons.push(job.awaiting_slice_reason || "завершён ограниченный проверочный запуск; оставшиеся проверки сохранены для продолжения");
-      $("baseSummary").textContent = `Проверки отложены: ${reasons.join("; ")}. Полученные предложения и скриншоты доступны; незавершённые проверки отмечены в отчёте. ${workText}.`;
-      setTimeout(() => pollResearch(jobId), 5000);
+      $("baseSummary").textContent = `Проверки отложены: ${reasons.join("; ")}. Полученные предложения и скриншоты доступны. Незавершённые проверки отмечены в отчёте.`;
+      setTimeout(() => pollResearch(jobId, 0, epoch), 5000);
     } else if (job.status === "done") {
       activeResearchJob = "";
     } else {
-      setTimeout(() => pollResearch(jobId), 1500);
+      setTimeout(() => pollResearch(jobId, 0, epoch), 1500);
     }
   } catch (error) {
-    if (jobId !== activeResearchJob) return;
+    if (!current()) return;
     $("baseSummary").textContent = `Связь с поиском прервана: ${error.message}. Повторяем подключение…`;
     if (recoveryUntil && Date.now() >= recoveryUntil) {
       activeResearchJob = "";
+      if (researchView.state !== "ready") researchView.state = "unavailable";
+      renderWorkflow();
       $("baseSummary").textContent = "Связь с поиском прервана. Состояние частичных отчётов пока неизвестно.";
       return;
     }
-    setTimeout(() => pollResearch(jobId, recoveryUntil), 5000);
+    setTimeout(() => pollResearch(jobId, recoveryUntil, epoch), 5000);
   }
 }
 let continuationView = null;
 let continuationPending = "";
 let continuationError = "";
+/** Expose the explicit supplier continuation only on the supported local engine. */
 function renderResearchContinuation(jobId, job) {
   if (jobId !== activeResearchJob) return;
   if (continuationView?.id !== jobId) continuationError = "";
   continuationView = { id: jobId, job };
   const button = $("researchContinueBtn"), message = $("researchContinueMessage");
   if (!button?.style || !message) return;
+  if (remoteCommands()) {
+    button.hidden = true;
+    button.disabled = true;
+    message.textContent = "";
+    return;
+  }
   const paused = /^[0-9a-f]{12}$/.test(jobId) && job && ["pending", "running"].includes(job.status)
     && job.awaiting_supplier === true && job.awaiting_provider !== true
     && !job.cancel_requested && !job.first_stop && !job.error && !job.error_code;
@@ -180,7 +354,9 @@ function renderResearchContinuation(jobId, job) {
       ? `Пауза поставщика. Продолжение доступно после ${new Date(retry * 1000).toLocaleString()}.`
       : "Пауза поставщика: время продолжения пока неизвестно." : "");
 }
+/** Submit an explicitly requested local continuation and keep its active poll. */
 async function continueResearchExplicitly() {
+  if (remoteCommands()) return;
   const id = activeResearchJob;
   if (!id || continuationView?.id !== id || continuationPending) return;
   renderResearchContinuation(id, continuationView.job);
@@ -220,7 +396,64 @@ const DRAFT_SOURCE_TYPES = {
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   xlsm: "application/vnd.ms-excel.sheet.macroEnabled.12", xls: "application/vnd.ms-excel",
 };
+/** Save a browser blob and release its temporary URL after the download has started. */
+function saveReportBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  // A slow download must keep access to the blob while the browser accepts it.
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+/** Recognize definitive native loss without mistaking temporary transport failure for revocation. */
+async function nativeArchiveRefused(response) {
+  if ([404, 410].includes(response.status)) return true;
+  if (response.status !== 409) return false;
+  try {
+    const { detail } = await response.clone().json();
+    return ["runner_artifact_missing", "runner_artifact_changed"].includes(detail);
+  } catch {
+    return false;
+  }
+}
+
+/** Retrieve only the current job's registered ZIP; let the server verify its stored bytes. */
+async function downloadNativeResearch() {
+  const entry = researchView.zip;
+  if (!entry || researchView.state !== "ready" || reportTransfer) return;
+  const controller = new AbortController();
+  reportTransfer = controller;
+  reportTransferError = "";
+  const deadline = setTimeout(() => controller.abort(), 30000);
+  renderWorkflow();
+  try {
+    const response = await fetch(engineUrl() + entry.url, { signal: controller.signal, redirect: "error" });
+    if (await nativeArchiveRefused(response)) {
+      if (reportTransfer === controller && researchView.zip?.url === entry.url) {
+        rejectedZipUrls.add(entry.url);
+        researchView = { ...researchView, state: "unavailable", zip: null };
+      }
+      return;
+    }
+    await requireOk(response);
+    const archive = await response.blob();
+    if (reportTransfer === controller && researchView.zip?.url === entry.url) saveReportBlob(archive, entry.name);
+  } catch {
+    if (reportTransfer === controller) reportTransferError = "Не удалось скачать сводку ZIP. Попробуйте ещё раз.";
+  } finally {
+    clearTimeout(deadline);
+    if (reportTransfer === controller) {
+      reportTransfer = null;
+      renderWorkflow();
+    }
+  }
+}
+
+/** Download an exact remote ZIP or assemble the local report from the current snapshot. */
 async function downloadResearchReport(reportPositions = positions, button = $("researchReportBtn")) {
+  if (remoteCommands()) return downloadNativeResearch();
   if (!reportPositions.length) return alert("Нет позиций для сводки");
   button.disabled = true;
   try {
@@ -245,19 +478,19 @@ async function downloadResearchReport(reportPositions = positions, button = $("r
       }),
     });
     await requireOk(response);
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `сводка-поиска-${new Date().toISOString().slice(0, 10)}.zip`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    saveReportBlob(await response.blob(), `сводка-поиска-${new Date().toISOString().slice(0, 10)}.zip`);
   } catch (error) {
     alert("Не удалось скачать сводку: " + error.message);
   } finally {
     button.disabled = false;
   }
 }
-$("researchReportBtn").onclick = () => downloadResearchReport();
+for (const id of ["researchReportBtn", "researchReviewReportBtn"]) {
+  const button = $(id);
+  if (!button) continue;
+  // Both entry points share exactly the same published-report state.
+  button.onclick = () => downloadResearchReport(id === "researchReportBtn" && buildReportSnapshot || positions, button);
+}
 function fileDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -283,7 +516,7 @@ $("saveDraftBtn").onclick = async () => {
       positions,
       sources,
       source_outcomes: sourceOutcomes,
-      research_job_id: activeResearchJob || null,
+      research_job_id: researchView.jobId || null,
     };
     const url = URL.createObjectURL(new Blob([JSON.stringify(draft)], { type: "application/json" }));
     const link = document.createElement("a");
@@ -302,6 +535,7 @@ $("draftInput").onchange = async (event) => {
   const file = event.target.files[0];
   event.target.value = "";
   if (!file) return;
+  const epoch = ++workspaceEpoch;
   try {
     const draft = JSON.parse(await file.text());
     if (draft.version !== DRAFT_VERSION || !Array.isArray(draft.positions)
@@ -328,14 +562,15 @@ $("draftInput").onchange = async (event) => {
             (!Number.isInteger(p.source_index) || p.source_index < 0 || p.source_index >= sources.length))))
       throw new Error("повреждены позиции или ссылки на исходные файлы");
     const restored = draft.positions.map(normalizePos);
+    if (epoch !== workspaceEpoch) return;
     sourceUrls.forEach((url) => url && URL.revokeObjectURL(url));
     sourceUrls = [];
     parsedSpecFiles = sources;
     sourceOutcomes = Array.isArray(draft.source_outcomes) ? draft.source_outcomes : [];
-    const previousJob = activeResearchJob;
-    activeResearchJob = typeof draft.research_job_id === "string" ? draft.research_job_id : "";
-    renderResearchContinuation(activeResearchJob, null);
+    remoteSourceDocuments = [];
     positions = restored;
+    resetBuildResult();
+    attachResearch(draft.research_job_id);
     $("objectName").value = String(draft.object_name || "");
     if (["ЭМ", "АК"].includes(draft.discipline)) $("discipline").value = draft.discipline;
     $("fixDate").value = String(draft.fix_date || "");
@@ -343,10 +578,12 @@ $("draftInput").onchange = async (event) => {
     renderPositions();
     const waiting = positions.filter((p) => p._researchStatus === "pending").length;
     $("baseSummary").textContent = `Черновик восстановлен: ${positions.length} позиций; ${positions.filter(reviewPending).length} требуют решения`
-      + (!activeResearchJob && waiting ? `; ${waiting} ждут поиска — запустите поиск цен вручную` : "");
-    const failures = sourceOutcomeSummary();
+      + (!activeResearchJob && waiting
+        ? (remoteCommands() ? `. Нет активного поиска по ${waiting} позициям.`
+          : `; ${waiting} ждут поиска — запустите поиск цен вручную`) : "");
     renderSourceSummary();
-    if (activeResearchJob && activeResearchJob !== previousJob) pollResearch(activeResearchJob);
+    showWorkflowStage("review");
+    if (activeResearchJob) pollResearch(activeResearchJob);
   } catch (error) {
     alert("Не удалось открыть черновик: " + error.message);
   }
@@ -355,16 +592,33 @@ $("draftInput").onchange = async (event) => {
 wireDrop("dropSpec", "specInput", specFiles, "specFiles", [".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".docx", ".xlsx", ".xlsm", ".xls"]);
 wireDrop("dropLetter", "letterInput", letterFiles, "letterFiles", [".pdf"]);
 
+/** Keep the upload action and visible file count synchronized with native drop zones. */
+function syncParseFiles() {
+  const count = specFiles.length + letterFiles.length;
+  const parse = $("parseBtn");
+  parse.disabled = parseBusy || !count;
+  parse.textContent = parseBusy ? "Распознаём…" : "Распознать и найти цены";
+  if ($("specFileNote")) $("specFileNote").textContent = count
+    ? `Выбрано файлов: ${count}` : "После загрузки станет доступен поиск цен.";
+}
+
+if (typeof MutationObserver !== "undefined") {
+  const fileObserver = new MutationObserver(syncParseFiles);
+  for (const id of ["specFiles", "letterFiles"]) fileObserver.observe($(id), { childList: true });
+}
+syncParseFiles();
+
 /* ---------- шаг 1 → 2: распознать + заполнить из базы ---------- */
+/** Replace workspace inputs only after successful native parsing and open review. */
 function applyParsedResult(data) {
     sourceUrls.forEach((url) => url && URL.revokeObjectURL(url));
     sourceUrls = [];
     parsedSpecFiles = [...specFiles];
     sourceOutcomes = Array.isArray(data.source_outcomes) ? data.source_outcomes : [];
     positions = data.positions.map(normalizePos);
-    activeResearchJob = data.research_job_id || "";
-    renderResearchContinuation(activeResearchJob, null);
-    positions.forEach((p) => { p._researchStatus = "pending"; });
+    resetBuildResult();
+    attachResearch(data.research_job_id);
+    if (activeResearchJob) positions.forEach((p) => { p._researchStatus = "pending"; });
     renderPositions();
     const imageSource = specFiles.some((f) => /\.(jpe?g|png|tiff?)$/i.test(f.name));
     const missingQty = positions.filter((p) => !(Number(p.qty) > 0)).map((p) => p.number);
@@ -375,8 +629,10 @@ function applyParsedResult(data) {
       $("baseSummary").title = `Сверьте OCR с оригиналом перед сборкой. Требуют решения: ${pending.length}; нет количества: ${missingQty.join(", ") || "нет"}; нет единицы: ${missingUnit.join(", ") || "нет"}.`;
     const failures = sourceOutcomeSummary();
     renderSourceSummary();
-    if (!activeResearchJob) $("baseSummary").textContent = `Сохранено ${positions.length} строк. Проверьте распознавание и запустите поиск цен кнопкой «Найти цены».`
+    if (!activeResearchJob) $("baseSummary").textContent = `Сохранено ${positions.length} строк. Проверьте распознавание.`
+      + (remoteCommands() ? "" : " Для проверенных позиций можно отдельно запустить поиск цен.")
       + (failures ? ` Проблемы исходников: ${failures}.` : "");
+    showWorkflowStage("review");
     if (activeResearchJob) pollResearch(activeResearchJob);
 }
 
@@ -390,28 +646,54 @@ $("parseBtn").onclick = async () => {
   specFiles.forEach((f) => fd.append("specs", f));
   letterFiles.forEach((f) => fd.append("letters", f));
 
-  $("parseBtn").disabled = true; $("parseBtn").textContent = "Распознаём…";
+  if (parseBusy) return;
+  const epoch = ++workspaceEpoch;
+  parseBusy = true;
+  syncParseFiles();
   try {
     let data;
     if (remoteCommands()) {
       const fingerprint=await uploadFingerprint({object_name:$("objectName").value.trim(),discipline:$("discipline").value,unique_names:$("uniqueNames").value},[['spec',specFiles],['letter',letterFiles]]);
-      const state=await submitCommand('parse',fd,fingerprint);data=state.result;remoteSourceDocuments=(state.source_documents||[]).filter(x=>x.kind==='spec').sort((a,b)=>a.index-b.index);
+      const state = await submitCommand("parse", fd, fingerprint);
+      if (epoch !== workspaceEpoch) return;
+      data = state.result;
+      remoteSourceDocuments = (state.source_documents || []).filter((item) => item.kind === "spec").sort((a, b) => a.index - b.index);
     } else {
       const r=await fetch(engineUrl()+"/parse",{method:"POST",body:fd});await requireOk(r);data=await r.json();
     }
+    if (epoch !== workspaceEpoch) return;
     applyParsedResult(data);
     if (remoteCommands()) consumeCommand('parse');
   } catch (e) {
     alert("Не удалось распознать: " + e.message + "\nМожно заполнить вручную.");
   } finally {
-    $("parseBtn").disabled = false; $("parseBtn").textContent = "Распознать и найти цены →";
+    parseBusy = false;
+    syncParseFiles();
   }
 };
 
-$("manualBtn").onclick = () => { if (!positions.length) addPosition(); renderPositions(); };
-$("addPosBtn").onclick = () => { addPosition(); renderPositions(); };
-$("refillBtn").onclick = fillFromBase;
-$("bulkPriceBtn").onclick = () => bulkSearch("bulkPriceBtn");
+/** Open the editor from the manual entry point and place the cursor in the selected row. */
+function openManualReview(addNew) {
+  workspaceEpoch += 1;
+  if (addNew || !positions.length) addPosition();
+  renderPositions();
+  showWorkflowStage("review", false);
+  if (typeof focusEstimatorPosition === "function") focusEstimatorPosition(addNew ? positions.length - 1 : 0);
+  else $("reviewTitle")?.focus();
+}
+
+$("manualBtn").onclick = () => openManualReview(false);
+$("addPosBtn").onclick = () => openManualReview(true);
+if (remoteCommands()) {
+  $("refillBtn").hidden = true;
+  $("bulkPriceBtn").hidden = true;
+} else {
+  $("refillBtn").onclick = fillFromBase;
+  $("bulkPriceBtn").onclick = () => bulkSearch("bulkPriceBtn");
+}
+for (const id of ["objectName", "discipline", "fixDate"]) {
+  $(id).addEventListener("change", renderWorkflow);
+}
 
 // Заполняет позиции готовыми блоками из базы (без онлайн-поиска), помечает «нет в базе».
 async function fillFromBase() {
@@ -456,30 +738,89 @@ async function fillFromBase() {
 }
 
 /* ---------- шаг 3: сборка (без ТСН, без онлайн-поиска) ---------- */
-$("buildBtn").onclick = async () => {
-  if (!$("objectName").value.trim()) return alert("Укажите наименование объекта (шаг 1)");
-  if (!positions.length) return alert("Нет позиций");
-  if (sourceOutcomes.some((o) => o.status !== "done"))
-    return alert("Не все исходники обработаны. Сохраните результаты и повторите разбор исходников перед итоговой сборкой.");
-  const pending = positions.filter(reviewPending).map((p) => p.number);
+/** Point a precondition at its first affected editor row without changing its data. */
+function positionBuildBlock(affected, message, field = "") {
+  const position = affected[0];
+  return { message, position, field, label: `Открыть позицию №${position.number}` };
+}
+
+/** Explain which original build precondition still prevents document generation. */
+function buildBlockReason() {
+  if (!$("objectName").value.trim())
+    return { message: "Укажите наименование объекта.", field: "objectName", label: "Указать объект" };
+  if (!positions.length) return { message: "Добавьте позиции." };
+  if (sourceOutcomes.some((outcome) => outcome.status !== "done"))
+    return { message: "Не все исходные файлы обработаны. Сохраните черновик и проверьте файлы.",
+      field: "specPickBtn", label: "Открыть исходники" };
+  const pending = positions.filter(reviewPending);
   if (pending.length)
-    return alert(`Перед сборкой сверьте или примите с замечанием позиции: ${pending.join(", ")}`);
-  const missingQty = positions.filter((p) => !(Number(p.qty) > 0)).map((p) => p.number);
-  const missingUnit = positions.filter((p) => !String(p.unit).trim()).map((p) => p.number);
-  if (missingQty.length || missingUnit.length)
-    return alert(`Перед сборкой заполните количество: ${missingQty.join(", ") || "—"}; единицу измерения: ${missingUnit.join(", ") || "—"}`);
-  const unfinished = positions.filter((p) => ["pending", "running", "stale", "error"].includes(p._researchStatus));
-  if (unfinished.length)
-    return alert(`Дождитесь завершения или повторите поиск по позициям: ${unfinished.map((p) => p.number).join(", ")}`);
-  const unpriced = positions.filter((p) => !isGraftioEquipment(p) && !p.offers.some((o) => Number(o.price_with_vat) > 0));
+    return positionBuildBlock(pending, `Сверьте или примите с замечанием позиции № ${pending.map((position) => position.number).join(", ")}.`);
+  const incomplete = positions.filter((position) => !(Number(position.qty) > 0) || !String(position.unit).trim());
+  if (incomplete.length) {
+    const field = Number(incomplete[0].qty) > 0 ? "unit" : "qty";
+    return positionBuildBlock(incomplete, `Заполните количество и единицу у позиций № ${incomplete.map((position) => position.number).join(", ")}.`, field);
+  }
+  const unfinished = positions.filter((position) => ["pending", "running", "stale", "error"].includes(position._researchStatus));
+  if (unfinished.length) {
+    const numbers = unfinished.map((position) => position.number).join(", ");
+    const action = activeResearchJob ? "Дождитесь завершения поиска"
+      : remoteCommands() ? "Проверьте результаты прерванного поиска"
+      : "Повторите поиск";
+    return positionBuildBlock(unfinished, `${action} по позициям № ${numbers}.`);
+  }
+  const unpriced = positions.filter((position) =>
+    !isGraftioEquipment(position) && !position.offers.some((offer) => Number(offer.price_with_vat) > 0));
   if (unpriced.length)
-    return alert(`Нет подтверждённой цены у позиций: ${unpriced.map((p) => p.number).join(", ")}. Добавьте предложение или повторите поиск.`);
-  const modelPending = positions.filter((p) => p.offers.some((o) => o.match_review_required && !o.model_review_accepted));
-  const unitPending = positions.filter((p) => p.offers.some((o) => o.unit_review_required));
+    return positionBuildBlock(unpriced, `Добавьте подтверждённую цену для позиций № ${unpriced.map((position) => position.number).join(", ")}.`);
+  const unitPending = positions.filter((position) => position.offers.some((offer) => offer.unit_review_required));
   if (unitPending.length)
-    return alert(`Не подтверждены единицы продажи/комплектация в позициях: ${unitPending.map((p) => p.number).join(", ")}`);
+    return positionBuildBlock(unitPending, `Проверьте единицы продажи и комплектацию у позиций № ${unitPending.map((position) => position.number).join(", ")}.`);
+  const modelPending = positions.filter((position) => position.offers.some((offer) => offer.match_review_required && !offer.model_review_accepted));
   if (modelPending.length)
-    return alert(`Перед сборкой сверьте марки у предложений в позициях: ${modelPending.map((p) => p.number).join(", ")}`);
+    return positionBuildBlock(modelPending, `Сверьте марки у предложений в позициях № ${modelPending.map((position) => position.number).join(", ")}.`);
+  return null;
+}
+
+/** Focus the first current build blocker using the existing editor or the source form. */
+function focusBuildBlocker() {
+  const blocker = buildBlockReason();
+  if (!blocker?.label) return;
+  if (!blocker.position) {
+    showWorkflowStage("start", false);
+    $(blocker.field)?.focus();
+    return;
+  }
+  const index = positions.indexOf(blocker.position);
+  if (blocker.field && typeof focusEstimatorPosition === "function") focusEstimatorPosition(index, blocker.field);
+  else if (typeof selectEstimatorPosition === "function") selectEstimatorPosition(index, { showEvidence: true, focusHeading: true });
+}
+
+if ($("focusBuildBlocker")) $("focusBuildBlocker").onclick = focusBuildBlocker;
+
+/** Derive result labels from the submitted build payload rather than the editable form. */
+function describeBuildInput(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.positions)
+      || !body.positions.length || body.positions.length > 5000 || typeof body.object_name !== "string") return "";
+  const name = body.object_name.trim();
+  const date = typeof body.fix_date === "string" && /^\d{2}\.\d{2}\.\d{4}$/.test(body.fix_date) ? body.fix_date : "";
+  const disciplines = [...new Set(body.positions.map((position) => position?.discipline)
+    .filter((value) => ["ЭМ", "АК"].includes(value)))];
+  return [name, disciplines.join(" / "), date].filter(Boolean).join(" · ");
+}
+
+/** Read saved build labels when their recorded fingerprint contains the original JSON body. */
+function describeRestoredBuild(record) {
+  try {
+    return describeBuildInput(JSON.parse(record.fingerprint));
+  } catch {
+    return "";
+  }
+}
+
+/** Submit an eligible document build and show the actual result stage while it runs. */
+$("buildBtn").onclick = async () => {
+  const block = buildBlockReason();
+  if (block || buildState === "running") return;
   const uncertain = positions.filter(reviewUncertain);
   if (uncertain.length && !confirm(`В документ войдут ${uncertain.length} позиций с неустранённой неопределённостью:\n${uncertain.map((p) => `№${p.number}: ${p.review_issue}`).join("\n")}\n\nИспользовать текущие данные?`)) return;
   // The server validates final independent sources and explicit letter/own exceptions.
@@ -499,79 +840,190 @@ $("buildBtn").onclick = async () => {
       offers: p.offers,
     })),
   };
-  const reportSnapshot = positions.map((p) => JSON.parse(JSON.stringify(p)));
-  $("buildBtn").disabled = true;
+  const epoch = ++buildEpoch;
+  buildDetails = describeBuildInput(body);
+  buildReportSnapshot = positions.map((p) => JSON.parse(JSON.stringify(p)));
   $("progressWrap").style.display = "block";
-  $("downloads").innerHTML = "";
+  $("downloads").replaceChildren();
+  $("stepText").textContent = "";
+  $("logBox").textContent = "";
   setStatus("running", "Запуск…");
+  showWorkflowStage("result");
   try {
-    let jobId;
     if (remoteCommands()) {
-      const raw=JSON.stringify(body);const state=await submitCommand('build',raw,raw);jobId=state.job_id;consumeCommand('build');
-    } else {
-      const r=await fetch(engineUrl()+"/build",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});await requireOk(r);jobId=(await r.json()).job_id;
+      const raw = JSON.stringify(body);
+      const state = await submitCommand("build", raw, raw);
+      if (epoch !== buildEpoch) return;
+      renderNativeBuild(state.job_id, state);
+      consumeCommand("build");
+      return;
     }
+    const response = await requireOk(await fetch(engineUrl() + "/build", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    }));
+    const { job_id: jobId } = await response.json();
+    if (epoch !== buildEpoch) return;
+    if (!/^[0-9a-f]{12}$/.test(jobId)) throw new Error("Сборка не подтверждена.");
     pollJob(jobId, {
       bar: "barFill", step: "stepText", log: "logBox",
-      onDone: (j) => {
-        setStatus("done", j.coverage_warnings?.length ? "Документы готовы; ошибки и неопределённые источники сохранены в сводке" : "Готово ✓");
-        $("downloads").innerHTML = (j.outputs || []).map((k) =>
-          `<a href="${engineUrl()}/jobs/${jobId}/download/${k}">⬇ ${LABELS[k] || k}</a>`).join("");
-        const reportButton = document.createElement("button");
-        reportButton.className = "ghost sm";
-        reportButton.textContent = "⬇ Сводка и скриншоты (ZIP)";
-        reportButton.onclick = () => downloadResearchReport(reportSnapshot, reportButton);
-        $("downloads").append(reportButton);
-        $("buildBtn").disabled = false;
+      onDone: (job) => {
+        // The build belongs to this editor snapshot even if a newer workspace is opened.
+        if (epoch === buildEpoch) renderLocalBuild(jobId, job);
       },
-      onError: (j) => { setStatus("error", "Ошибка: " + (j.error || "")); $("buildBtn").disabled = false; },
+      onError: (job) => {
+        // A superseded polling result cannot interrupt the current calculation.
+        if (epoch === buildEpoch) setStatus("error", "Ошибка: " + (job.error || ""));
+      },
     });
-  } catch (e) {
-    setStatus("error", "Ошибка: " + e.message); $("buildBtn").disabled = false;
+  } catch (error) {
+    if (epoch === buildEpoch) setStatus("error", "Ошибка: " + error.message);
   }
 };
 
-const LABELS = { research_xlsx: "Проверки источников (Excel)", research_package: "Проверки и снимки (ZIP)", kac: "КАЦ (Excel)", tkp: "Том ТКП (PDF)", tsn: "ТСН-2001 (Excel)" };
-function setStatus(cls, text) { const el = $("statusText"); el.className = "status " + cls; el.textContent = text; }
+const DOCUMENT_OUTPUTS = {
+  kac: { heading: "КАЦ", description: "Таблица цен и выбранных предложений", action: "Скачать Excel" },
+  tkp: { heading: "Том ТКП", description: "Карточки поставщиков и подтверждающие материалы", action: "Скачать PDF" },
+  tsn: { heading: "ТСН-2001", description: "", action: "Скачать Excel" },
+  research_xlsx: { heading: "Проверки источников", description: "", action: "Скачать Excel" },
+  research_package: { heading: "Проверки и снимки", description: "", action: "Скачать ZIP" },
+};
 
-// Deterministic precedence: newest logical research input wins over older parse.
-async function restoreRemoteCommands() {
+/** Add one accessible result card for a known output or an original artifact name. */
+function outputCard(link, output, fallback) {
+  const entry = DOCUMENT_OUTPUTS[output];
+  const card = document.createElement("div");
+  card.className = "workflow-artifact";
+  const details = document.createElement("div");
+  const heading = document.createElement("h3");
+  heading.textContent = entry?.heading || fallback;
+  details.append(heading);
+  if (entry?.description) {
+    const description = document.createElement("p");
+    description.textContent = entry.description;
+    details.append(description);
+  }
+  link.className = "workflow-button" + (output === "kac" ? " workflow-primary" : "");
+  link.textContent = entry?.action || "Скачать";
+  card.append(details, link);
+  return card;
+}
+
+/** Present only manifest-registered documents bound to the completed remote build. */
+function renderNativeBuild(jobId, job) {
+  const artifacts = nativeDownloads(jobId, job);
+  $("downloads").replaceChildren(...artifacts.map((entry) => {
+    // The artifact name also works when the native snapshot supplies no output aliases.
+    const output = entry.name.split(".")[0].toLowerCase();
+    return outputCard(nativeDownloadLink(entry), output, entry.name);
+  }));
+  setStatus(artifacts.length ? "done" : "error", artifacts.length
+    ? "Документы готовы" : "Документы для скачивания не опубликованы.");
+}
+
+/** Preserve existing local output endpoints and the snapshot used for its research package. */
+function renderLocalBuild(jobId, job) {
+  const outputs = (job.outputs || []).filter((kind) => typeof kind === "string" && /^[a-z0-9_]+$/.test(kind));
+  $("downloads").replaceChildren(...outputs.map((kind) => {
+    const link = document.createElement("a");
+    link.href = `${engineUrl()}/jobs/${jobId}/download/${kind}`;
+    return outputCard(link, kind, kind);
+  }));
+  setStatus("done", job.coverage_warnings?.length
+    ? "Документы готовы; ошибки и неопределённые источники сохранены в сводке" : "Документы готовы");
+}
+
+/** Make a replaced workspace independent of late results from an older build. */
+function resetBuildResult() {
+  buildEpoch += 1;
+  buildState = "idle";
+  buildDetails = "";
+  buildReportSnapshot = null;
+  $("progressWrap").style.display = "none";
+  $("downloads").replaceChildren();
+}
+
+/** Show accurate work, success and failure states in the result stage. */
+function setStatus(state, text) {
+  buildState = state;
+  const status = $("statusText");
+  status.className = "status " + state;
+  status.textContent = text;
+  $("progressWrap").style.display = state === "done" && text === "Документы готовы" ? "none" : "block";
+  if ($("resultState")) {
+    $("resultState").dataset.state = state;
+    $("resultState").textContent = state === "running" ? "Сборка выполняется"
+      : state === "done" ? "Сборка завершена" : "Сборка не завершена";
+    $("resultState").hidden = false;
+  }
+  renderWorkflow();
+}
+
+/** Restore only original-file links from older parsing without applying its positions. */
+async function restoreOriginals(epoch, record) {
+  const original = pendingCommand("parse") || lastCommand("parse");
+  if (!original?.job_id || original.generation >= record.generation) return;
   try {
-    const plan=remoteRestorePlan();
-    if(plan.kind==='research'||plan.kind==='research_unknown') {
-      positions=plan.positions.map(normalizePos);renderPositions();
-      if(plan.kind==='research_unknown') {
-        $("baseSummary").textContent='Отправка поиска не подтверждена. Сохранённые позиции восстановлены; повтор той же отправки использует прежний ключ.';
+    const response = await requireOk(await fetch(`${engineUrl()}/jobs/${original.job_id}`));
+    const saved = await response.json();
+    if (epoch !== workspaceEpoch || saved.job_id !== original.job_id) return;
+    for (const file of saved.source_documents || []) {
+      if (file.kind === "spec" && Number.isInteger(file.index)
+          && positions.some((position) => position.source_index === file.index && position.source_evidence?.source_hash === file.sha256)
+          && file.url === `/runner-inputs/${original.job_id}/${file.sha256}`) remoteSourceDocuments[file.index] = file;
+    }
+  } catch {
+    // An unproven original link stays unavailable without hiding the restored research.
+  }
+}
+
+/** Restore the newest saved workspace through GET only and reopen native terminal downloads. */
+async function restoreRemoteCommands() {
+  const epoch = workspaceEpoch;
+  try {
+    const plan = remoteRestorePlan();
+    if (plan.kind === "research" || plan.kind === "research_unknown") {
+      positions = plan.positions.map(normalizePos);
+      if (plan.kind === "research_unknown") {
+        renderPositions();
+        showWorkflowStage("review");
+        $("baseSummary").textContent = "Отправка поиска не подтверждена. Сохранённые позиции восстановлены.";
         return;
       }
-      activeResearchJob=plan.record.job_id;
-      positions.forEach(p=>{p._researchStatus='pending';});
-      renderResearchContinuation(activeResearchJob,null);pollResearch(activeResearchJob);
-      // Read older parse metadata only for original-file links; never apply its positions.
-      const original=pendingCommand('parse')||lastCommand('parse');
-      if(original?.job_id && original.generation<plan.record.generation) {
-        try {
-          const response=await requireOk(await fetch(`${engineUrl()}/jobs/${original.job_id}`));const saved=await response.json();
-          if(saved.job_id===original.job_id) for(const file of saved.source_documents||[]) {
-            if(file.kind==='spec' && Number.isInteger(file.index) && positions.some(p=>p.source_index===file.index && p.source_evidence?.source_hash===file.sha256)
-              && file.url===`/runner-inputs/${original.job_id}/${file.sha256}`)remoteSourceDocuments[file.index]=file;
-          }
-        } catch { /* Restored research remains usable; an unproven original link stays unavailable. */ }
+      attachResearch(plan.record.job_id);
+      positions.forEach((position) => { position._researchStatus = "pending"; });
+      renderPositions();
+      showWorkflowStage("review");
+      pollResearch(activeResearchJob);
+      restoreOriginals(epoch, plan.record);
+    } else if (plan.kind === "parse") {
+      if (!plan.record.job_id)
+        throw new Error("Отправка распознавания не подтверждена. Повторите те же исходники: сохранённый ключ не изменится.");
+      const state = await awaitCommand("parse", plan.record);
+      if (epoch !== workspaceEpoch || remoteRestorePlan().kind !== "parse") return;
+      remoteSourceDocuments = (state.source_documents || []).filter((item) => item.kind === "spec").sort((a, b) => a.index - b.index);
+      applyParsedResult(state.result);
+      consumeCommand("parse");
+    }
+    const build = pendingCommand("build") || lastCommand("build");
+    if (build?.job_id && !(build.generation < plan.record?.generation)) {
+      const currentBuild = ++buildEpoch;
+      buildDetails = describeRestoredBuild(build);
+      setStatus("running", "Восстанавливаем документы…");
+      $("progressWrap").style.display = "block";
+      showWorkflowStage("result");
+      try {
+        const state = await awaitCommand("build", build);
+        if (epoch !== workspaceEpoch || currentBuild !== buildEpoch) return;
+        renderNativeBuild(build.job_id, state);
+        consumeCommand("build");
+      } catch (error) {
+        if (epoch === workspaceEpoch && currentBuild === buildEpoch) setStatus("error", error.message);
       }
-    } else if(plan.kind==='parse') {
-      if(!plan.record.job_id)throw new Error('Отправка распознавания не подтверждена. Повторите те же исходники: сохранённый ключ не изменится.');
-      const state=await awaitCommand('parse',plan.record);
-      // Another newer research action could have been submitted while GET waited.
-      if(remoteRestorePlan().kind!=='parse')return restoreRemoteCommands();
-      remoteSourceDocuments=(state.source_documents||[]).filter(x=>x.kind==='spec').sort((a,b)=>a.index-b.index);
-      applyParsedResult(state.result);consumeCommand('parse');
     }
-    const build=pendingCommand('build')||lastCommand('build');
-    if(build?.job_id) {
-      const state=await awaitCommand('build',build);
-      $("downloads").innerHTML=(state.downloads||[]).map(item=>`<a href="${esc(item.url)}">${esc(item.name)}</a>`).join(' ');
-      setStatus('done','Документы runner восстановлены');consumeCommand('build');
-    }
-  } catch(error) { $("baseSummary").textContent=error.message; }
+  } catch (error) {
+    if (epoch === workspaceEpoch) $("baseSummary").textContent = error.message;
+  }
 }
-if(remoteCommands())restoreRemoteCommands();
+
+renderWorkflow();
+if (remoteCommands()) restoreRemoteCommands();

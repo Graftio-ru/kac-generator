@@ -29,17 +29,17 @@
   <!-- Шаг 1: параметры -->
   <div class="card">
     <h2><span class="step">1</span> Параметры</h2>
+    <p class="hint service-status" id="serverStatus" role="status" data-server-only hidden>Подключение к сервису…</p>
     <div class="row">
       <div data-local-only>
         <label>Адрес локального движка</label>
         <input type="text" id="engine" value="http://127.0.0.1:8765" />
         <div class="hint" id="engineStatus">проверка…</div>
       </div>
-      <div data-server-only hidden><div class="hint" id="serverStatus" role="status">Подключение к сервису…</div></div>
       <div>
         <label>Дисциплина по умолчанию</label>
         <select id="discipline"><option>ЭМ</option><option>АК</option></select>
-        <div class="hint" id="reqHint"></div>
+        <div class="hint" id="reqHint" hidden></div>
       </div>
     </div>
   </div>

@@ -5,7 +5,7 @@ window.fetch = async function(input, options) {
   const url = typeof input === 'string' ? input : input?.url;
   if (!options?.method || options.method.toUpperCase()==='GET') {
     const response=await _nativeFetch(input,options);
-    if (/\/research\/[a-f0-9]{12}$/.test(url||'') && response.ok) {
+    if (/\/research\/[a-f0-9]{12}$/.test(url||'') && response.ok && !document.getElementById('estimatorReviewWorkspace')) {
       try {
         const snapshot=await response.clone().json();
         if(snapshot.dispatch_state) setTimeout(()=>{
@@ -126,42 +126,88 @@ function applyDeploymentMode() {
 }
 applyDeploymentMode();
 
+const HEALTH_TIMEOUT_MS = 8_000;
+let healthCheckSequence = 0;
+
+/** Check the configured endpoint; remote CONTROL health confirms reachability only. */
 async function checkEngine() {
-  const el = $(isServerDeployment() ? "serverStatus" : "engineStatus");
+  const sequence = ++healthCheckSequence;
+  const server = isServerDeployment();
+  const el = $(server ? "serverStatus" : "engineStatus");
+  const reqHint = $("reqHint");
+  if (reqHint) {
+    reqHint.textContent = "";
+    reqHint.hidden = true;
+  }
+  window._engineHealth = null;
+  if (el) {
+    el.textContent = server ? "Подключение к сервису…" : "проверка…";
+    el.style.color = "";
+  }
+
+  let accessDenied = false;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  /** End a blocked response or body read without affecting a newer probe. */
+  const abort = () => controller.abort();
+  const timeout = controller ? setTimeout(abort, HEALTH_TIMEOUT_MS) : null;
   try {
-    const h = await (await fetch(engineUrl() + "/health")).json();
-    if (isServerDeployment()) {
+    const response = await fetch(engineUrl() + "/health", { signal: controller?.signal });
+    if (sequence !== healthCheckSequence) return;
+    if (!response.ok) {
+      accessDenied = response.status === 401 || response.status === 403;
+      throw new Error("health_http_error");
+    }
+    const health = await response.json();
+    if (sequence !== healthCheckSequence) return;
+    if (!health || typeof health !== "object" || Array.isArray(health) || health.ok !== true
+        || (!server && (!Number.isFinite(health.vat_rate) || !Number.isInteger(health.min_sources)))) {
+      throw new Error("health_body_invalid");
+    }
+
+    const llmOk = health.llm_key ?? health.anthropic_key;
+    const bulkHint = $("bulkHint");
+    if (server) {
+      const processingUnavailable = !remoteCommands() && llmOk === false;
       if (el) {
-        const processingUnavailable = (h.llm_key ?? h.anthropic_key) === false;
-        el.textContent = processingUnavailable ? "Сервис на связи; распознавание и поиск временно недоступны. Сообщите администратору." : "Сервис на связи";
+        el.textContent = processingUnavailable
+          ? "Сервис на связи. Распознавание и поиск временно недоступны. Сообщите администратору."
+          : "Сервис на связи";
         el.style.color = processingUnavailable ? "var(--warn)" : "var(--ok)";
       }
-      const reqHint = $("reqHint"), bulkHint = $("bulkHint");
-      if (reqHint) reqHint.textContent = "";
       if (bulkHint) bulkHint.textContent = "3 проверенных предложения для сметы";
-      window._engineHealth = h;
-      return;
+    } else {
+      const provider = health.llm_provider === "deepseek" ? ["DeepSeek", "DEEPSEEK_API_KEY"]
+        : health.llm_provider === "cloudru" ? ["Cloud.ru", "CLOUDRU_API_KEY"] : ["Claude", "ANTHROPIC_API_KEY"];
+      const [llmName, keyName] = provider;
+      if (el) {
+        el.textContent = `движок на связи · НДС ${health.vat_rate}% · ист.≥${health.min_sources} · `
+          + (llmOk ? `${llmName} ✓` : `${llmName} ✗`) + " · "
+          + (health.ocr_available ? "OCR ✓" : "OCR ✗") + " · "
+          + (health.dadata_token ? "DaData ✓" : "DaData ✗");
+        el.style.color = "var(--ok)";
+      }
+      if (reqHint && !llmOk) {
+        reqHint.textContent = `нужен ключ ${keyName}`;
+        reqHint.hidden = false;
+      }
+      if (bulkHint) bulkHint.textContent = `3 максимальные цены для сметы; ${health.min_sources} источников — индикатор покрытия`;
     }
-    const llmName = (h.llm_provider === "deepseek") ? "DeepSeek" : "Claude";
-    const llmOk = (h.llm_key ?? h.anthropic_key);
-    if (el) {
-      el.innerHTML = `движок на связи · НДС ${h.vat_rate}% · ист.≥${h.min_sources} · `
-        + (llmOk ? `${llmName} ✓` : `${llmName} ✗`) + " · "
-        + (h.ocr_available ? "OCR ✓" : "OCR ✗") + " · "
-        + (h.dadata_token ? "DaData ✓" : "DaData ✗");
-      el.style.color = "var(--ok)";
-    }
-    const reqHint = $("reqHint");
-    if (reqHint) reqHint.textContent = llmOk ? ""
-      : `нужен ключ ${h.llm_provider === "deepseek" ? "DEEPSEEK_API_KEY" : "ANTHROPIC_API_KEY"}`;
-    const bh = $("bulkHint");
-    if (bh) bh.textContent = `3 максимальные цены для сметы; ${h.min_sources} источников — индикатор покрытия`;
-    window._engineHealth = h;
+    window._engineHealth = health;
   } catch {
-    if (el) { el.textContent = isServerDeployment() ? "Сервис временно недоступен. Обновите страницу или сообщите администратору." : "движок недоступен — запустите engine (start.command)"; el.style.color = "var(--err)"; }
-    window._engineHealth = null;
+    if (sequence !== healthCheckSequence || !el) return;
+    if (server && accessDenied) {
+      el.textContent = "Доступ к сервису не подтверждён. Проверьте вход или обратитесь к администратору.";
+    } else {
+      el.textContent = server
+        ? "Сервис временно недоступен. Обновите страницу или сообщите администратору."
+        : "движок недоступен — запустите engine (start.command)";
+    }
+    el.style.color = server ? "var(--service-status-error)" : "var(--err)";
+  } finally {
+    if (timeout !== null) clearTimeout(timeout);
   }
 }
+
 if (engineInput) { engineInput.onchange = checkEngine; checkEngine(); }
 
 /* ---------- модель позиций ---------- */
@@ -441,6 +487,185 @@ function refreshCoverage(p) {
   p._coverage = sources.size >= 5 ? "wide" : sources.size >= 3 ? "limited" : "insufficient";
   if (!p._catalogueRead) p._researchStatus = sources.size >= 3 ? "complete" : p._found ? "partial" : "failed";
 }
+
+const POSITION_FILTERS = { all: "Все", review: "Требуют проверки", active: "В работе", priced: "С ценой" };
+const estimatorReviewView = { positions: null, filter: "all", selected: null, previousIndex: 0 };
+
+/** Detect the estimator's focused workspace without changing the base-manager view. */
+function hasEstimatorWorkspace() {
+  return $("estimatorReviewWorkspace")?.contains?.($("posList")) === true;
+}
+
+/** Describe the next thing that needs attention without granting financial eligibility. */
+function estimatorPositionState(position) {
+  if (position._searching || ["pending", "running"].includes(position._researchStatus)) {
+    return { filter: "active", text: position._researchStatus === "pending" ? "Ожидает поиска" : "Поиск продолжается" };
+  }
+  if (!position.name.trim() || !String(position.unit).trim() || !(Number(position.qty) > 0)) {
+    return { filter: "review", text: "Заполните данные" };
+  }
+  if (reviewPending(position)) return { filter: "review", text: "Сверьте с оригиналом" };
+  if (reviewUncertain(position)) return { filter: "review", text: "С замечанием" };
+  const searchStatus = researchPresentation.displayStatus(position);
+  if (["stale", "error", "failed", "partial", "review"].includes(searchStatus)) {
+    return { filter: "review", text: researchPresentation.statusLabel(position) };
+  }
+  if (position.offers.some((offer) => unitReviewPending(offer) || (offer.match_review_required && !offer.model_review_accepted))) {
+    return { filter: "review", text: "Сверьте предложения" };
+  }
+  if (position.offers.some((offer) => Number(offer.price_with_vat) > 0)) {
+    return { filter: "priced", text: "Есть цена в предложениях" };
+  }
+  return { filter: "review", text: position.is_unique ? "Нет цены из письма" : "Нет выбранных цен" };
+}
+
+/** Reset presentation state when a different estimate or draft replaces the position array. */
+function syncEstimatorReviewView() {
+  if (estimatorReviewView.positions !== positions) {
+    Object.assign(estimatorReviewView, { positions, filter: "all", selected: null, previousIndex: 0 });
+  }
+}
+
+/** Show one position and retain its object identity when its displayed number or order changes. */
+function selectEstimatorPosition(index, { showEvidence = false, focusHeading = false } = {}) {
+  const position = positions[index];
+  if (!position) return;
+  if (showEvidence) position._open = true;
+  if (!hasEstimatorWorkspace()) {
+    renderPositions();
+    $("posList").children[index]?.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+  syncEstimatorReviewView();
+  if (estimatorReviewView.filter !== "all" && estimatorReviewView.filter !== estimatorPositionState(position).filter) {
+    estimatorReviewView.filter = "all";
+  }
+  estimatorReviewView.selected = position;
+  renderPositions();
+  if (focusHeading) $("positionDetailTitle")?.focus();
+}
+
+/** Place keyboard focus at the first editable field after manual entry or adding a row. */
+function focusEstimatorPosition(index, field = "name") {
+  if (!positions[index]) return;
+  if (!hasEstimatorWorkspace()) {
+    selectEstimatorPosition(index, { showEvidence: true });
+    return;
+  }
+  positions[index]._editorOpen = true;
+  selectEstimatorPosition(index);
+  const control = Array.from($("posList")?.querySelectorAll?.("[data-p][data-f]") || [])
+    .find((element) => Number(element.dataset.p) === index && element.dataset.f === field);
+  (control || $("positionDetailTitle"))?.focus();
+}
+
+/** Format the source article and quantity for the master-list subline. */
+function estimatorPositionMeta(position) {
+  return [position.type_mark, position.qty > 0 ? `${position.qty} ${position.unit}`.trim() : ""].filter(Boolean).join(" · ");
+}
+
+/** Keep the detail heading and picker in sync with edits to the source row. */
+function updateEstimatorPositionLabel(index) {
+  if (!hasEstimatorWorkspace()) return;
+  const position = positions[index];
+  const option = $("positionPicker").querySelector(`[data-position-select="${index}"]`);
+  if (option) {
+    option.querySelector(".position-select-number").textContent = `№${position.number}`;
+    option.querySelector(".position-select-name > span").textContent = position.name.trim() || "Новая позиция";
+    const meta = option.querySelector(".position-select-meta");
+    meta.textContent = estimatorPositionMeta(position);
+    meta.hidden = !meta.textContent;
+  }
+  const heading = $("positionDetailTitle");
+  if (heading) heading.textContent = position.name.trim() || `Позиция №${position.number}`;
+  const subtitle = $("positionDetailMeta");
+  if (subtitle) subtitle.textContent = ["№" + position.number, estimatorPositionMeta(position)].filter(Boolean).join(" · ");
+}
+
+/** Preserve an in-progress edit when newer search output redraws the same position. */
+function currentPositionControl(list) {
+  const control = document.activeElement;
+  if (!list.contains(control) || (!control.dataset.f && !control.dataset.estimatorField && control.dataset.toggle === undefined)) return null;
+  const fields = ["p", "o", "f", "estimatorField", "toggle"];
+  return {
+    fields: fields.map((field) => control.dataset[field]),
+    start: control.selectionStart, end: control.selectionEnd,
+  };
+}
+
+/** Restore focus without stealing the viewport; text selection applies only to text controls. */
+function restorePositionControl(list, focused) {
+  if (!focused) return;
+  const fields = ["p", "o", "f", "estimatorField", "toggle"];
+  const control = Array.from(list.querySelectorAll("[data-p],[data-toggle]")).find((item) =>
+    fields.every((field, index) => item.dataset[field] === focused.fields[index]));
+  if (!control || control.disabled) return;
+  control.focus({ preventScroll: true });
+  if (Number.isInteger(focused.start) && typeof control.setSelectionRange === "function") {
+    control.setSelectionRange(focused.start, focused.end);
+  }
+}
+
+/** Render and filter the master list while keeping an explicitly selected position editable. */
+function renderEstimatorReviewWorkspace(list) {
+  syncEstimatorReviewView();
+  const view = estimatorReviewView;
+  const rows = positions.map((position, index) => ({ position, index, state: estimatorPositionState(position) }));
+  const matching = rows.filter(({ state }) => view.filter === "all" || state.filter === view.filter);
+  const selected = rows.find(({ position }) => position === view.selected);
+  const focused = selected ? currentPositionControl(list) : null;
+  const nearest = matching.find(({ index }) => index >= view.previousIndex) || matching[matching.length - 1];
+  const current = selected || nearest;
+  if (!selected && current) current.position._open = true;
+  view.selected = current?.position || null;
+  view.previousIndex = current?.index ?? 0;
+  const filters = $("positionFilters");
+  const picker = $("positionPicker");
+  const priorFilter = filters.contains(document.activeElement) ? document.activeElement.dataset.positionFilter : "";
+  const priorPicker = picker.contains(document.activeElement) ? document.activeElement.dataset.positionSelect : "";
+  const pickerScroll = picker.scrollTop;
+  filters.innerHTML = Object.entries(POSITION_FILTERS).map(([key, title]) => {
+    const count = key === "all" ? rows.length : rows.filter(({ state }) => state.filter === key).length;
+    return `<button type="button" class="ghost position-filter" data-position-filter="${key}" aria-pressed="${view.filter === key}">${title} <span>${count}</span></button>`;
+  }).join("");
+  picker.innerHTML = matching.length ? matching.map(({ position, index, state }) => `
+    <button type="button" class="ghost position-select" data-position-select="${index}" data-kind="${state.filter}" aria-pressed="${position === view.selected}" aria-controls="posList">
+      <span class="position-select-number">№${esc(position.number)}</span>
+      <span class="position-select-name"><span>${esc(position.name.trim() || "Новая позиция")}</span><small class="position-select-meta" ${estimatorPositionMeta(position) ? "" : "hidden"}>${esc(estimatorPositionMeta(position))}</small></span>
+      <span class="position-select-status">${esc(state.text)}</span>
+    </button>`).join("") : '<p class="hint">В этой группе нет позиций.</p>';
+  picker.scrollTop = pickerScroll;
+  list.innerHTML = current ? posHtml(current.position, current.index, true)
+    : '<p class="hint">Выберите другую группу, чтобы увидеть позиции.</p>';
+  if (priorFilter) filters.querySelector(`[data-position-filter="${priorFilter}"]`)?.focus({ preventScroll: true });
+  else if (priorPicker) picker.querySelector(`[data-position-select="${priorPicker}"]`)?.focus({ preventScroll: true });
+  else restorePositionControl(list, focused);
+}
+
+const positionFilters = $("positionFilters");
+/** Select a status group and choose its first position if the former selection was excluded. */
+function filterEstimatorPositions(event) {
+  const button = event.target.closest("[data-position-filter]");
+  if (!button || !Object.hasOwn(POSITION_FILTERS, button.dataset.positionFilter)) return;
+  syncEstimatorReviewView();
+  const view = estimatorReviewView;
+  view.filter = button.dataset.positionFilter;
+  if (view.filter !== "all" && view.selected && estimatorPositionState(view.selected).filter !== view.filter) {
+    view.selected = null;
+    view.previousIndex = 0;
+  }
+  renderPositions();
+}
+if (positionFilters) positionFilters.addEventListener("click", filterEstimatorPositions);
+
+const positionPicker = $("positionPicker");
+/** Open a master-list item with its evidence and give the detail heading keyboard focus. */
+function chooseEstimatorPosition(event) {
+  const button = event.target.closest("[data-position-select]");
+  if (button) selectEstimatorPosition(Number(button.dataset.positionSelect), { showEvidence: true, focusHeading: true });
+}
+if (positionPicker) positionPicker.addEventListener("click", chooseEstimatorPosition);
+
 /** Render existing positions and review groups; presentation never approves or converts a candidate. */
 function renderPositions() {
   positions.forEach(refreshCoverage);
@@ -469,6 +694,7 @@ function renderPositions() {
   }
   const researchIssues = $("researchIssues");
   if (researchIssues) {
+    const focused = hasEstimatorWorkspace();
     const issues = positions.map((p, i) => ({ p, i }));
     // Display review candidates separately from genuine empty/error results.
     const failed = issues.filter(({ p }) => ["failed", "error", "stale"].includes(researchPresentation.displayStatus(p))
@@ -476,28 +702,42 @@ function renderPositions() {
     // This group links to preserved candidate evidence, without selecting it.
     const review = issues.filter(({ p }) => researchPresentation.displayStatus(p) === "review");
     const partial = issues.filter(({ p }) => p._researchStatus === "partial");
-    researchIssues.style.display = failed.length || review.length || partial.length ? "block" : "none";
+    const hasIssues = failed.length || review.length || partial.length;
+    researchIssues.style.display = hasIssues ? "block" : "none";
+    researchIssues.classList?.toggle("estimator-research-summary", focused);
     // Keep the existing jump action; review candidates receive a truthful label.
     const jump = ({ p, i }) => `<button type="button" class="ghost sm" data-research-jump="${i}" title="${esc(p._researchReason)}">№${esc(p.number)}: ${esc(researchPresentation.displayStatus(p) === "review" ? researchPresentation.statusLabel(p) : p._researchReason.split(";")[0] || "проверьте поиск")}</button>`;
-    researchIssues.innerHTML = failed.length || review.length || partial.length
-      ? `<strong>${esc(researchPresentation.attentionText(failed.length, review.length, partial.length))}</strong>
+    const summary = researchPresentation.attentionText(failed.length, review.length, partial.length);
+    if (focused && hasIssues) {
+      const affected = [...new Map([...review, ...failed, ...partial].map((row) => [row.i, row])).values()];
+      researchIssues.innerHTML = `<details${researchIssuesOpen ? " open" : ""}><summary>Проверки источников требуют внимания · ${affected.length}</summary>
+        <p>${esc(summary)}</p><div class="research-issue-buttons">${affected.map(jump).join(" ")}</div></details>`;
+    } else researchIssues.innerHTML = hasIssues
+      ? `<strong>${esc(summary)}</strong>
          ${failed.length || review.length ? `<div class="research-issue-buttons">${[...review, ...failed].map(jump).join(" ")}</div>` : ""}
          ${partial.length ? `<details${researchIssuesOpen ? " open" : ""}><summary>Показать ${partial.length} позиций с недостатком источников</summary><div class="research-issue-buttons">${partial.map(jump).join(" ")}</div></details>` : ""}` : "";
   }
-  $("posList").innerHTML = positions.map(posHtml).join("");
+  const list = $("posList");
+  if (hasEstimatorWorkspace()) renderEstimatorReviewWorkspace(list);
+  else list.innerHTML = positions.map((position, index) => posHtml(position, index)).join("");
   if (typeof onPositionsRendered === "function") onPositionsRendered();
 }
 const reviewSummary = $("reviewSummary");
-if (reviewSummary) reviewSummary.addEventListener("click", (event) => {
+/** Jump from the review summary to the exact source position. */
+function openReviewPosition(event) {
   const button = event.target.closest("[data-review-jump]");
   if (!button) return;
   const index = Number(button.dataset.reviewJump);
-  positions[index]._open = true;
-  renderPositions();
-  $("posList").children[index]?.scrollIntoView({ behavior: "smooth", block: "center" });
-});
+  const position = positions[index];
+  if (!position) return;
+  position._open = true;
+  const field = ["name", "type_mark", "unit", "qty"].find((key) => Object.hasOwn(position.review_fields || {}, key));
+  focusEstimatorPosition(index, field || "name");
+}
+if (reviewSummary) reviewSummary.addEventListener("click", openReviewPosition);
 const researchIssues = $("researchIssues");
-if (researchIssues) researchIssues.addEventListener("click", (event) => {
+/** Preserve diagnostics expansion and open the affected position from the search summary. */
+function openResearchIssuePosition(event) {
   if (event.target.closest("details summary")) {
     researchIssuesOpen = !event.target.closest("details").open;
     return;
@@ -506,11 +746,10 @@ if (researchIssues) researchIssues.addEventListener("click", (event) => {
   if (!button) return;
   const index = Number(button.dataset.researchJump);
   if (!positions[index]) return;
-  positions[index]._open = true;
   positions[index]._diagnosticsOpen = true;
-  renderPositions();
-  $("posList").children[index]?.scrollIntoView({ behavior: "smooth", block: "center" });
-});
+  selectEstimatorPosition(index, { showEvidence: true, focusHeading: true });
+}
+if (researchIssues) researchIssues.addEventListener("click", openResearchIssuePosition);
 function thumbsHtml(o, eng) {
   const cell = (name, label) => name
     ? `<img src="${eng}/cache/${esc(name)}" alt="${label}" title="${label}" class="zoom">`
@@ -692,9 +931,17 @@ async function revokeEstimatorOffer(pi, oi) {
   finally { o._approvalBusy = false; renderPositions(); }
 }
 
-function reviewPricesHtml(candidates, pi) {
+const reviewAmountFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 20 });
+const reviewDateFormat = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeZone: "UTC" });
+const candidateEvidencePanels = new WeakMap();
+
+/** Render existing review evidence; show the seller's recorded price before secondary checks in the focused workspace. */
+function reviewPricesHtml(candidates, pi, focused = false) {
   if (!candidates.length) return "";
-  const amount = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? `${esc(v)} ₽` : "цена не сохранена";
+  // Format the recorded numeric price without converting the original unit or filling an absent amount.
+  const amount = (v) => typeof v === "number" && Number.isFinite(v) && v > 0
+    ? `${esc(focused ? reviewAmountFormat.format(v) : v)} ₽` : "цена не сохранена";
+  // Each entry keeps the original observation and approval action bound to its candidate index.
   const rows = candidates.map((o) => {
     let safeUrl = "";
     try {
@@ -705,36 +952,125 @@ function reviewPricesHtml(candidates, pi) {
     const date = new Date(Number(o.catalogue_observed_at) * 1000);
     const observed = Number(o.catalogue_observed_at) > 0 && Number.isFinite(date.getTime())
       ? date.toISOString() : "дата не сохранена";
+    const region = regionNotice(o);
+    const needsStockUnit = unitReviewPending(o);
+    const matchReview = o.match_review_required && !o.model_review_accepted ? "Соответствие марки требует проверки" : "";
     const notices = [alternativeArticleNotice(o), sellerOriginNotice(o), o.catalogue_vat_notice || "Сведения об НДС не сохранены",
-      regionNotice(o), regionApprovalNotice(o), o.unit_review_reason,
+      region, regionApprovalNotice(o), o.unit_review_reason,
       unitReviewPending(o) ? "Единица/комплектация не подтверждена" : "",
-      o.match_review_required && !o.model_review_accepted ? "Соответствие марки требует проверки" : "",
+      matchReview,
       o.refresh_failure_reason, o.reason, o.price_capture_review_reason,
       !o.org_name || !o.inn ? "Поставщик не подтверждён: нет наименования или ИНН" : "",
       !o.screenshot_product && !o.catalogue_image?.sha256 ? "Скриншот карточки отсутствует" : "",
       !o.screenshot_requisites ? "Скриншот реквизитов отсутствует" : "",
       !o.screenshot_context ? "Скриншот контекста отсутствует" : ""].filter(Boolean);
+    const approval = o.catalogue_ref?.observation_id
+      ? `<button type="button" class="ghost sm estimator-review" data-p="${pi}" data-c="${(positions[pi]._candidates || []).indexOf(o)}" ${estimatorLocked(positions[pi]) ? "disabled" : ""}>Проверить и подтвердить цену</button>`
+      : "";
+    const unavailable = '<p class="muted">Подтверждение недоступно: нет сохранённого наблюдения источника</p>';
+    const capturedAmount = amount(o.listed_price_with_vat);
+    const normalizedAmount = !needsStockUnit && o.normalized_price_unit
+      ? `<p>В единице позиции: ${amount(o.price_with_vat)} / ${esc(o.normalized_price_unit)}</p>` : "";
+    const capturedUnit = o.price_unit_evidence ? `<p class="muted">Единица на сайте: ${esc(o.price_unit_evidence)}</p>` : "";
+    const fingerprint = o.catalogue_source_sha256 ? `<details><summary>Сведения об источнике</summary><p class="muted">Отпечаток источника: ${esc(o.catalogue_source_sha256)}</p></details>` : "";
+    if (focused) {
+      const important = [matchReview, o.unit_review_reason, needsStockUnit && "Единица/комплектация не подтверждена", o.refresh_failure_reason, o.reason, region].find(Boolean);
+      const other = [...new Set(notices)].filter((notice) => notice !== important);
+      const caption = o.product_title === positions[pi]?.name ? "" : o.product_title;
+      const checkedAt = observed === "дата не сохранена" ? observed
+        : `<time datetime="${esc(observed)}" title="Дата наблюдения, UTC">${esc(reviewDateFormat.format(date))}</time>`;
+      const shortSource = safeUrl
+        ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">Карточка товара</a>` : "";
+      const evidenceId = reviewObservationKey(o) || o.url || "";
+      const open = candidateEvidencePanels.get(positions[pi])?.has(evidenceId) ? " open" : "";
+      return `<li class="price-review-card">
+        <div class="price-review-heading"><strong>${esc(o.org_name || "Поставщик не подтверждён")}</strong><span class="price-review-amount"><strong>${capturedAmount}</strong> / ${esc(o.price_unit || "единица не указана")}</span></div>
+        ${caption ? `<p class="price-review-caption">${esc(caption)}</p>` : ""}
+        ${important ? `<p class="price-review-reason">${esc(important)}</p>` : ""}
+        <div class="price-review-source">${shortSource}${o.page_article ? `<span>${esc(o.page_article)}</span>` : ""}${checkedAt}${approval}</div>
+        <details class="price-review-evidence" data-candidate-evidence="${esc(evidenceId)}" data-p="${pi}"${open}>
+          <summary>Подробности проверки</summary>
+          ${o.inn ? `<p>ИНН ${esc(o.inn)}</p>` : ""}${normalizedAmount}${capturedUnit}
+          <p>${source}</p><p class="muted">Дата наблюдения: ${esc(observed)}</p>${fingerprint}
+          ${other.length ? `<ul>${other.map((notice) => `<li>${esc(notice)}</li>`).join("")}</ul>` : ""}${sellerEvidenceDetails(o)}${approval ? "" : unavailable}
+        </details>
+      </li>`;
+    }
     return `<li><p><strong>${esc(o.org_name || "Поставщик не подтверждён")}</strong>${o.inn ? ` · ИНН ${esc(o.inn)}` : ""}</p>
       ${o.product_title ? `<p>${esc(o.product_title)}</p>` : ""}
-      <p>На сайте: ${amount(o.listed_price_with_vat)} / ${esc(o.price_unit || "единица не указана")}</p>
-      ${!unitReviewPending(o) && o.normalized_price_unit ? `<p>В единице позиции: ${amount(o.price_with_vat)} / ${esc(o.normalized_price_unit)}</p>` : ""}
-      ${o.price_unit_evidence ? `<p class="muted">Единица на сайте: ${esc(o.price_unit_evidence)}</p>` : ""}
+      <p>На сайте: ${capturedAmount} / ${esc(o.price_unit || "единица не указана")}</p>
+      ${normalizedAmount}
+      ${capturedUnit}
       <p>${source}</p><p class="muted">Дата наблюдения: ${esc(observed)}</p>
-      ${o.catalogue_source_sha256 ? `<details><summary>Сведения об источнике</summary><p class="muted">Отпечаток источника: ${esc(o.catalogue_source_sha256)}</p></details>` : ""}
-      <ul>${notices.map((notice) => `<li>${esc(notice)}</li>`).join("")}</ul>${sellerEvidenceDetails(o)}${o.catalogue_ref?.observation_id ? `<button type="button" class="ghost sm estimator-review" data-p="${pi}" data-c="${(positions[pi]._candidates || []).indexOf(o)}" ${estimatorLocked(positions[pi]) ? "disabled" : ""}>Проверить и подтвердить цену</button>` : `<p class="muted">Подтверждение недоступно: нет сохранённого наблюдения источника</p>`}</li>`;
+      ${fingerprint}
+      <ul>${notices.map((notice) => `<li>${esc(notice)}</li>`).join("")}</ul>${sellerEvidenceDetails(o)}${approval || unavailable}</li>`;
   }).join("");
+  if (focused) return `<section class="research-diagnostics review-prices" aria-label="Цены для проверки"><h4>Цены для проверки · ${candidates.length}</h4><ul>${rows}</ul></section>`;
   return `<details class="research-diagnostics review-prices" open><summary>Цены для проверки: ${candidates.length} · не выбраны для сметы</summary><ul>${rows}</ul></details>`;
 }
-/** Build one existing position view, preserving selected offers and separate human-review candidates. */
-function posHtml(p, i) {
+
+/** Present explicit observed quote-by-request checks without creating an offer or accepting foreign links. */
+function quoteRequestCards(position) {
+  const cards = new Map();
+  for (const check of position._sourceChecks || []) {
+    if (check?.status !== "review" || check.code !== "price_on_request" || typeof check.host !== "string"
+        || !Array.isArray(check.diagnostics)) continue;
+    for (const item of check.diagnostics) {
+      if (item?.code !== "price_on_request" || typeof item.url !== "string") continue;
+      try {
+        const source = new URL(item.url);
+        const host = source.hostname.replace(/^www\./, "");
+        if (!["http:", "https:"].includes(source.protocol) || source.username || source.password
+            || host !== check.host.toLowerCase().replace(/^www\./, "")) continue;
+        const stamp = Number(item.observed_at ?? check.observed_at);
+        const date = new Date(stamp * 1000);
+        const observed = stamp > 0 && Number.isFinite(date.getTime())
+          ? `<time datetime="${date.toISOString()}" title="Дата наблюдения, UTC">${esc(reviewDateFormat.format(date))}</time>` : "";
+        cards.set(host, `<li class="price-review-card">
+          <div class="price-review-heading"><strong>${esc(host)}</strong><span class="workflow-badge workflow-badge-warning">Цена по запросу</span></div>
+          <div class="price-review-source"><a href="${esc(source.href)}" target="_blank" rel="noopener noreferrer">Карточка товара</a>${observed}</div>
+        </li>`);
+      } catch { /* An invalid URL cannot identify a supplier card. */ }
+    }
+  }
+  return cards.size ? `<section class="research-diagnostics review-prices" aria-label="Карточки без открытой цены"><ul>${[...cards.values()].join("")}</ul></section>` : "";
+}
+/** Use the same editing controls in the estimator workspace and the older base listing. */
+function positionFields(p, i, focused) {
+  const fields = [
+    ["№ в КАЦ", `<input class="num" type="number" value="${esc(p.number)}" data-p="${i}" data-f="number" title="№ п.п. (графа А в КАЦ)">`],
+    ["Наименование", `<input class="nm" type="text" value="${esc(p.name)}" data-p="${i}" data-f="name" placeholder="Наименование">`],
+    ["Марка / артикул", `<input class="mark" type="text" value="${esc(p.type_mark)}" data-p="${i}" data-f="type_mark" placeholder="Марка / артикул" title="тип, марка или артикул из исходной спецификации">`],
+    ["Единица", `<input class="u" type="text" value="${esc(p.unit)}" data-p="${i}" data-f="unit" title="ед.">`],
+    ["Количество", `<input class="q" type="number" step="0.001" value="${p.qty || ""}" data-p="${i}" data-f="qty" title="кол-во">`],
+  ];
+  const controls = fields.map(([label, input]) => focused ? `<label class="position-field"><span>${label}</span>${input}</label>` : input).join("");
+  return focused ? `<div class="position-fields">${controls}</div>` : controls;
+}
+
+/** Surface a browsable, dated supplier source beside the editable URL. */
+function reviewOfferSource(offer) {
+  let link = "";
+  try {
+    const url = new URL(offer.url);
+    if (["https:", "http:"].includes(url.protocol)) {
+      link = `<a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">Открыть карточку поставщика</a>`;
+    }
+  } catch { /* An empty or invalid URL remains editable. */ }
+  const date = offer.catalogue_observed_at > 0 ? `<small class="muted">Дата наблюдения: ${esc(estimatorDate(offer.catalogue_observed_at))}</small>` : "";
+  return link || date ? `<div class="position-offer-source">${link}${date}</div>` : "";
+}
+
+/** Build the chosen position and its offer evidence, preserving all editable actions. */
+function posHtml(p, i, focused = false) {
   const reviewPrices = window.POS.showSearch ? reviewPriceCandidates(p) : [];
   const eng = engineUrl();
   const selectedReviewCount = p.offers.filter((o) => o.match_review_required && !o.model_review_accepted).length;
   const offers = p.offers.map((o, j) => {
     const badRegion = regionStatus(o) === "incompatible";
     const offerHtml = `
-    <tr${badRegion ? ' style="background:rgba(210,153,34,.12)"' : ""}>
-      <td><input type="number" step="0.01" value="${o.price_with_vat || ""}" data-p="${i}" data-o="${j}" data-f="price_with_vat" style="width:108px">
+    <tr role="row"${badRegion ? ' style="background:rgba(210,153,34,.12)"' : ""}>
+      <td role="cell" data-label="Цена с НДС"><input type="number" aria-label="Цена с НДС" step="0.01" value="${o.price_with_vat || ""}" data-p="${i}" data-o="${j}" data-f="price_with_vat" style="width:108px">
         <small class="muted">₽ / ${esc(o.unit_review_required ? "единица не подтверждена" : o.normalized_price_unit || p.unit)}</small>
         ${regionNotice(o) ? `<small class="review-badge">${esc(regionNotice(o))}</small>` : ""}
         ${regionApprovalNotice(o) ? `<small class="muted">${esc(regionApprovalNotice(o))}</small>` : ""}
@@ -742,24 +1078,24 @@ function posHtml(p, i) {
         ${captureReviewReason(o) ? `<small class="review-badge">${esc(captureReviewReason(o))}</small>` : ""}
         ${o.unit_review_required ? `<small class="review-badge">${esc(o.unit_review_reason || "Проверьте единицу/комплектацию")}</small>` : ""}
         ${o.price_unit ? `<small class="muted">На сайте: ${o.listed_price_with_vat == null ? "цена не сохранена" : `${esc(o.listed_price_with_vat)} ₽`} / ${esc(o.price_unit)}</small>` : ""}</td>
-      <td><input type="text" value="${esc(o.org_name)}" data-p="${i}" data-o="${j}" data-f="org_name"></td>
-      <td><input type="text" value="${esc(o.inn)}" data-p="${i}" data-o="${j}" data-f="inn" style="width:102px"></td>
-      <td><input type="text" value="${esc(o.city)}" data-p="${i}" data-o="${j}" data-f="city" style="width:96px" title="Сведения о городе; регион поставки проверяется отдельно" placeholder="город"></td>
-      <td><input type="text" value="${esc(o.url)}" data-p="${i}" data-o="${j}" data-f="url">
+      <td role="cell" data-label="Поставщик"><input type="text" aria-label="Поставщик" value="${esc(o.org_name)}" data-p="${i}" data-o="${j}" data-f="org_name"></td>
+      <td role="cell" data-label="ИНН"><input type="text" aria-label="ИНН" value="${esc(o.inn)}" data-p="${i}" data-o="${j}" data-f="inn" style="width:102px"></td>
+      <td role="cell" data-label="Город склада"><input type="text" aria-label="Город склада" value="${esc(o.city)}" data-p="${i}" data-o="${j}" data-f="city" style="width:96px" title="Сведения о городе; регион поставки проверяется отдельно" placeholder="город"></td>
+      <td role="cell" data-label="Ссылка">${focused ? reviewOfferSource(o) : ""}<input type="text" aria-label="Ссылка на карточку" value="${esc(o.url)}" data-p="${i}" data-o="${j}" data-f="url">
         ${alternativeArticleNotice(o) ? `<small class="offer-alternative muted">${esc(alternativeArticleNotice(o))}</small>` : ""}
         ${o.product_title ? `<small class="offer-product-title muted" title="Название на сайте">${esc(o.product_title)}</small>` : ""}
         ${o.match_review_required ? `<label class="offer-model-review review-badge" title="Марка не подтверждена точным совпадением с карточкой товара"><input type="checkbox" data-p="${i}" data-o="${j}" data-f="model_review_accepted" ${o.model_review_accepted ? "checked" : ""}> Марка сверена с карточкой</label>` : ""}</td>
-      <td>${thumbsHtml(o, eng)}</td>
-      <td><button class="ghost sm capture" data-p="${i}" data-o="${j}" title="снять скриншот по URL">${o._busy ? '<span class="spin"></span>' : "📷"}</button></td>
-      ${window.POS.showSearch ? `<td><button class="ghost sm repl" data-p="${i}" data-o="${j}" title="заменить следующим кандидатом по цене">⤵</button></td>` : ""}
-      <td><input type="checkbox" ${o.from_letter ? "checked" : ""} data-p="${i}" data-o="${j}" data-f="from_letter" title="из письма (не в ТКП)"></td>
-      <td><a href="#" class="rmoffer link" data-p="${i}" data-o="${j}">✕</a></td>
+      <td role="cell" data-label="Скриншоты">${thumbsHtml(o, eng)}</td>
+      <td role="cell" data-label="Снимок карточки"><button type="button" class="ghost sm capture" data-p="${i}" data-o="${j}" aria-label="Снимок карточки" title="снять скриншот по URL">${o._busy ? '<span class="spin"></span>' : "📷"}</button></td>
+      ${window.POS.showSearch ? `<td role="cell" data-label="Замена"><button type="button" class="ghost sm repl" data-p="${i}" data-o="${j}" aria-label="Заменить следующим кандидатом" title="заменить следующим кандидатом по цене">⤵</button></td>` : ""}
+      <td role="cell" data-label="Из письма"><input type="checkbox" aria-label="Из письма, не включать в ТКП" ${o.from_letter ? "checked" : ""} data-p="${i}" data-o="${j}" data-f="from_letter" title="из письма (не в ТКП)"></td>
+      <td role="cell" data-label="Удаление"><a href="#" class="rmoffer link" data-p="${i}" data-o="${j}" aria-label="Удалить предложение">✕</a></td>
     </tr>`;
     return (["pending", "running"].includes(p._researchStatus) || p._estimatorReview?.busy || o._approvalBusy)
       ? offerHtml.replace(/<(input|button)\b/g, "<$1 disabled") : offerHtml;
   }).join("");
   const cols = window.POS.showSearch ? 10 : 9;
-  const searchBtn = (window.POS.showSearch && !p.is_unique)
+  const searchBtn = (window.POS.showSearch && !p.is_unique && !remoteCommands())
     ? `<button class="ghost sm search" data-p="${i}" title="найти цены онлайн">${p._searching ? '<span class="spin"></span> ищу…' : "🔎 найти цены"}</button>` : "";
   const badge = window.POS.showSearch && p._searched
     ? `<span class="pill">найдено ${p._found}; сопоставимых: ${p._comparableSources ?? "—"}; минимум для сметы: 3; покрытие: ${p._coverage === "wide" ? "широкое" : p._coverage === "limited" ? "ограниченное" : p._coverage === "insufficient" ? "недостаточное" : "не оценено"}</span>` : "";
@@ -779,26 +1115,8 @@ function posHtml(p, i) {
         <div><label>Коэффициент пересчёта</label>
           <input type="number" step="0.01" value="${p.tsn_coefficient ?? ""}" data-p="${i}" data-f="tsn_coefficient"></div>
       </div>` : "";
-  return `
-  <div class="pos ${p.is_unique ? "unique" : ""} ${p._in_base === false ? "missing" : ""}">
-    <div class="pos-head">
-      <span class="posnum" title="порядковый номер позиции">№${i + 1}</span>
-      <input class="num" type="number" value="${p.number}" data-p="${i}" data-f="number" title="№ п.п. (графа А в КАЦ)">
-      <input class="nm" type="text" value="${esc(p.name)}" data-p="${i}" data-f="name" placeholder="Наименование">
-      <input class="mark" type="text" value="${esc(p.type_mark)}" data-p="${i}" data-f="type_mark" placeholder="Марка / артикул" title="тип, марка или артикул из исходной спецификации">
-      <input class="u" type="text" value="${esc(p.unit)}" data-p="${i}" data-f="unit" title="ед.">
-      <input class="q" type="number" step="0.001" value="${p.qty || ""}" data-p="${i}" data-f="qty" title="кол-во">
-      <label class="muted" style="font-weight:500"><input type="checkbox" ${p.is_unique ? "checked" : ""} data-p="${i}" data-f="is_unique"> уник.</label>
-      <label class="muted" style="font-weight:500"><input type="checkbox" ${p._sourceReviewed ? "checked" : ""} data-p="${i}" data-f="reviewed"> сверено с оригиналом</label>
-      ${reviewBadge}
-      ${p.source_index !== null && window.POS.openSource
-        ? `<button class="ghost sm source-file" data-source="${p.source_index}" title="открыть исходный файл">📄 оригинал</button>` : ""}
-      ${searchBtn}${badge}${researchBadge}${matchReviewBadge}${baseBadge}
-      <span class="toggle" data-toggle="${i}">${p._open ? "свернуть ▲" : "цены ▼ (" + p.offers.length + ")" + (reviewPrices.length ? "; для проверки: " + reviewPrices.length : "")}</span>
-      <a href="#" class="rmpos link" data-p="${i}" title="удалить позицию">🗑</a>
-    </div>
-    <div class="pos-body ${p._open ? "open" : ""}">
-      <div class="position-alternatives">
+  const detailsId = `position-evidence-${i}`;
+  const alternatives = `<div class="position-alternatives">
         <label>Разрешённые альтернативные артикулы — по одному на строку
           <textarea data-p="${i}" data-f="alternative_articles" ${alternativesLocked(p) ? "disabled" : ""}>${esc(normalizeAlternatives(p.alternative_articles, "alternative_articles").join("\n"))}</textarea>
         </label>
@@ -807,34 +1125,71 @@ function posHtml(p, i) {
           <textarea data-p="${i}" data-f="alternative_names" ${alternativesLocked(p) ? "disabled" : ""}>${esc(normalizeAlternatives(p.alternative_names, "alternative_names").join("\n"))}</textarea>
         </label>
         <small class="hint">Названия помогают найти товар и не разрешают замену артикула. Не все подсказки обязательно попадут в поиск.</small>
-      </div>
-      ${p._coverageWarning ? `<div class="hint">${esc(p._coverageWarning)}</div>` : ""}
-      ${p._researchReason ? `<div class="hint">Поиск: ${esc(p._researchReason)}</div>` : ""}
+      </div>`;
+  const rowFlags = `
+      <label class="muted" style="font-weight:500"><input type="checkbox" ${p.is_unique ? "checked" : ""} data-p="${i}" data-f="is_unique"> ${focused ? "Уникальное оборудование" : "уник."}</label>
+      <label class="muted" style="font-weight:500"><input type="checkbox" ${p._sourceReviewed ? "checked" : ""} data-p="${i}" data-f="reviewed"> сверено с оригиналом</label>`;
+  const ocrReview = p._ocr_source ? `<div class="review-detail">
+        ${Object.keys(p.review_fields || {}).length ? `<ul>${Object.entries(p.review_fields).map(([field, reason]) => `<li>${esc(({name:"Наименование",type_mark:"Артикул/марка",unit:"Единица",qty:"Количество",source:"Исходная строка"})[field] || field)}: ${esc(reason)}</li>`).join("")}</ul>` : `<p class="muted">Автоматически распознано; конкретных замечаний нет. Это не отметка о проверке человеком.</p>`}
+        <label>Что не удалось проверить по исходнику
+          <textarea data-p="${i}" data-f="review_issue" placeholder="Например: артикул закрыт штампом">${esc(p.review_issue)}</textarea>
+        </label>
+        <label class="muted"><input type="checkbox" ${reviewUncertain(p) ? "checked" : ""} data-p="${i}" data-f="review_accepted"> Использовать текущие данные с этим замечанием</label>
+      </div>` : "";
+  const actions = `
+      ${reviewBadge}
+      ${p.source_index !== null && window.POS.openSource
+        ? `<button type="button" class="ghost sm source-file" data-source="${p.source_index}" title="Открыть исходный файл">Открыть оригинал</button>` : ""}
+      ${searchBtn}${researchBadge}${matchReviewBadge}${baseBadge}`;
+  const remove = `<a href="#" class="rmpos link" data-p="${i}" title="удалить позицию" aria-label="Удалить позицию">🗑</a>`;
+  const toggle = focused
+    ? `<button type="button" class="ghost sm toggle" data-toggle="${i}" aria-controls="${detailsId}" aria-expanded="${Boolean(p._open)}">${p._open ? "Скрыть предложения" : `Предложения (${p.offers.length})`}</button>`
+    : `<span class="toggle" data-toggle="${i}">${p._open ? "свернуть ▲" : "цены ▼ (" + p.offers.length + ")" + (reviewPrices.length ? "; для проверки: " + reviewPrices.length : "")}</span>`;
+  const positionMeta = ["№" + p.number, estimatorPositionMeta(p)].filter(Boolean).join(" · ");
+  const siteDiagnostics = `
       ${p._sourceChecks?.length ? `<details><summary>Проверки сайтов: ${p._sourceChecks.filter(c => !['pending','running','incomplete'].includes(c.status)).length} из ${p._sourceChecks.length}</summary>${p._sourceChecks.map(c => `<p><strong>${esc(c.host)}</strong> (${esc(c.status)}): ${esc(c.reason || "Причина не сохранена") }</p>`).join('')}</details>` : ''}
-      ${researchDiagnosticsHtml(p._researchDiagnostics, i, p._diagnosticsOpen)}
+      ${researchDiagnosticsHtml(p._researchDiagnostics, i, p._diagnosticsOpen)}`;
+  const offerDiagnostics = focused ? "" : `
       ${researchCandidates(p).some((o) => regionNotice(o)) ? `<details class="research-diagnostics"><summary>Регион поставки: замечания по предложениям</summary><ul>${researchCandidates(p).filter((o) => regionNotice(o)).map((o) => `<li>${esc(o.org_name || o.url)} (${esc(o.url)}): ${esc(regionNotice(o))}</li>`).join("")}</ul></details>` : ""}
       ${researchCandidates(p).some((o) => o.unit_review_required) ? `<details class="research-diagnostics"><summary>Предложения с неподтверждённой единицей/комплектацией</summary><ul>${researchCandidates(p).filter((o) => o.unit_review_required).map((o) => `<li>${esc(o.org_name || o.url)}: ${esc(o.listed_price_with_vat ?? o.price_with_vat)} ₽ / ${esc(o.price_unit || "не указана")} — ${esc(o.unit_review_reason || "Требуется проверка")}</li>`).join("")}</ul></details>` : ""}
-      ${researchCandidates(p).some((o) => captureReviewReason(o)) ? `<details class="research-diagnostics"><summary>Цена/снимок основной карточки требуют проверки</summary><ul>${researchCandidates(p).filter((o) => captureReviewReason(o)).map((o) => `<li>${esc(o.org_name || o.url)}: ${esc(o.listed_price_with_vat ?? o.price_with_vat)} ₽ / ${esc(o.price_unit || "не указана")} — ${esc(captureReviewReason(o))}</li>`).join("")}</ul></details>` : ""}
-      ${p._ocr_source ? `<div class="review-detail">
-        ${Object.keys(p.review_fields || {}).length ? `<ul>${Object.entries(p.review_fields).map(([field, reason]) => `<li>${esc(({name:"Наименование",type_mark:"Артикул/марка",unit:"Единица",qty:"Количество",source:"Исходная строка"})[field] || field)}: ${esc(reason)}</li>`).join("")}</ul>` : `<p class="muted">Автоматически распознано; конкретных замечаний нет. Это не отметка о проверке человеком.</p>`}
-        <label>Что не удалось проверить по исходнику</label>
-        <textarea data-p="${i}" data-f="review_issue" placeholder="Например: артикул закрыт штампом">${esc(p.review_issue)}</textarea>
-        <label class="muted"><input type="checkbox" ${reviewUncertain(p) ? "checked" : ""} data-p="${i}" data-f="review_accepted"> Использовать текущие данные с этим замечанием</label>
-      </div>` : ""}
-      ${reviewPrices.length ? reviewPricesHtml(reviewPrices, i) + "\n      " : ""}${estimatorReviewHtml(p, i)}<table class="offers">
-        <thead><tr><th>Цена с НДС</th><th>Поставщик</th><th>ИНН</th><th>Город склада</th><th>Ссылка</th><th>Скриншоты</th><th></th>${window.POS.showSearch ? "<th></th>" : ""}<th>письмо</th><th></th></tr></thead>
-        <tbody>${offers || `<tr><td colspan="${cols}" class="muted">${reviewPrices.length ? "Цены для сметы не выбраны — найденные цены доступны выше для проверки" : "нет цен — добавьте или нажмите «найти цены»"}</td></tr>`}</tbody>
+      ${researchCandidates(p).some((o) => captureReviewReason(o)) ? `<details class="research-diagnostics"><summary>Цена/снимок основной карточки требуют проверки</summary><ul>${researchCandidates(p).filter((o) => captureReviewReason(o)).map((o) => `<li>${esc(o.org_name || o.url)}: ${esc(o.listed_price_with_vat ?? o.price_with_vat)} ₽ / ${esc(o.price_unit || "не указана")} — ${esc(captureReviewReason(o))}</li>`).join("")}</ul></details>` : ""}`;
+  return `
+  <div class="pos ${p.is_unique ? "unique" : ""} ${p._in_base === false ? "missing" : ""}">
+    <div class="pos-head${focused ? " position-detail-head" : ""}">
+      ${focused ? `<h3 class="position-detail-title" id="positionDetailTitle" tabindex="-1">${esc(p.name.trim() || `Позиция №${p.number}`)}</h3>
+        <span class="position-detail-meta" id="positionDetailMeta">${esc(positionMeta)}</span><div class="position-actions">${actions}${toggle}</div>`
+      : `<span class="posnum" title="порядковый номер позиции">№${i + 1}</span>${positionFields(p, i, false)}${rowFlags}${actions}${badge}${toggle}${remove}`}
+    </div>
+    <div class="pos-body ${p._open ? "open" : ""}" id="${detailsId}">
+      ${focused ? "" : alternatives}
+      ${focused && reviewPending(p) && p.review_issue ? `<p class="hint">${esc(p.review_issue)}</p>` : ""}
+      ${p._coverageWarning ? `<div class="hint">${esc(p._coverageWarning)}</div>` : ""}
+      ${p._researchReason ? `<div class="hint">Поиск: ${esc(p._researchReason)}</div>` : ""}
+      ${focused ? "" : siteDiagnostics + offerDiagnostics + ocrReview}
+      ${reviewPrices.length ? reviewPricesHtml(reviewPrices, i, focused) + "\n      " : ""}
+      ${focused ? quoteRequestCards(p) : ""}${estimatorReviewHtml(p, i)}<table role="table" class="offers${focused ? " position-offer-table" : ""}" aria-label="Цены для позиции №${esc(p.number)}">
+        <thead role="rowgroup"><tr role="row"><th scope="col">Цена с НДС</th><th scope="col">Поставщик</th><th scope="col">ИНН</th><th scope="col">Город склада</th><th scope="col">Ссылка</th><th scope="col">Скриншоты</th><th></th>${window.POS.showSearch ? "<th></th>" : ""}<th scope="col">письмо</th><th></th></tr></thead>
+        <tbody role="rowgroup">${offers || `<tr role="row"><td role="cell" colspan="${cols}" class="muted">${reviewPrices.length ? "Цены для сметы не выбраны — найденные цены доступны выше для проверки" : remoteCommands() ? "Выбранных цен нет. Можно добавить предложение вручную." : "нет цен — добавьте или нажмите «найти цены»"}</td></tr>`}</tbody>
       </table>
       <button class="ghost sm addoffer" data-p="${i}" style="margin-top:8px">+ цена</button>
+      ${focused && (badge || p._sourceChecks?.length || p._researchDiagnostics?.length) ? `<details class="position-evidence" data-position-panel="coverage" data-p="${i}"${p._coverageOpen ? " open" : ""}><summary>Проверки источников</summary>${badge}${siteDiagnostics}</details>` : ""}
       ${tsn}
     </div>
+    ${focused ? `<div class="position-controls">
+      <details class="position-edit" data-position-panel="editor" data-p="${i}"${p._editorOpen ? " open" : ""}>
+        <summary>Редактировать данные позиции</summary>${positionFields(p, i, true)}<div class="position-actions">${rowFlags}${remove}</div>${ocrReview}
+      </details>
+      <details class="position-extra" data-position-panel="alternatives" data-p="${i}"${p._alternativesOpen ? " open" : ""}><summary>Варианты для поиска</summary>${alternatives}</details>
+    </div>` : ""}
   </div>`;
 }
 
 /* ---------- события таблицы ---------- */
+/** Delegate all row controls so a status refresh can redraw the position safely. */
 function _bindPosList() {
   const list = $("posList");
   if (!list) return;
+  // Apply edits to the underlying row and invalidate old evidence where appropriate.
   list.addEventListener("input", (e) => {
     const t = e.target, pi = +t.dataset.p;
     if (t.dataset.p === undefined) return;
@@ -934,6 +1289,7 @@ function _bindPosList() {
         positions[pi]._sourceReviewed = false;
         positions[pi].review_accepted = false;
       }
+      if (["number", "name", "type_mark", "unit", "qty"].includes(f)) updateEstimatorPositionLabel(pi);
       if (["is_unique", "reviewed", "review_accepted"].includes(f)) renderPositions();
     }
   });
@@ -958,6 +1314,7 @@ function _bindPosList() {
       renderPositions();
     }
   });
+  // Keep the focused row's panels open across fresh supplier updates.
   list.addEventListener("click", (e) => {
     const estimatorAction = e.target.closest?.(".estimator-review,.estimator-confirm,.estimator-close,.estimator-revoke");
     if (estimatorAction) {
@@ -968,10 +1325,30 @@ function _bindPosList() {
       else revokeEstimatorOffer(pi, +estimatorAction.dataset.o);
       return;
     }
-    const diagnosticSummary = e.target.closest("details.research-diagnostics summary");
+    const diagnosticSummary = e.target.closest("details.research-diagnostics[data-p] > summary");
     if (diagnosticSummary) {
       const details = diagnosticSummary.parentElement;
-      positions[+details.dataset.p]._diagnosticsOpen = !details.open;
+      const position = positions[Number(details.dataset.p)];
+      if (position) position._diagnosticsOpen = !details.open;
+      return;
+    }
+    const positionPanel = e.target.closest("details[data-position-panel] > summary");
+    if (positionPanel) {
+      const details = positionPanel.parentElement;
+      const position = positions[Number(details.dataset.p)];
+      const field = { editor: "_editorOpen", alternatives: "_alternativesOpen", coverage: "_coverageOpen" }[details.dataset.positionPanel];
+      if (position) position[field] = !details.open;
+      return;
+    }
+    const candidateSummary = e.target.closest("details[data-candidate-evidence] > summary");
+    if (candidateSummary) {
+      const details = candidateSummary.parentElement;
+      const position = positions[Number(details.dataset.p)];
+      if (!position) return;
+      const previous = candidateEvidencePanels.get(position) || new Set();
+      if (details.open) previous.delete(details.dataset.candidateEvidence);
+      else previous.add(details.dataset.candidateEvidence);
+      candidateEvidencePanels.set(position, previous);
       return;
     }
     if (positions[+e.target.dataset.p]?._estimatorReview?.busy || positions[+e.target.dataset.p]?.offers.some(o => o._approvalBusy)) { e.preventDefault(); return; }
@@ -987,7 +1364,7 @@ function _bindPosList() {
     else if (t.classList.contains("rmpos")) { e.preventDefault(); positions.splice(+t.dataset.p, 1); renderPositions(); }
     else if (t.classList.contains("capture")) { captureOffer(+t.dataset.p, +t.dataset.o); }
     else if (t.classList.contains("repl")) { replaceOffer(+t.dataset.p, +t.dataset.o); }
-    else if (t.classList.contains("search")) { searchPosition(+t.dataset.p); }
+    else if (t.classList.contains("search") && !remoteCommands()) { searchPosition(+t.dataset.p); }
     else if (t.classList.contains("source-file")) { window.POS.openSource(+t.dataset.source); }
     else if (t.classList.contains("zoom")) { openLightbox(t.src); }
   });
