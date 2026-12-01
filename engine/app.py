@@ -1561,7 +1561,10 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
     job.update(configured_hosts=hosts,primary_hosts=hosts,fallback_hosts=[])
     indexed=resumed is None or bool(resumed) and all(v[1]['version'] in (4,5) for v in resumed.values())
     job['_indexed_acquisition']=indexed
-    groups={};admissions={};initial_frontiers={};guard=LLMRequestGuard(run_limits=(_JOB_REQUEST_LIMITS.get()or{}).get('limits'));health=PersistentSupplierHealth(hosts=hosts)
+    groups={};admissions={};initial_frontiers={}
+    guard = LLMRequestGuard(run_limits=(_JOB_REQUEST_LIMITS.get() or {}).get('limits'),
+                            diagnostic_job_id=job_id)
+    health = PersistentSupplierHealth(hosts=hosts)
     job.update(awaiting_provider=False,awaiting_provider_reason='',awaiting_provider_code='',catalogue_awaiting_products=[],awaiting_supplier=False,awaiting_supplier_reason='',awaiting_supplier_retry_at=None,awaiting_slice=False,awaiting_slice_reason='')
     from .search.acquisition_lease import AcquisitionLeaseKeeper
     from .search.failure_policy import ResearchControlError

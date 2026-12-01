@@ -1,15 +1,100 @@
 """Cloud.ru transport and bounded compatible-model failover."""
 from __future__ import annotations
 
+import json
+import logging
+import re
+
 import httpx
 
 from .config import settings
 from .llm import (LLMAccountError, LLMUnavailable, LLMOperationFailed, provider_http_failure, provider_usage, ModelOutputInvalid, _completion_text, _parse_model_json, _REQUEST_GUARD,
                   _deepseek_image_block, _extract_json, guarded_llm,
                   model_transport_timeout, MODEL_OPERATION_TIMEOUT_SECONDS)
-from .provider_transport import provider_post
+from .provider_transport import ProviderAttempt, provider_post
 from .telemetry import record_llm_usage, timed_call, record_stage
-import json
+
+
+_LOG = logging.getLogger(__name__)
+_ERROR_BODY_LIMIT = 16 * 1024
+_OFFICIAL_HOST = 'foundation-models.api.cloud.ru'
+_COMPLETIONS_PATH = '/v1/chat/completions'
+_ERROR_CODES = frozenset({
+    'model_not_found', 'invalid_request', 'invalid_provider_config',
+    'all_providers_exhausted', 'internal_error', 'rate_limit_exceeded',
+    'invalid_api_key', 'permission_denied', 'insufficient_quota',
+})
+_ERROR_TYPES = frozenset({
+    'invalid_request_error', 'server_error', 'authentication_error',
+    'permission_error', 'rate_limit_error',
+})
+_MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*){0,2}')
+_ID = re.compile(r'(?:[0-9a-f]{16}|[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})', re.I)
+
+
+def _official_completions(url: str) -> bool:
+    """Recognize the fixed HTTPS completion route without preserving configured URL text."""
+    return url in {f'https://{_OFFICIAL_HOST}{_COMPLETIONS_PATH}',
+                   f'https://{_OFFICIAL_HOST}:443{_COMPLETIONS_PATH}'}
+
+
+def _error_fields(response: httpx.Response) -> dict[str, str]:
+    """Classify a small JSON error envelope and retain only recognized code/type values."""
+    content_types = response.headers.get_list('content-type')
+    if len(content_types) != 1 or len(content_types[0]) > 128:
+        return {'body_kind': 'non_json'}
+    media_type = content_types[0].partition(';')[0].strip().lower()
+    if media_type not in {'application/json', 'application/problem+json'}:
+        return {'body_kind': 'non_json'}
+    try:
+        raw = response.content
+    except httpx.ResponseNotRead:
+        return {'body_kind': 'unavailable'}
+    if len(raw) > _ERROR_BODY_LIMIT:
+        return {'body_kind': 'too_large'}
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {'body_kind': 'invalid_json'}
+    error = body.get('error') if type(body) is dict else None
+    fields = {'body_kind': 'json'}
+    if type(error) is dict:
+        for key, allowed in (('code', _ERROR_CODES), ('type', _ERROR_TYPES)):
+            value = error.get(key)
+            if type(value) is str and value in allowed:
+                fields['provider_' + key] = value
+    return fields
+
+
+def _http_error_diagnostic(response: httpx.Response, *, url: str, model: object,
+                           job_id: object, secret: str) -> dict[str, str | int]:
+    """Bind bounded observables to this Cloud.ru HTTP reply, without forwarding raw inputs."""
+    fields: dict[str, str | int] = {
+        'http_status': response.status_code, 'endpoint_route': 'custom_or_unrecognized',
+        **_error_fields(response),
+    }
+    if _official_completions(url):
+        fields.update(endpoint_route='official_completions', endpoint_host=_OFFICIAL_HOST,
+                      endpoint_path=_COMPLETIONS_PATH)
+    if type(model) is str and len(model) <= 160 and _MODEL_ID.fullmatch(model):
+        fields['model_id'] = model
+    if type(job_id) is str and re.fullmatch(r'[0-9a-f]{12}', job_id):
+        fields['job_id'] = job_id
+    for header, field in (('x-request-id', 'request_id'), ('x-correlation-id', 'correlation_id')):
+        values = response.headers.get_list(header)
+        if len(values) == 1 and _ID.fullmatch(values[0]):
+            fields[field] = values[0]
+    attempts = getattr(response, 'provider_attempts', ())
+    if attempts:
+        attempt = attempts[-1]
+        if (type(attempt) is ProviderAttempt and attempt.provider == 'cloudru'
+                and attempt.outcome == 'response' and re.fullmatch(r'[0-9a-f]{32}', attempt.logical_id)
+                and attempt.ordinal in (1, 2)):
+            fields.update(logical_id=attempt.logical_id, transport_attempt=attempt.ordinal)
+    # A provider may echo the real credential in a header that otherwise looks valid.
+    credential = secret.strip().casefold()
+    return {key: value for key, value in fields.items()
+            if not (isinstance(value, str) and credential and credential in value.casefold())}
 
 
 def response_diagnostic(data):
@@ -33,15 +118,17 @@ def response_diagnostic(data):
             'finish_reason':finish if type(finish) is str and finish in ('stop','length','tool_calls','content_filter','function_call') else typename(finish)}
 
 def _request_one(payload, timeout_seconds, *, output_kind='json'):
+    """Send one routed model request and attach safe diagnostics to its typed HTTP failures."""
     guard = _REQUEST_GUARD.get()
     if guard is not None:
         guard.check()
-    if not settings.cloudru_api_key:
+    api_key = settings.cloudru_api_key
+    if not api_key:
         raise LLMUnavailable('CLOUDRU_API_KEY не задан (.env)')
     url = settings.cloudru_base_url.rstrip('/') + '/chat/completions'
     try:
         response = provider_post(url,provider='cloudru',
-            headers={'Authorization': f'Bearer {settings.cloudru_api_key}',
+            headers={'Authorization': f'Bearer {api_key}',
                      'Content-Type':'application/json'},json=payload,
             timeout=model_transport_timeout(timeout_seconds),
             proxy=settings.cloudru_proxy_server.strip() or None)
@@ -56,6 +143,19 @@ def _request_one(payload, timeout_seconds, *, output_kind='json'):
         bounded_timeout(1)
         failure=provider_http_failure(response.status_code,'Cloud.ru')
         if hasattr(response,'provider_attempts'):failure.provider_attempts=response.provider_attempts
+        try:
+            failure.cloudru_http_error = _http_error_diagnostic(
+                response, url=url, model=payload.get('model'),
+                job_id=getattr(guard, 'diagnostic_job_id', None), secret=api_key,
+            )
+        except Exception:
+            # The observer is optional even if the bounded envelope cannot be read.
+            failure.cloudru_http_error = {'http_status': response.status_code}
+        try:
+            _LOG.warning('Cloud.ru HTTP error %s', json.dumps(failure.cloudru_http_error, sort_keys=True))
+        except Exception:
+            # Logging must not replace the typed provider failure or its retry policy.
+            pass
         raise failure
     try:
         data = response.json()

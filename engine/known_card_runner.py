@@ -194,7 +194,7 @@ class KnownCardRun:
                 "search_query": 0,
                 "search_account": 0,
             }):
-                self.guard = LLMRequestGuard()
+                self.guard = LLMRequestGuard(diagnostic_job_id=self.job_id)
                 health = PersistentSupplierHealth(hosts=self.job["configured_hosts"])
                 with research_session(health, llm_guard=self.guard, deadline=self.deadline):
                     self.keeper = AcquisitionLeaseKeeper(

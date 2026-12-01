@@ -140,6 +140,7 @@ class LLMUnavailable(ResearchControlError):
         super().__init__(message)
 
     def diagnostic(self):
+        """Return the safe typed global stop, including attached Cloud.ru HTTP facts."""
         from .search.failure_policy import FailureContext
         result = FailureContext('llm', 'global', 'llm_unavailable', self.observed_at,
                                 getattr(self, 'http_status', None)).diagnostic(str(self), code='llm_unavailable')
@@ -147,6 +148,8 @@ class LLMUnavailable(ResearchControlError):
             result['provider_transport_attempts'] = [asdict(x) for x in self.provider_attempts]
         if hasattr(self,'global_guard_latched_at'):
             result['global_guard_latched_at'] = self.global_guard_latched_at
+        if hasattr(self, 'cloudru_http_error'):
+            result['cloudru_http_error'] = dict(self.cloudru_http_error)
         return result
 
 
@@ -162,6 +165,7 @@ class LLMOperationFailed(LLMUnavailable):
         super().__init__('Ответ API модели не подтверждён; проверка этой карточки не завершена')
 
     def diagnostic(self):
+        """Return an operation-local outcome and only its bound provider reply facts."""
         from .search.failure_policy import FailureContext
         result = FailureContext('llm', 'operation', self.cause, self.observed_at,
                                 self.http_status).diagnostic(str(self), code='llm_operation_failed')
@@ -170,6 +174,8 @@ class LLMOperationFailed(LLMUnavailable):
             result['provider_transport_attempts'] = [asdict(x) for x in self.provider_attempts]
             result['after_send_uncertain'] = any(a.endpoint_send_started and a.outcome == 'error'
                                                  for a in self.provider_attempts)
+        if hasattr(self, 'cloudru_http_error'):
+            result['cloudru_http_error'] = dict(self.cloudru_http_error)
         return result
 
 
@@ -261,8 +267,10 @@ def captured_request_guard():
 class LLMRequestGuard:
     """Bound provider lanes independently; latch only proven global failures."""
 
-    def __init__(self, approved_hosts=(), *, run_limits=None):
+    def __init__(self, approved_hosts=(), *, run_limits=None, diagnostic_job_id=None):
+        """Keep authority and the caller's optional diagnostic job identity separate."""
         from .search.failure_policy import RouteObservations
+        self.diagnostic_job_id = diagnostic_job_id
         state=_JOB_REQUEST_LIMITS.get()
         caps=_request_limits(run_limits)if run_limits is not None else state['limits']if state is not None else None
         if state is not None and caps!=state['limits']:raise ValueError('Per-run request limits cannot change inside job')
