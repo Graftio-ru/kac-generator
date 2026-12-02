@@ -118,6 +118,7 @@ def _write_coverage_warning(sheet, row: int, number: int, text: str) -> int:
 
 
 def _evidence(position):
+    """Keep normal priced offers and explicitly raw-only conditional observations."""
     evidence = list(position.candidates)
     for offer in position.offers:
         index = next((i for i, c in enumerate(evidence) if offer.url and c.url == offer.url), None)
@@ -125,7 +126,36 @@ def _evidence(position):
             evidence.append(offer)
         else:
             evidence[index] = offer
-    return [o for o in evidence if math.isfinite(o.price_with_vat) and o.price_with_vat > 0]
+    return [o for o in evidence if _reportable_offer(o,position)]
+
+
+def _reportable_offer(offer, position):
+    """Include raw conditional cash only when bound to durable native source evidence."""
+    if not _conditional_base_only(offer):
+        return math.isfinite(offer.price_with_vat) and offer.price_with_vat>0
+    amount=offer.listed_price_with_vat
+    if amount is None or not math.isfinite(amount) or amount<=0:
+        return False
+    from ..search.catalogue_projection import catalogue_raw_facts, saved_catalogue_report
+    if saved_catalogue_report():
+        return True  # Runner-owned checkpoints already freeze the native projection.
+    proof=catalogue_raw_facts(offer,position)
+    return bool(proof and proof.get('conditional_base_reason')==offer.unit_review_reason)
+
+
+def _conditional_base_only(offer):
+    """Identify a persisted raw-only presentation, without granting comparison authority."""
+    from ..search.owned_purchase_row import CONDITIONAL_BASE_NOTICE
+    return bool(offer.catalogue_ref and offer.unit_review_required
+                and offer.unit_review_reason.startswith(CONDITIONAL_BASE_NOTICE))
+
+
+def _offer_capture_reason(offer, position):
+    """Keep distinct proof refusals without repeating a conditional clause."""
+    reason = unit_capture_review_reason(offer, position)
+    if _conditional_base_only(offer) and reason == offer.unit_review_reason:
+        return ''
+    return reason
 
 
 def _host(url):
@@ -202,6 +232,8 @@ def _quote_details(offer, position):
 
 def _display_price(offer, position):
     """Review rows show owned supplier cash/unit, not an unproved conversion."""
+    if _conditional_base_only(offer):
+        return None, 'Не подтверждена'
     if offer.catalogue_ref:
         from ..search.catalogue_projection import catalogue_raw_facts
         facts = catalogue_raw_facts(offer, position)
@@ -365,7 +397,7 @@ def build_research_report(
     request: ResearchReportRequest, screenshot_links=None, context_links=None, *,
     interruption_reason=None, navigation_timings: list[tuple[int, int, float, int]] | None = None,
 ) -> bytes:
-    """Build saved and partial reports, including source-bound quote requests and navigation."""
+    """Build native workbooks with bound quote requests, raw-only prices and navigation."""
     from ..source_quote import bound_price_on_request_url
     # A retained browser draft cannot bypass a newer server-known refusal.
     # This is review projection, not the final minimum-three admission gate.
@@ -507,9 +539,10 @@ def build_research_report(
                 "Письмо" if offer.from_letter else "Сайт",
                 _article_check_label(offer, requested, original_article=identity.code if identity.kind == 'article' else '',
                                      verified_article=article_provenance),
-                offer.price_unit, offer.listed_price_with_vat,
+                "Не подтверждена" if _conditional_base_only(offer) else offer.price_unit,
+                offer.listed_price_with_vat,
                 "Нужна проверка" if unit_review_pending(offer) else "Подтверждена",
-                "; ".join(filter(None,[offer.unit_review_reason or ("Не указана единица продажи карточки" if unit_review_pending(offer) else ""),unit_capture_review_reason(offer, position),seller_review_reason(offer, good_offers),_seller_origin_notice(offer),article_notice,offer.refresh_failure_reason,
+                "; ".join(filter(None,[offer.unit_review_reason or ("Не указана единица продажи карточки" if unit_review_pending(offer) else ""),_offer_capture_reason(offer, position),seller_review_reason(offer, good_offers),_seller_origin_notice(offer),article_notice,offer.refresh_failure_reason,
                     "Проверено: " + datetime.fromtimestamp(offer.refresh_checked_at,timezone.utc).isoformat() if offer.refresh_checked_at else ""])),
                 region_admission_label(offer),
                 "Выбрано предварительно" if _offer_key(offer) in selected else "Нет",
@@ -566,19 +599,24 @@ def build_research_report(
                 quote_source = ""
                 if offer is not None:
                     status = "Цена найдена" if offer_is_comparable(offer, position) else "Цена требует проверки"
-                    reason = "; ".join(filter(None,[offer.unit_review_reason,unit_capture_review_reason(offer, position),seller_review_reason(offer, good_offers)]))
+                    coverage_reason = check.get('reason', '')
+                    if _conditional_base_only(offer):
+                        status = "Базовая цена требует проверки"
+                        if coverage_reason == offer.unit_review_reason:
+                            coverage_reason = ''
+                    reason = "; ".join(filter(None,[offer.unit_review_reason,_offer_capture_reason(offer, position),seller_review_reason(offer, good_offers)]))
                     if offer.refresh_failed:
                         status = "Обновление цены не подтверждено"
                         reason = "; ".join(filter(None, [reason,
                             "Сохранённая цена исключена из автоматического выбора: обновление не подтверждено",
                             offer.refresh_failure_reason,
                             "Проверено: " + datetime.fromtimestamp(offer.refresh_checked_at,timezone.utc).isoformat() if offer.refresh_checked_at else "",
-                            check.get('reason', ''),
+                            coverage_reason,
                             *[i.reason for i in issues_by_host.get(host, []) if i.reason]]))
                     if host in checks and (checks[host].get('errors') or checks[host].get('card_errors')
                                            or checks[host].get('deferred_check')
                                            or checks[host].get('status') in {'incomplete', 'review', 'error'}):
-                        reason = '; '.join(filter(None,[reason,checks[host].get('reason','')]))
+                        reason = '; '.join(filter(None,[reason,coverage_reason]))
                     if not host and not no_search:
                         status = "Некорректная ссылка"
                         reason = "Не удалось определить сайт по ссылке карточки"

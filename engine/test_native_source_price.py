@@ -261,6 +261,60 @@ class NativeSourcePriceTests(unittest.TestCase):
                     for change in changes:
                         self.assertEqual(http_card.captured_manufacturer_article({**facts, **change}), '')
 
+    def test_rendered_owner_title_accepts_only_html_whitespace_differences(self):
+        """Bind visible heading variants, while preserving article, target and bytes checks."""
+        from hashlib import sha256
+        import time
+        from uuid import uuid4
+
+        title = 'Кабель XYZ789'
+        cases = (
+            ('Кабель  XYZ789', title, 'XYZ789', True),
+            ('Кабель\t XYZ789', title, 'XYZ789', True),
+            ('Кабель XYZ789', 'Кабель усиленный XYZ789', 'XYZ789', False),
+            ('Кабель  XYZ789', title, 'ABC123', False),
+        )
+        for heading, frame_title, frame_article, bound in cases:
+            with self.subTest(heading=heading, frame_title=frame_title, frame_article=frame_article):
+                body = f'<main><h1>{heading}</h1><p>Артикул: XYZ789</p></main>'
+                product = {'@context':'https://schema.org','@type':'Product',
+                           'name':heading,'mpn':'XYZ789'}
+                body += f'<script type="application/ld+json">{json.dumps(product, ensure_ascii=False)}</script>'
+                owner = http_card._neutral_owner(body,self.url)
+                frame = {'version':1,'role':'main_card_facts','document_url':self.url,
+                         'main_title':frame_title,'article':frame_article,'owner_text':owner['text'],
+                         'purchase_text':'','owner_bound':True,'owner_truncated':False,
+                         'observed_at':time.time()}
+                frame['rendered_source'] = http_card.save_rendered_dom(body,frame,self.url)
+                path = self.root/'main_facts'/f'{uuid4().hex}.json'
+                path.parent.mkdir(exist_ok=True)
+                raw = json.dumps(frame).encode()
+                path.write_bytes(raw)
+                reference = {'ref':f'main_facts/{path.name}','sha256':sha256(raw).hexdigest(),
+                             'observed_at':frame['observed_at']}
+                facts = dict(url=self.url,requested_url=self.url,main_title=frame_title,
+                             captured_at=frame['observed_at'],text=frame['owner_text'],main_facts=reference)
+                source = http_card.rendered_source(frame,reference)
+                self.assertEqual(bool(http_card.read_identity_source(source)),bound)
+                if bound:
+                    self.assertIsNone(http_card.read_source(source,allow_rendered=True))
+                    self.assertEqual(http_card.captured_manufacturer_article(facts),'XYZ789')
+                    self.assertEqual(http_card.captured_manufacturer_article(
+                        dict(facts,main_title='Кабель усиленный XYZ789')),'')
+                    path.write_bytes(raw+b'\n')
+                    self.assertIsNone(http_card.read_identity_source(source))
+
+    def test_http_manufacturer_title_binding_stays_exact(self):
+        """Check the final title guard on an otherwise verified HTTP manufacturer source."""
+        record = {'url':self.url,'requested_url':self.url,'observed_at':1}
+        owned = {'title':'Кабель  XYZ789','article':'XYZ789','text':'Артикул: XYZ789',
+                 'identity_basis':'manufacturer_code'}
+        facts = dict(url=self.url,requested_url=self.url,captured_at=1,text=owned['text'],
+                     http_source={'role':'http_primary_dom'},main_title='Кабель XYZ789')
+        with patch.object(http_card,'read_source',return_value=(record,owned)):
+            self.assertEqual(http_card.captured_manufacturer_article(facts),'')
+            self.assertEqual(http_card.captured_manufacturer_article(dict(facts,main_title=owned['title'])),'XYZ789')
+
     @staticmethod
     def no_source_price(_snapshot):
         """Activate the ordinary mode without granting independent price authority."""

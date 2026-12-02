@@ -143,13 +143,20 @@ def _quote_only_notice(facts, image_store):
     return owned_price_on_request(frame['owner_text'], frame['main_title'], frame['purchase_text'])
 
 def publish_facts(store, identity, position, facts, *, image_store, offer=None, acquisition=None, verified_owner=False, observation_id=None, source_review=None):
-    """Persist native main product facts and bound quote-only or source-price review metadata."""
+    """Persist owned observations, including conditional raw cash without a purchase unit."""
     from ..source_quote import primary_text,verified_owned_text
     from .catalogue_projection import _identity_reason
     from .product_identity import canonical_card_url, card_host
     from ..price_capture import _sale_lot
     from .session import bounded_timeout
+    from .owned_purchase_row import CONDITIONAL_BASE_REVIEW, from_facts
     bounded_timeout(1)
+    conditional_base = None
+    if type(source_review) is dict and source_review.get('code')==CONDITIONAL_BASE_REVIEW:
+        conditional_base = _conditional_snapshot_price(position,facts)
+        if (conditional_base is None or acquisition is None or not verified_owner or offer is not None
+                or source_review!=conditional_base.diagnostic()):
+            raise CataloguePublicationError('catalogue_source_binding_invalid')
     url = canonical_card_url(facts['url'])
     stamp = facts['captured_at']
     source=facts.get('http_source') or facts.get('rendered_source')
@@ -158,15 +165,15 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         retained=read_source(source,allow_rendered=True)
         if retained and retained[0].get('role')=='http_primary_dom':
             source=http_primary_source(source);facts=dict(facts,http_source=source)
-    try:text=verified_owned_text(facts['text'],source,url=url,observed_at=stamp) if source else primary_text(facts['text'])
+    try:text=verified_owned_text(facts['text'],source,url=url,observed_at=stamp) if source and conditional_base is None else primary_text(facts['text'])
     except (ValueError,TypeError,KeyError,OSError):raise CataloguePublicationError('catalogue_source_binding_invalid') from None
-    from .owned_purchase_row import from_facts
     row=from_facts(facts)
     purchase=None if row and row.get('version')==2 else _bound_purchase(facts,image_store)
     raw = offer.listed_price_with_vat if offer is not None else None
     # Quote-only wording is scoped to the main product, so unrelated cards in
     # a wider rendered owner cannot supply its numeric price.
     quote_only = (verified_owner and raw is None and not row
+                  and conditional_base is None
                   and (purchase is None or purchase['raw_amount'] is None)
                   and _quote_only_notice(facts, image_store))
     if row:
@@ -174,7 +181,14 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         if offer is not None and (raw is not None and raw!=row['raw_amount'] or _unit(offer.price_unit)!=_unit(row['sale_unit'])):
             raise CataloguePublicationError('catalogue_purchase_row_conflict')
         raw=row['raw_amount']
-    if purchase is not None:
+    if conditional_base is not None:
+        if row is not None:
+            raise CataloguePublicationError('catalogue_source_binding_invalid')
+        raw,currency,vat,availability,terms,conditional = (
+            conditional_base.amount,'RUB','unknown','unknown',conditional_base.terms,True
+        )
+        sale='unknown'
+    elif purchase is not None:
         from ..price_capture import _unit
         if offer is not None:
             if raw is not None and (purchase['raw_amount'] is None or not math.isclose(raw,purchase['raw_amount'],rel_tol=1e-8,abs_tol=.005)):raise CataloguePublicationError('catalogue_purchase_price_conflict')
@@ -192,7 +206,7 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         # current quote's verified role scope supplies pricing conditions.
         raw,currency,vat,availability,terms,conditional=_interpret(row['price_text']+'\n'+row['terms_text'],row['raw_amount'])
         sale=row['sale_unit']
-    if facts.get('rendered_source'):
+    if facts.get('rendered_source') and conditional_base is None:
         from .http_card import read_source
         source=facts['rendered_source'];retained=read_source(source,allow_rendered=True)
         if (not retained or retained[0].get('role')!='rendered_primary_dom'
@@ -218,7 +232,7 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         sale=row['sale_unit']
     sale = sale or 'unknown'
     lot = _sale_lot(sale)
-    package = facts.get('package_quantity')
+    package = facts.get('package_quantity') if conditional_base is None else None
     state = 'review' if conditional or vat=='excluded' or currency=='unknown' or sale=='unknown' else 'observed'
     if raw is None:
         state = 'unpriced'
@@ -226,7 +240,14 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         raise CataloguePublicationError("catalogue_operation_id_invalid")
     oid = observation_id or uuid.uuid4().hex
     from ..requisites.supplier import captured_seller_evidence, seller_evidence_requisites, seller_evidence_reason
-    seller_evidence = captured_seller_evidence(facts, offer.requisites.seller_source if offer is not None else None)
+    try:
+        seller_evidence = captured_seller_evidence(facts, offer.requisites.seller_source if offer is not None else None)
+    except ValueError as error:
+        if conditional_base is None:
+            raise
+        raise CataloguePublicationError('catalogue_seller_binding_invalid') from error
+    if conditional_base is not None and (not seller_evidence or seller_evidence_reason(seller_evidence)):
+        raise CataloguePublicationError('catalogue_seller_binding_invalid')
     if offer is not None and offer.seller_evidence is not None and offer.seller_evidence != seller_evidence:
         raise CataloguePublicationError('catalogue_seller_binding_invalid')
     seller = seller_evidence_requisites(seller_evidence, offer.requisites if offer is not None else None)
@@ -263,7 +284,7 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
             values['validation_version']=_NATIVE_ARTICLE_INTENT
     from .purchase_preview import derive_unit_basis,has_preview_sequence
     cash=offer.source_quote_evidence or {} if offer is not None else None
-    basis=derive_unit_basis(values,cash)
+    basis=derive_unit_basis(values,cash) if conditional_base is None else None
     if basis is not None:
         values.update(unit_basis=basis,sale_unit=basis['sale_unit'],lot_quantity=1,package_quantity=None)
         if not conditional and currency=='RUB' and vat!='excluded':values['state']='observed'
@@ -276,7 +297,8 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
         except (FactoryEvidenceError,OSError,ValueError,KeyError):raise CataloguePublicationError('catalogue_source_binding_invalid') from None
         values['unit_equivalence']=proof
     from .primary_availability import scoped_availability
-    values['availability']=scoped_availability(text,raw,owner_bound=verified_owner,unit_basis=basis)
+    if conditional_base is None:
+        values['availability']=scoped_availability(text,raw,owner_bound=verified_owner,unit_basis=basis)
     from ..price_capture import _unit
     from .purchase_preview import valid_unit_basis
     if (verified_owner and facts.get('main_facts') and basis is not None and valid_unit_basis(values,basis)
@@ -465,6 +487,27 @@ def _native_source_price(position, snapshot, *, image_store):
     return _owned_firm_card_price(facts, image_store)
 
 
+def _conditional_snapshot_price(position, facts):
+    """Require the actual owned manufacturer article to match the requested article."""
+    from .catalogue import identity_for_position
+    from .owned_purchase_row import conditional_base_price
+    identity=identity_for_position(position)
+    if identity.kind!='article' or not facts.get('page_article'):
+        return None
+    if identity.code.casefold()!=facts['page_article'].casefold():
+        return None
+    return conditional_base_price(facts)
+
+
+def _native_review_or_firm_price(position, snapshot, *, image_store):
+    """Return a review-only base proof or the existing firm-price fallback."""
+    try:
+        facts=_validated_snapshot_facts(position,snapshot,image_store)
+    except (CataloguePublicationError,OSError,KeyError,TypeError,ValueError):
+        return None
+    return _conditional_snapshot_price(position,facts) or _owned_firm_card_price(facts,image_store)
+
+
 def publish_snapshot(
     store: CatalogueStore, identity: ProductIdentity, position: SpecPosition,
     snapshot: CardSnapshot, *, image_store: CatalogueImageStore,
@@ -479,10 +522,13 @@ def publish_snapshot(
     remain subject to native projection. Present conflicting quote evidence fails
     before any observation is appended. A local invalid model reply or an unconfirmed conversion may retain
     verified raw evidence as review only and keeps any existing source head.
+    A conditional-base diagnostic requires fresh native verification of the archived proof.
     """
     facts = _validated_snapshot_facts(position, snapshot, image_store)
-    if source_review is not None and _owned_firm_card_price(facts, image_store) is None:
-        raise CataloguePublicationError('catalogue_source_binding_invalid')
+    if source_review is not None:
+        from .owned_purchase_row import CONDITIONAL_BASE_REVIEW
+        if (type(source_review) is not dict or source_review.get('code')!=CONDITIONAL_BASE_REVIEW) and _owned_firm_card_price(facts,image_store) is None:
+            raise CataloguePublicationError('catalogue_source_binding_invalid')
     proof = facts.get('identity_evidence') or {}
     if 'purchase_row_v2' not in facts:
         facts = dict(facts, issuer='supplier_http' if proof.get('provenance') == 'http_main_product'
@@ -636,7 +682,7 @@ def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store
         options = {}
         if native_source_price:
             from functools import partial
-            options.update(source_price=partial(_native_source_price, position, image_store=image_store),
+            options.update(source_price=partial(_native_review_or_firm_price, position, image_store=image_store),
                            on_source_review=source_review.append)
         try:
             snapshot,offer=(capture or capture_current)(browser,position,url,neutral_sink=records.append,**options)

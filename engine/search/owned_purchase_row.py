@@ -4,6 +4,122 @@ import hashlib
 import json
 import math
 import re
+from dataclasses import dataclass
+
+CONDITIONAL_BASE_REVIEW = 'conditional_base_price'
+CONDITIONAL_BASE_NOTICE = 'Условная базовая цена; единица продажи не подтверждена.'
+
+
+def conditional_base_terms(terms: str, article: str) -> bool:
+    """Verify an exact-article seller disclosure of a base price varying with order volume."""
+    from ..source_quote import firm_price_role_reason
+
+    return bool(type(terms) is str and type(article) is str and article and 0<len(terms)<=1000
+        and re.search(r'(?<![\w./-])'+re.escape(article)+r'(?![\w./-])',terms,re.I)
+        and re.search(r'базов\w*\s+(?:цен\w*|стоимост\w*)',terms,re.I)
+        and re.search(r'зависит\s+от\s+(?:общего\s+)?объ[её]ма\s+заказа',terms,re.I)
+        and firm_price_role_reason('',terms_text=terms))
+
+
+@dataclass(frozen=True)
+class ConditionalBasePrice:
+    """Source-owned RUB amount for review with no financial unit or conversion authority."""
+
+    amount: float
+    terms: str
+
+    def diagnostic(self) -> dict[str, str]:
+        """Return the raw-only reason including the vendor's exact disclosed condition."""
+        return {'code':CONDITIONAL_BASE_REVIEW,
+                'reason':CONDITIONAL_BASE_NOTICE+' '+self.terms}
+
+
+def conditional_observation_reason(observation: dict) -> str:
+    """Describe only stored raw review observations with the complete conditional-price contract."""
+    terms = observation.get('purchase_terms', '')
+    if (observation.get('state') != 'review' or observation.get('sale_unit') != 'unknown'
+            or observation.get('currency') != 'RUB' or observation.get('vat') != 'unknown'
+            or any(observation.get(field) is not None for field in (
+                'lot_quantity', 'package_quantity', 'purchase_row', 'unit_basis', 'unit_equivalence'))
+            or not conditional_base_terms(terms, observation.get('manufacturer_code', ''))
+            or terms not in ' '.join(observation.get('source_text', '').split())):
+        return ''
+    return CONDITIONAL_BASE_NOTICE+' '+terms
+
+
+def conditional_base_price(facts: dict) -> ConditionalBasePrice | None:
+    """Bind the sole visible Offer amount to an explicit base-price clause for its exact article."""
+    from decimal import Decimal
+    from . import http_card as dom
+    from .product_identity import canonical_card_url
+    from ..price_capture import visible_prices
+
+    try:
+        if facts.get('http_source'):
+            return None
+        reference = facts.get('main_facts')
+        frame = dom._read_render_frame(reference)
+        source = dom.rendered_source(frame, reference)
+        retained = dom._validated_rendered_owner(source)
+        article = dom.captured_manufacturer_article(facts)
+        if not retained or not article:
+            return None
+        record, owned = retained
+        if (record['url'] != canonical_card_url(facts['url'])
+                or record['observed_at'] != facts['captured_at']
+                or frame['owner_text'] != facts['text']
+                or not dom._same_html_title(owned['title'], facts['main_title'])):
+            return None
+        product = owned['_owner']
+        if not dom.itemtype(product, 'Product'):
+            return None
+        nodes = dom._owned_nodes(product)
+        offers = [node for node in nodes if dom.itemtype(node, 'Offer')]
+        if len(offers) != 1 or any(dom.itemtype(node, 'AggregateOffer') for node in nodes):
+            return None
+        offer = offers[0]
+        if offer.tag!='tr' or not dom.prop(offer, 'offers') or not dom.visible(offer):
+            return None
+        offer_nodes = dom._owned_nodes(offer)
+        scoped_article = re.compile(r'(?<![\w./-])'+re.escape(article)+r'(?![\w./-])', re.I)
+        offer_text = dom._capture_text(offer)
+        fields = [node for node in offer.children if node.tag=='td' and dom.visible(node)]
+        if not fields or not scoped_article.search(dom._capture_text(fields[0])) or re.search(
+            r'клуб|по\s+карте|акци[яи]|скидк|оптов|рассроч|лестниц[аы]\s+цен|discount|club|installment|price\s+tier|\b(?:USD|EUR)\b|[$€]|[-−]\s*\d+(?:[.,]\d+)?\s*₽',
+            offer_text, re.I,
+        ):
+            return None
+        price_nodes = [node for node in offer_nodes if dom.prop(node, 'price')]
+        currency_nodes = [node for node in offer_nodes if dom.prop(node, 'priceCurrency')]
+        if len(price_nodes) != 1 or len(currency_nodes) != 1:
+            return None
+        price = price_nodes[0]
+        if (price.tag != 'meta' or currency_nodes[0].attrs.get('content') != 'RUB'
+                or price.parent not in fields[1:]):
+            return None
+        parsed = re.fullmatch(r'\d{1,12}(?:[.]\d{1,2})?', price.attrs.get('content',''))
+        if not parsed or not price.parent or not dom.visible(price.parent):
+            return None
+        literal = re.fullmatch(
+            r'(\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)([.,]\d{1,2})?\s*(?:₽|RUB|руб\.)',
+            dom._capture_text(price.parent).strip(), re.I,
+        )
+        if not literal:
+            return None
+        amount = Decimal(parsed[0])
+        visible_amount = Decimal(re.sub(r'\s','',literal[1])+(literal[2] or '').replace(',','.'))
+        if amount <= 0 or visible_amount != amount or visible_prices(offer_text)!=[float(amount)]:
+            return None
+        explicit_terms = [
+            line for node in nodes if node.tag == 'p' and dom.visible(node)
+            for line in [' '.join(dom._capture_text(node).split())]
+            if conditional_base_terms(line,article)
+        ]
+        if len(explicit_terms) != 1:
+            return None
+        return ConditionalBasePrice(float(amount),explicit_terms[0])
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError):
+        return None
 
 
 def _exact(left,right):

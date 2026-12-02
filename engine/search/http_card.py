@@ -1197,9 +1197,15 @@ def _neutral_owner(html,url):
 def _ancestors(node):
  while node is not None:yield node;node=node.parent
 
+def _same_html_title(left, right):
+ """Compare owner headings after folding HTML whitespace, preserving every other character."""
+ if type(left) is not str or type(right) is not str:return False
+ pattern=r'[ \t\r\n\f]+'
+ return re.sub(pattern,' ',left).strip(' ')==re.sub(pattern,' ',right).strip(' ')
+
 def _validated_rendered_owner(evidence):
+ """Verify immutable DOM, capture frame and owner without deriving purchase facts."""
  if type(evidence)is dict and evidence.get('role')=='http_primary_dom':return _validated_http_owner(evidence)
- """Private immutable structural reader; deliberately acyclic/no cash admission."""
  try:
   keys={'role','ref','record_sha256','body_sha256','main_facts'}
   if type(evidence)is not dict or set(evidence)not in (keys,keys|{'photo_binding'})or evidence.get('role')!='rendered_primary_dom'or not re.fullmatch(r'rendered_cards/[a-f0-9]{32}\.json',evidence.get('ref','')):return None
@@ -1219,7 +1225,7 @@ def _validated_rendered_owner(evidence):
   if any(type(frame.get(k))is not str for k in ('document_url','main_title','article','owner_text','purchase_text')):return None
   owned=_neutral_owner(body.decode('utf-8'),record['url'])
   norm=lambda v:re.sub(r'\s+',' ',v).strip()
-  if not owned or owned['title']!=frame['main_title']or owned['article']!=frame['article']or norm(owned['text'])!=norm(frame['owner_text']):return None
+  if not owned or not _same_html_title(owned['title'],frame['main_title']) or owned['article']!=frame['article']or norm(owned['text'])!=norm(frame['owner_text']):return None
   # Raw independent projection retained, not replaced with frame.owner_text.
   record.pop('body_base64');return record,owned
  except (OSError,ValueError,TypeError,KeyError,LookupError,RecursionError):return None
@@ -1426,10 +1432,13 @@ def captured_manufacturer_article(facts):
         record, owned = retained
         url = canonical_card_url(facts.get('url'))
         requested = canonical_card_url(facts.get('requested_url'))
+        title = facts.get('main_title')
+        title_matches = (owned['title'] == title if facts.get('http_source')
+                         else _same_html_title(owned['title'], title))
         if (not url or not requested or canonical_card_url(record['url']) != url
                 or canonical_card_url(record['requested_url']) != requested
                 or record['observed_at'] != facts.get('captured_at')
-                or owned['title'] != facts.get('main_title') or not owned['article']
+                or not title_matches or not owned['article']
                 or ' '.join(owned['text'].split()) != ' '.join(facts['text'].split())):
             return ''
         observed = facts.get('identity_evidence') or {}

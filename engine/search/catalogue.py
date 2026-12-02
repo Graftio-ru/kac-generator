@@ -69,7 +69,7 @@ def safe_diagnostics(values):
   stamp=value.get('observed_at')
   if type(stamp) in (float,int) and math.isfinite(stamp) and 0<stamp<=time.time():item['observed_at']=stamp
   observation=value.get('observation_id')
-  if item.get('code') in {'price_on_request','model_output_invalid','price_or_unit_unconfirmed'} and type(observation) is str and re.fullmatch(r'[a-f0-9]{32}',observation):
+  if item.get('code') in {'price_on_request','model_output_invalid','price_or_unit_unconfirmed','conditional_base_price'} and type(observation) is str and re.fullmatch(r'[a-f0-9]{32}',observation):
    item['observation_id']=observation
   for field in ('url','failure_host'):
    try:
@@ -687,7 +687,8 @@ class CatalogueStore:
   input link. An owned quote-only statement is review metadata attached to
   the new unpriced observation in the same commit, never a financial value.
   A source-price review stores the raw observation and diagnostic atomically,
-  without replacing an existing source head.
+  without replacing an existing source head. A conditional base observation
+  has neither a denomination nor any automatic purchase proof.
   """
   from .known_capture_intent import require_owned_observation_link
   require_owned_observation_link(self,product_id,observation.observation_id)
@@ -701,11 +702,15 @@ class CatalogueStore:
    raise ValueError('Quote-only coverage requires an unpriced observation')
   review = None
   if source_review is not None:
-   if (type(source_review) is not dict or source_review.get('code') not in {'model_output_invalid','price_or_unit_unconfirmed'}
+   from .owned_purchase_row import CONDITIONAL_BASE_REVIEW, conditional_observation_reason
+   if (type(source_review) is not dict or source_review.get('code') not in {'model_output_invalid','price_or_unit_unconfirmed',CONDITIONAL_BASE_REVIEW}
        or not source_review.get('reason') or type(source_review['reason']) is not str
        or coverage_status != 'review' or payload['state'] != 'review'
        or acquisition is None or observation.raw_amount is None):
     raise ValueError('Invalid source-price review')
+   if (source_review['code']==CONDITIONAL_BASE_REVIEW
+       and conditional_observation_reason(payload)!=source_review['reason']):
+    raise ValueError('Invalid conditional base-price review')
    review = safe_diagnostics([{**source_review, 'url': payload['url'],
        'observation_id': observation.observation_id, 'observed_at': observation.observed_at,
        'automatic_replay': False}])[0]

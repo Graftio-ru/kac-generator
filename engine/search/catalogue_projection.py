@@ -222,12 +222,16 @@ def qualify_observation(observation, position):
         facts if not reason else None, reason)
 
 def _facts(observation, position):
-    """Return derived price and quantity; never rewrite stored source evidence."""
+    """Derive a comparable price only after excluding source-owned conditional observations."""
     from ..source_quote import selected_price_context, firm_price_role_reason, _pricing_terms, primary_text, literal_same_unit_confirmed, complete_kit_pack_context, complete_kit_identity_metadata, owned_product_length, _price_per_requested_unit
     from ..price_capture import _unit, _sale_lot, _sale_unit_token, visible_prices
     from .agent import (_product_length_metres,
                         _piece_is_complete_set)
     from .catalogue_observation_storage import unsupported_qualification
+    from .owned_purchase_row import conditional_observation_reason
+    conditional_reason=conditional_observation_reason(observation)
+    if conditional_reason:
+        return None,conditional_reason
     approval=_estimator_approval(observation,position)
     if approval:
         from .estimator_approval import facts as approved_facts
@@ -405,7 +409,13 @@ def catalogue_raw_facts(offer, position, *, store=None):
         for field,source in (('url','url'),('product_title','title'),('page_article','manufacturer_code'),
                              ('price_unit','sale_unit'),('catalogue_source_sha256','source_sha256')):
             if _field(offer,field,None)!=observation[source]:return None
-        return dict(raw_amount=observation['raw_amount'],sale_unit=observation['sale_unit'],observed_at=observation['observed_at'])
+        from .owned_purchase_row import conditional_observation_reason
+        proof = dict(raw_amount=observation['raw_amount'],sale_unit=observation['sale_unit'],
+                     observed_at=observation['observed_at'])
+        conditional_reason = conditional_observation_reason(observation)
+        if conditional_reason:
+            proof['conditional_base_reason'] = conditional_reason
+        return proof
     except (KeyError,TypeError,ValueError,AttributeError):return None
 
 
@@ -486,9 +496,10 @@ def catalogue_review_reason(offer, position=None, *, store=None):
         return 'Сведения каталога не подтверждены'
 
 def project_product(store, identity, position, *, snapshot=None):
-    """Known-empty is a reportable result, not permission to acquire."""
+    """Project current heads and keep conditional cash outside the normalized offer fields."""
     from ..models import PriceOffer, Requisites, PositionResult
     from ..offer_selection import independent_offers
+    from .owned_purchase_row import CONDITIONAL_BASE_NOTICE
     product = snapshot if snapshot is not None else _lookup_product(store,identity)
     if product is None:
         return None
@@ -501,16 +512,17 @@ def project_product(store, identity, position, *, snapshot=None):
             with _resolved_model_role(observed if resolved and resolved['observation']==observed else {},product['identity']):
                 qualification=qualify_observation(observed,position)
                 facts,reason=qualification.facts,qualification.reason
-            approval=_estimator_approval(observed,position,store)
+            conditional_base=reason.startswith(CONDITIONAL_BASE_NOTICE)
+            approval=None if conditional_base else _estimator_approval(observed,position,store)
             from .estimator_approval import reference as approval_reference
             screenshot, context, image_reason = _image(observed)
             from .product_identity import article_match_evidence
             match_display=article_match_evidence(observed,position)
-            offer = PriceOffer(price_with_vat=facts['price'] if facts else observed['raw_amount'] or 0,
+            offer = PriceOffer(price_with_vat=0 if conditional_base else facts['price'] if facts else observed['raw_amount'] or 0,
                 url=observed['url'], product_title=observed['title'], page_title=observed['title'],
                 page_article=observed['manufacturer_code'], price_unit=approval['confirmed_sale_unit'] if approval else observed['sale_unit'],
                 estimator_approval_ref=approval_reference(approval),estimator_approval=approval or {},
-                normalized_price_unit=position.unit, listed_price_with_vat=observed['raw_amount'],
+                normalized_price_unit='' if conditional_base else position.unit, listed_price_with_vat=observed['raw_amount'],
                 price_unit_evidence=facts['unit_rationale'] if facts else '',
                 article_match_evidence=match_display,
                 catalogue_ref=dict(product_id=product['product_id'], observation_id=observed['observation_id']),

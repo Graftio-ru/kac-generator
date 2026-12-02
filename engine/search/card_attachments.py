@@ -74,6 +74,7 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
     Native cancellation, seller, ownership and financial failures are unchanged.
     The internal on_retained hook links the exact snapshot before price work.
     The ordinary catalogue producer can supply verified source price and review hooks.
+    A source-bound conditional amount goes back for review without model or quote.
     A proved article contradiction after retention stops before model or publication.
     """
     from . import agent
@@ -156,13 +157,20 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
         _capture_input_retained(snapshot,retained_input)
         if on_retained is not None:
             on_retained(snapshot, retained_input)
-        from .owned_purchase_row import from_facts,retain_decision
+        from .owned_purchase_row import ConditionalBasePrice,from_facts,retain_decision
         import uuid
         operation_id=uuid.uuid4().hex
         row=from_facts(snapshot.facts())
         raw_rejections=[]
         data=agent._deterministic_card_data(snapshot) if financial_outcome is None else agent._deterministic_card_data(snapshot,financial_outcome=raw_rejections.append)
         owned_amount = source_price(snapshot) if data is None and extract and source_price is not None else None
+        if isinstance(owned_amount, ConditionalBasePrice):
+            if on_source_review is not None:
+                bounded_timeout(1)
+                # The publisher will verify the same immutable source again.
+                on_source_review(owned_amount.diagnostic())
+                return snapshot,None
+            owned_amount = None
         if owned_amount is not None:
             data = _ready_source_price_fields(agent, snapshot, owned_amount)
         origin='current_owned_row' if row and data is not None else 'existing_deterministic' if data is not None else 'none'
