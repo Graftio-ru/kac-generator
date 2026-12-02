@@ -90,7 +90,7 @@ class ControlCaptureSpool:
         if sha256(raw).hexdigest() != checksum:
             raise ValueError("capture_archive_changed")
         key = _object_key(job, operation, reference["record_sha256"])
-        verified_members(raw, job, operation, reference)
+        verified_members(raw, job, operation, reference, require_current=True)
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.allocate:
             if sum(1 for _ in self.root.glob("capture-*.blob")) >= MAX_CONTROL_PENDING + 2:

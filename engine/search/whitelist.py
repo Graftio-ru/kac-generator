@@ -164,77 +164,144 @@ def _refresh_seller_reference():
         _PRIMARY_REFERENCE_REVISION = revision
 
 
+SELLER_REFERENCE_MAX_BYTES = 16 * 1024
+_SELLER_REFERENCE_PATH = re.compile(r'seller_references/[a-f0-9]{64}\.json')
+
+
+def seller_reference_path(reference):
+    """Check reference shape and return its cache-relative content path."""
+    from ..requisites.supplier import _seller_hex
+
+    if type(reference) is not dict or set(reference) != {'ref', 'record_sha256'}:
+        raise ValueError('Invalid reference snapshot')
+    _seller_hex(reference['record_sha256'])
+    ref = reference['ref']
+    if type(ref) is not str or not _SELLER_REFERENCE_PATH.fullmatch(ref):
+        raise ValueError('Unowned reference snapshot')
+    return ref
+
+
+def seller_reference_context_path(product_url, captured_at):
+    """Derive the local index path from the same canonical capture identity everywhere."""
+    from ..requisites.supplier import _seller_json, _seller_stamp, _seller_url
+
+    _seller_url(product_url)
+    _seller_stamp(captured_at)
+    raw = _seller_json(dict(product_url=product_url, captured_at=captured_at)).encode()
+    return f'seller_references/context-{hashlib.sha256(raw).hexdigest()}.json'
+
+
 def capture_seller_reference(product_url, captured_at):
-    """Freeze presence/absence once per exact capture, including repeated sinks."""
+    """Freeze presence or absence once per exact capture, including repeated sinks."""
     import json
     from ..config import CACHE_DIR
-    from ..requisites.supplier import _seller_url,_seller_stamp,_seller_json
-    _seller_url(product_url);_seller_stamp(captured_at)
-    root=CACHE_DIR.resolve();folder=root/'seller_references';folder.mkdir(parents=True,exist_ok=True)
-    if folder.is_symlink() or folder.resolve().parent != root:raise ValueError('Unowned seller reference directory')
-    context=dict(product_url=product_url,captured_at=captured_at)
-    key=hashlib.sha256(_seller_json(context).encode()).hexdigest()
-    index=folder/('context-'+key+'.json')
+    from ..requisites.supplier import _seller_json
+
+    root = CACHE_DIR.resolve()
+    index = root / seller_reference_context_path(product_url, captured_at)
+    folder = index.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    if folder.is_symlink() or folder.resolve().parent != root:
+        raise ValueError('Unowned seller reference directory')
+
     def existing():
-        if index.is_symlink() or index.stat().st_size>256:raise ValueError('Unowned seller reference context')
-        reference=json.loads(index.read_bytes())
-        read_seller_reference(reference,product_url,captured_at)
+        """Reopen the original index, including a concurrent writer's identical context."""
+        if index.is_symlink() or index.stat().st_size > 256:
+            raise ValueError('Unowned seller reference context')
+        reference = json.loads(index.read_bytes())
+        read_seller_reference(reference, product_url, captured_at)
         return reference
-    if index.exists():return existing()
-    source=seller_reference_for(product_url)
-    record=dict(version='seller-reference-record-v1',**context,source=source)
-    raw=_seller_json(record).encode()
-    if len(raw)>16384:raise ValueError('Seller reference record limit exceeded')
-    digest=hashlib.sha256(raw).hexdigest();path=folder/(digest+'.json')
-    if path.is_symlink():raise ValueError('Unowned seller reference record')
+
+    if index.exists():
+        return existing()
+    record = dict(version='seller-reference-record-v1', product_url=product_url,
+                  captured_at=captured_at, source=seller_reference_for(product_url))
+    raw = _seller_json(record).encode()
+    if len(raw) > SELLER_REFERENCE_MAX_BYTES:
+        raise ValueError('Seller reference record limit exceeded')
+    digest = hashlib.sha256(raw).hexdigest()
+    path = folder / (digest + '.json')
+    if path.is_symlink():
+        raise ValueError('Unowned seller reference record')
     if not path.exists():
-        with path.open('xb') as out:out.write(raw)
-    elif path.read_bytes()!=raw:raise ValueError('Seller reference snapshot changed')
-    reference=dict(ref='seller_references/'+path.name,record_sha256=digest)
+        with path.open('xb') as out:
+            out.write(raw)
+    elif path.read_bytes() != raw:
+        raise ValueError('Seller reference snapshot changed')
+    reference = dict(ref='seller_references/' + path.name, record_sha256=digest)
     try:
-        with index.open('x') as out:out.write(_seller_json(reference))
-    except FileExistsError:return existing()
+        with index.open('x') as out:
+            out.write(_seller_json(reference))
+    except FileExistsError:
+        return existing()
     return reference
 
 
-def read_seller_reference(reference, product_url, captured_at):
+def decode_seller_reference(raw, reference, product_url, captured_at):
+    """Validate frozen bytes and return the approved assertion, or explicit frozen absence."""
     import json
-    from ..config import CACHE_DIR
-    from ..requisites.supplier import _seller_hex,_seller_text,_seller_stamp,_seller_url
-    if type(reference) is not dict or len(reference)!=2 or set(reference)!={'ref','record_sha256'}:raise ValueError('Invalid reference snapshot')
-    _seller_hex(reference['record_sha256'])
-    ref=reference['ref']
-    if type(ref) is not str or not re.fullmatch(r'seller_references/[a-f0-9]{64}\.json',ref):raise ValueError('Unowned reference snapshot')
-    root=CACHE_DIR.resolve();path=root/ref
-    if path.is_symlink() or path.parent.is_symlink() or path.resolve().parent.parent!=root or path.stat().st_size>16384:raise ValueError('Unowned reference snapshot')
-    raw=path.read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=reference['record_sha256']:raise ValueError('Reference snapshot changed')
-    record=json.loads(raw)
-    if type(record) is not dict or len(record)!=4 or set(record)!={'version','product_url','captured_at','source'} or record['version']!='seller-reference-record-v1' or record['product_url']!=product_url or record['captured_at']!=captured_at:raise ValueError('Reference belongs to another capture')
-    source=record['source']
-    if source is None:return None
-    if type(source) is not dict or len(source)!=4 or set(source)!={'name','inn','url','seller_reference'}:raise ValueError('Invalid approved reference source')
-    _seller_text(source['name']);_seller_text(source['inn']);_seller_url(source['url'])
-    meta=source['seller_reference']
-    fields={'source_ref','source_sha256','source_observed_at','row_text','row_sha256'}
-    if type(meta) is not dict or len(meta)!=len(fields) or set(meta)!=fields:raise ValueError('Invalid approved reference source')
-    _seller_text(meta['source_ref']);_seller_text(meta['row_text']);_seller_stamp(meta['source_observed_at'])
-    _seller_hex(meta['source_sha256']);_seller_hex(meta['row_sha256'])
-    if hashlib.sha256(meta['row_text'].encode()).hexdigest()!=meta['row_sha256']:raise ValueError('Approved reference row changed')
+    from ..requisites.supplier import _seller_hex, _seller_stamp, _seller_text, _seller_url
+
+    seller_reference_path(reference)
+    _seller_url(product_url)
+    _seller_stamp(captured_at)
+    if type(raw) is not bytes or not 0 < len(raw) <= SELLER_REFERENCE_MAX_BYTES:
+        raise ValueError('Seller reference record limit exceeded')
+    if hashlib.sha256(raw).hexdigest() != reference['record_sha256']:
+        raise ValueError('Reference snapshot changed')
+    try:
+        record = json.loads(raw)
+    except RecursionError as error:
+        raise ValueError('Invalid seller reference record structure') from error
+    if (type(record) is not dict or set(record) != {'version', 'product_url', 'captured_at', 'source'}
+            or record['version'] != 'seller-reference-record-v1' or record['product_url'] != product_url
+            or type(record['captured_at']) is not type(captured_at) or record['captured_at'] != captured_at):
+        raise ValueError('Reference belongs to another capture')
+    source = record['source']
+    if source is None:
+        return None
+    if type(source) is not dict or set(source) != {'name', 'inn', 'url', 'seller_reference'}:
+        raise ValueError('Invalid approved reference source')
+    _seller_text(source['name'])
+    _seller_text(source['inn'])
+    _seller_url(source['url'])
+    meta = source['seller_reference']
+    fields = {'source_ref', 'source_sha256', 'source_observed_at', 'row_text', 'row_sha256'}
+    if type(meta) is not dict or set(meta) != fields or meta['source_ref'] != 'approved-supplier-list':
+        raise ValueError('Invalid approved reference source')
+    _seller_text(meta['row_text'])
+    _seller_stamp(meta['source_observed_at'])
+    _seller_hex(meta['source_sha256'])
+    _seller_hex(meta['row_sha256'])
+    if hashlib.sha256(meta['row_text'].encode()).hexdigest() != meta['row_sha256']:
+        raise ValueError('Approved reference row changed')
     return source
 
 
+def read_seller_reference(reference, product_url, captured_at):
+    """Open one local seller record and validate it with the archive reader's decoder."""
+    from ..config import CACHE_DIR
+
+    root = CACHE_DIR.resolve()
+    path = root / seller_reference_path(reference)
+    if (path.is_symlink() or path.parent.is_symlink() or path.resolve().parent.parent != root
+            or path.stat().st_size > SELLER_REFERENCE_MAX_BYTES):
+        raise ValueError('Unowned reference snapshot')
+    return decode_seller_reference(path.read_bytes(), reference, product_url, captured_at)
+
+
 def frozen_seller_reference(product_url, captured_at):
-    """Existing server context only; never consult/mint from today's list."""
+    """Read an existing server context without consulting or updating today's directory."""
     import json
     from ..config import CACHE_DIR
-    from ..requisites.supplier import _seller_json,_seller_url,_seller_stamp
-    _seller_url(product_url);_seller_stamp(captured_at)
-    root=CACHE_DIR.resolve();folder=root/'seller_references'
-    key=hashlib.sha256(_seller_json(dict(product_url=product_url,captured_at=captured_at)).encode()).hexdigest()
-    path=folder/('context-'+key+'.json')
-    if not path.exists():return None
-    if folder.is_symlink() or folder.resolve().parent!=root or path.is_symlink() or path.stat().st_size>256:raise ValueError('Unowned seller capture context')
-    reference=json.loads(path.read_bytes())
-    read_seller_reference(reference,product_url,captured_at)
+
+    root = CACHE_DIR.resolve()
+    path = root / seller_reference_context_path(product_url, captured_at)
+    if not path.exists():
+        return None
+    if (path.parent.is_symlink() or path.parent.resolve().parent != root
+            or path.is_symlink() or path.stat().st_size > 256):
+        raise ValueError('Unowned seller capture context')
+    reference = json.loads(path.read_bytes())
+    read_seller_reference(reference, product_url, captured_at)
     return reference

@@ -13,7 +13,9 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from .search.acquisition_source_archive import CaptureSourceArchive, MAX_ATTEMPTS_PER_INVOCATION, valid_receipt
+from .search.acquisition_source_archive import (
+    CaptureSourceArchive, MAX_ATTEMPTS_PER_INVOCATION, valid_receipt, verified_members,
+)
 from .search.card_batch import CardSnapshot
 from .search.product_identity import card_host
 from .search import http_card
@@ -65,6 +67,16 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.cache = self.root / "runner-cache"
         self.cache.mkdir()
+        from . import config
+        from .search import whitelist
+
+        cache_binding = patch.object(config, "CACHE_DIR", self.cache)
+        cache_binding.start()
+        self.addCleanup(cache_binding.stop)
+        directory = self.root / "suppliers.md"
+        supplier_binding = patch.object(whitelist, "SUPPLIERS_FILE", directory)
+        supplier_binding.start()
+        self.addCleanup(supplier_binding.stop)
         self.bucket = LocalBucket()
         self.archive = CaptureSourceArchive(self.cache, self.bucket, "fixture")
         self.job = "a" * 12
@@ -133,7 +145,7 @@ class CaptureSourceArchiveTests(unittest.TestCase):
                 cold = CaptureSourceArchive(self.root / "no-runner-files", self.bucket, "fixture")
                 self.assertFalse(cold.root.exists())
                 files = cold.read(self.job, self.operation, reference, receipt)
-                expected = 3 if rendered else 2
+                expected = 4 if rendered else 3
                 self.assertEqual(len(files), expected)
                 self.assertEqual(_hash(files[reference["ref"]]), reference["record_sha256"])
                 dependencies = set(files) - {reference["ref"]}
@@ -141,6 +153,113 @@ class CaptureSourceArchiveTests(unittest.TestCase):
                                     for path in dependencies))
                 with self.assertRaises(KeyError):
                     cold.read(self.job, "d" * 32, reference, receipt)
+
+    def test_cold_seller_replay_preserves_frozen_presence_and_absence(self):
+        """Rebuild only the native pointer and preserve the original capture-time directory decision."""
+        from . import config
+        from .requisites.supplier import captured_seller_evidence
+        from .search import whitelist
+
+        directory = whitelist.SUPPLIERS_FILE
+        directory.write_text("| Fixture Seller | 123 | 7610131367 | https://s0.test |\n")
+        for index, (host, status, native) in enumerate((
+                ("s0.test", "frozen_present", "reference_accepted"),
+                ("missing.test", "frozen_absent", "unknown"))):
+            with self.subTest(status=status):
+                capture, reference = self.captured(f"https://{host}/card", rendered=True)
+                operation = str(index) * 32
+                receipt = self.retain(self.archive, operation, reference)
+                self.assertEqual(receipt["status"], "stored")
+                facts = capture.facts()
+                claim = facts["seller_reference_snapshot"]
+                index_path = whitelist.seller_reference_context_path(facts["url"], facts["captured_at"])
+                original_index = (self.cache / index_path).read_bytes()
+                cold_root = self.root / ("cold-" + status)
+                cold = CaptureSourceArchive(cold_root, self.bucket, "fixture")
+                replay = cold.read_for_replay(self.job, operation, reference, receipt)
+                self.assertFalse(cold_root.exists())
+                self.assertEqual(replay.seller_reference_status, status)
+                self.assertEqual(replay.files[index_path], original_index)
+                self.assertEqual(replay.files[claim["ref"]], (self.cache / claim["ref"]).read_bytes())
+                from .search.acquisition_source_archive import _object_key
+
+                key = _object_key(self.job, operation, reference["record_sha256"])
+                archived = json.loads(self.bucket.objects[("fixture", key)])["files"]
+                self.assertEqual([path for path in archived if path.startswith("seller_references/")],
+                                 [claim["ref"]])
+                self.assertNotIn(index_path, archived)
+                # Only verified members and their derived index are available to the native reader.
+                for path, data in replay.files.items():
+                    target = cold_root / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                with (patch.object(config, "CACHE_DIR", cold_root),
+                      patch.object(whitelist, "seller_reference_for", side_effect=AssertionError("live directory"))):
+                    self.assertEqual(captured_seller_evidence(facts)["decision"]["status"], native)
+
+    def test_legacy_archive_read_is_unbound_and_never_accepted_as_new_transfer(self):
+        """Preserve old exact bytes and keep newly accepted captures seller-complete."""
+        capture, reference = self.captured("https://s0.test/card", rendered=True)
+        self.assertEqual(self.retain(self.archive, self.operation, reference)["status"], "stored")
+        key, = self.bucket.objects
+        payload = json.loads(self.bucket.objects[key])
+        self.assertEqual(payload.pop("version"), 2)
+        claim = capture.facts()["seller_reference_snapshot"]
+        del payload["files"][claim["ref"]]
+        old_raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        self.bucket.objects[key] = old_raw
+        old_receipt = {"status": "stored", "bytes": len(old_raw), "sha256": _hash(old_raw)}
+        cold = CaptureSourceArchive(self.root / "absent-runner", self.bucket, "fixture")
+        result = cold.read_for_replay(self.job, self.operation, reference, old_receipt)
+        self.assertEqual(result.seller_reference_status, "legacy_unbound")
+        self.assertEqual(set(result.files), set(payload["files"]))
+        self.assertEqual(self.bucket.objects[key], old_raw)
+        with self.assertRaisesRegex(ValueError, "capture_archive_version"):
+            verified_members(old_raw, self.job, self.operation, reference, require_current=True)
+
+    def test_new_archive_refuses_missing_or_foreign_seller_before_transport(self):
+        """Refuse an invalid record even with a recomputed wrapper and no storage side effects."""
+        capture, reference = self.captured("https://s0.test/card", rendered=True)
+        facts = capture.facts()
+        claim = facts["seller_reference_snapshot"]
+        legacy_facts = {name: value for name, value in facts.items() if name != "seller_reference_snapshot"}
+        legacy_payload = json.dumps(legacy_facts)
+        legacy = CardSnapshot("3" * 32, legacy_payload, _hash(legacy_payload.encode()), None).retain(self.cache)
+        self.assertEqual(self.retain(self.archive, self.operation, legacy, product_id="e" * 64),
+                         {"status": "incomplete"})
+        path = self.cache / claim["ref"]
+        original = path.read_bytes()
+        path.unlink()
+        self.assertEqual(self.retain(self.archive, self.operation, reference), {"status": "incomplete"})
+        path.write_bytes(original + b" ")
+        self.assertEqual(self.retain(self.archive, self.operation, reference), {"status": "incomplete"})
+        path.write_bytes(original)
+        self.assertEqual(self.retain(self.archive, self.operation, reference, product_id="d" * 64)["status"], "stored")
+        key, = self.bucket.objects
+        envelope = json.loads(self.bucket.objects[key])
+        snapshot = json.loads(base64.b64decode(envelope["files"][reference["ref"]]))
+        record = json.loads(original)
+        for replacement in ({**record, "product_url": "https://foreign.test/item"},
+                            {**record, "captured_at": record["captured_at"] + 1},
+                            {**record, "captured_at": True},
+                            {**record, "source": {"name": "unbound"}},
+                            b" " * (16 * 1024 + 1), b"not-json", b"[" * 1200 + b"]" * 1200):
+            with self.subTest(replacement=type(replacement).__name__):
+                record_bytes = replacement if isinstance(replacement, bytes) else json.dumps(replacement).encode()
+                record_hash = _hash(record_bytes)
+                path = f"seller_references/{record_hash}.json"
+                malformed = dict(facts, seller_reference_snapshot={"ref": path, "record_sha256": record_hash})
+                payload = json.dumps(malformed)
+                snapshot_hash = _hash(payload.encode())
+                wrapper = json.dumps(dict(snapshot, payload=payload, sha256=snapshot_hash)).encode()
+                changed = dict(reference, record_sha256=_hash(wrapper), snapshot_sha256=snapshot_hash)
+                files = dict(envelope["files"])
+                del files[claim["ref"]]
+                files[path] = base64.b64encode(record_bytes).decode()
+                files[changed["ref"]] = base64.b64encode(wrapper).decode()
+                raw = json.dumps(dict(envelope, files=files)).encode()
+                with self.assertRaises(ValueError):
+                    verified_members(raw, self.job, self.operation, changed, require_current=True)
 
     def test_lost_ack_and_failed_put_never_publish_a_readable_receipt(self):
         """The read boundary refuses both a lost reply and a definite failed write."""
@@ -431,7 +550,7 @@ class CaptureSourceArchiveTests(unittest.TestCase):
             receipt = {"status": uploaded["status"], "sha256": uploaded["sha256"], "bytes": uploaded["size"]}
         if not stall_transfer:
             files = cold.read(job, operation, evidence["captured_input"], receipt)
-            self.assertEqual(len(files), 3)
+            self.assertEqual(len(files), 4)
             self.assertNotIn(base64.b64encode(next(iter(files.values()))).decode(), json.dumps(snapshot))
         reports = {entry["name"]: cold_control.artifact(job, entry["sha256"])[0].read_bytes()
                    for entry in snapshot["downloads"]}
@@ -500,7 +619,10 @@ class CaptureSourceArchiveTests(unittest.TestCase):
                                "acquisition_mode":"missing_data"}, "capture-route-test-safe", "fixture")
         claim = control.claim("fixture", "a" * 64)
         control.begin(job, claim["lease_token"], claim["fence"])
-        _, reference = self.captured("https://s0.test/карточка", rendered=True)
+        from .search import whitelist
+
+        whitelist.SUPPLIERS_FILE.write_text("| Fixture Seller | 123 | 7610131367 | https://s0.test |\n")
+        capture, reference = self.captured("https://s0.test/карточка", rendered=True)
         receipt = self.archive.retain(job, self.operation, reference,
                                       product_id="fixture-product", supplier_host="s0.test")
         self.assertEqual(receipt["status"], "stored")
@@ -526,6 +648,17 @@ class CaptureSourceArchiveTests(unittest.TestCase):
             self.assertEqual(client.put(path, content=raw, headers={**headers, **HUMAN}).status_code, 401)
             self.assertEqual(client.put(path, content=raw, headers={**headers, "X-Runner-Fence":"0"}).status_code, 409)
             self.assertEqual(client.put(path, content=raw+b"x", headers=headers).status_code, 422)
+            envelope = json.loads(raw)
+            seller, = [name for name in envelope["files"] if name.startswith("seller_references/")]
+            missing = dict(envelope, files={name: data for name, data in envelope["files"].items() if name != seller})
+            legacy = {key: value for key, value in missing.items() if key != "version"}
+            extra = dict(envelope, files=dict(envelope["files"], **{f"seller_references/{'d' * 64}.json": "e30="}))
+            for invalid in (missing, legacy, extra):
+                wire = json.dumps(invalid).encode()
+                self.assertEqual(client.put(path, content=wire,
+                                            headers={**headers, "X-Capture-SHA256": _hash(wire)}).status_code, 422)
+            self.assertEqual(control.capture_source_status(job, self.operation), {"status": "not_accepted"})
+            self.assertFalse(list(spool.root.glob("*.blob")))
             self.assertEqual(client.put(path, content=raw, headers=headers).json(),
                              {"accepted": True, "sha256": _hash(raw)})
             self.assertEqual(client.put(path, content=raw, headers=headers).status_code, 200)
@@ -546,8 +679,25 @@ class CaptureSourceArchiveTests(unittest.TestCase):
         self.assertFalse(cold.upload_one(control, self.bucket, "fixture", now=lambda: 3))
         self.bucket.fail = False
         self.assertTrue(cold.upload_one(control, self.bucket, "fixture", now=lambda: 63))
-        self.assertEqual(control.capture_source_status(job, self.operation)["status"], "stored")
+        uploaded = control.capture_source_status(job, self.operation)
+        self.assertEqual(uploaded["status"], "stored")
         self.assertEqual(list(spool.root.glob("*.blob")), [])
+
+        from .requisites.supplier import captured_seller_evidence
+
+        offline_root = self.root / "no-runner"
+        readonly = CaptureSourceArchive(offline_root, self.bucket, "fixture")
+        stored = {"status": "stored", "bytes": uploaded["size"], "sha256": uploaded["sha256"]}
+        replay = readonly.read_for_replay(job, self.operation, reference, stored)
+        self.assertFalse(offline_root.exists())
+        self.assertEqual(replay.seller_reference_status, "frozen_present")
+        for name, data in replay.files.items():
+            path = offline_root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        with patch.object(config, "CACHE_DIR", offline_root):
+            self.assertEqual(captured_seller_evidence(capture.facts())["decision"]["status"], "reference_accepted")
+
         missing_operation = "c" * 32
         self.assertEqual(control.capture_source_status(job, missing_operation), {"status": "not_accepted"})
 

@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import base64
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -10,11 +11,14 @@ from pathlib import Path
 import re
 from stat import S_ISREG
 from threading import Lock
+from typing import Literal
 
 from .failure_policy import ResearchControlError
 from .session import bounded_timeout
 
+# Keep object keys and receipts compatible with historical envelopes.
 PREFIX = "catalogue/capture-inputs/v1"
+ARCHIVE_VERSION = 2
 MAX_MEMBER_BYTES = 4 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 MAX_ATTEMPTS_PER_INVOCATION = 8
@@ -60,6 +64,17 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _json_object(raw: bytes | str) -> dict:
+    """Decode bounded capture metadata and refuse structurally invalid input."""
+    try:
+        value = json.loads(raw)
+    except RecursionError as error:
+        raise ValueError("capture_archive_structure") from error
+    if type(value) is not dict:
+        raise ValueError("capture_archive_structure")
+    return value
+
+
 def _digest(value: object) -> bool:
     """Accept only SHA-256 values suitable for a content-addressed object."""
     return type(value) is str and re.fullmatch("[a-f0-9]{64}", value) is not None
@@ -87,9 +102,21 @@ def valid_receipt(receipt: object) -> bool:
             and _digest(receipt["sha256"]))
 
 
+def _member_limit(ref: str) -> int:
+    """Apply the smaller seller cap only to an exact allowlisted content path."""
+    if type(ref) is str and _SOURCE_PATH.fullmatch(ref):
+        return MAX_MEMBER_BYTES
+    if type(ref) is str and re.fullmatch(r"seller_references/[a-f0-9]{64}\.json", ref):
+        from .whitelist import SELLER_REFERENCE_MAX_BYTES
+
+        return SELLER_REFERENCE_MAX_BYTES
+    raise ValueError("capture_archive_member_binding")
+
+
 def _read_member(root: Path, ref: str, expected: str) -> bytes:
     """Read one scoped regular file without following a directory or file symlink."""
-    if type(ref) is not str or not _SOURCE_PATH.fullmatch(ref) or not _digest(expected):
+    limit = _member_limit(ref)
+    if not _digest(expected):
         raise ValueError("capture_archive_member_binding")
     directory, name = ref.split("/")
     fd = os.open(root / directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -97,9 +124,9 @@ def _read_member(root: Path, ref: str, expected: str) -> bytes:
         child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         with os.fdopen(child, "rb") as source:
             info = os.fstat(source.fileno())
-            if not S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_MEMBER_BYTES:
+            if not S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
                 raise ValueError("capture_archive_member_size")
-            data = source.read(MAX_MEMBER_BYTES + 1)
+            data = source.read(limit + 1)
     finally:
         os.close(fd)
     if len(data) != info.st_size or _sha256(data) != expected:
@@ -109,16 +136,19 @@ def _read_member(root: Path, ref: str, expected: str) -> bytes:
 
 def _capture_facts(raw: bytes, reference: dict) -> dict:
     """Validate the snapshot wrapper and original URL/time binding."""
-    record = json.loads(raw)
+    record = _json_object(raw)
     payload = record["payload"]
-    if (record["version"] != 1 or record["id"] != reference["card_id"]
+    if (type(payload) is not str or type(record["version"]) is not int
+            or record["version"] != 1 or record["id"] != reference["card_id"]
             or reference["ref"] != f"captured_inputs/{record['id']}.json"
             or _sha256(raw) != reference["record_sha256"]
             or record["sha256"] != reference["snapshot_sha256"]
             or _sha256(payload.encode()) != record["sha256"]):
         raise ValueError("capture_archive_snapshot_changed")
-    facts = json.loads(payload)
-    if facts["url"] != reference["url"] or facts["captured_at"] != reference["captured_at"]:
+    facts = _json_object(payload)
+    if (facts["url"] != reference["url"]
+            or type(facts["captured_at"]) is not type(reference["captured_at"])
+            or facts["captured_at"] != reference["captured_at"]):
         raise ValueError("capture_archive_source_changed")
     return facts
 
@@ -159,6 +189,28 @@ def _source_files(facts: dict, reference: dict, load) -> dict[str, bytes]:
     return members
 
 
+def _seller_member(facts: dict, load) -> tuple[str, bytes]:
+    """Accept only the frozen record explicitly bound to these captured input bytes."""
+    from .whitelist import decode_seller_reference, seller_reference_path
+
+    claim = facts.get("seller_reference_snapshot")
+    path = seller_reference_path(claim)
+    checksum = claim["record_sha256"]
+    if path != f"seller_references/{checksum}.json":
+        raise ValueError("capture_archive_seller_binding")
+    raw = load(path, checksum)
+    decode_seller_reference(raw, claim, facts["url"], facts["captured_at"])
+    return path, raw
+
+
+@dataclass(frozen=True)
+class CaptureReplay:
+    """Verified native files and seller context ready for an isolated diagnostic cache."""
+
+    files: dict[str, bytes]
+    seller_reference_status: Literal["legacy_unbound", "frozen_absent", "frozen_present"]
+
+
 def _add_owner(owners: dict, owner: dict, directory: str) -> None:
     """Restrict owner references to native DOM paths and preserve independent hashes."""
     ref = owner["ref"]
@@ -174,7 +226,7 @@ def _validate_dependency(data: bytes, hashes: tuple[str, str | None], reference:
     expected, body_hash = hashes
     if _sha256(data) != expected:
         raise ValueError("capture_archive_dependency_changed")
-    record = json.loads(data)
+    record = _json_object(data)
     if record["observed_at"] != reference["captured_at"]:
         raise ValueError("capture_archive_observation_changed")
     if body_hash is not None:
@@ -230,10 +282,13 @@ class CaptureSourceArchive:
                 """Open a hash-pinned dependency in the existing capture cache."""
                 return _read_member(self.root, ref, checksum)
 
-            members = _source_files(_capture_facts(capture, reference), reference, local_member)
+            facts = _capture_facts(capture, reference)
+            members = _source_files(facts, reference, local_member)
+            seller_path, seller_record = _seller_member(facts, local_member)
+            members[seller_path] = seller_record
             members[reference["ref"]] = capture
             files = {ref: base64.b64encode(contents).decode("ascii") for ref, contents in members.items()}
-            blob = json.dumps({"job": job, "operation": operation, "files": files},
+            blob = json.dumps({"version": ARCHIVE_VERSION, "job": job, "operation": operation, "files": files},
                               separators=(",", ":"), sort_keys=True).encode("ascii")
             if len(blob) > MAX_ARCHIVE_BYTES:
                 return {"status": "limit"}
@@ -277,23 +332,64 @@ class CaptureSourceArchive:
         return verified_members(raw, job, operation, reference)
 
 
-def verified_members(raw: bytes, job: str, operation: str, reference: dict) -> dict[str, bytes]:
-    """Verify the exact archive envelope and all capture dependencies without local cache."""
-    data = json.loads(raw)
-    if set(data) != {"job", "operation", "files"} or data["job"] != job or data["operation"] != operation:
+    def read_for_replay(self, job: str, operation: str, reference: dict, receipt: dict) -> CaptureReplay:
+        """Return material for a disposable cache without writing it or consulting today's supplier list."""
+        files = self.read(job, operation, reference, receipt)
+        facts = _capture_facts(files[reference["ref"]], reference)
+        claim = facts.get("seller_reference_snapshot")
+        if (type(claim) is not dict or not isinstance(claim.get("ref"), str)
+                or not claim["ref"].startswith("seller_references/") or claim["ref"] not in files):
+            return CaptureReplay(files, "legacy_unbound")
+
+        from ..requisites.supplier import _seller_json
+        from .whitelist import decode_seller_reference, seller_reference_context_path
+
+        url, captured_at = facts["url"], facts["captured_at"]
+        source = decode_seller_reference(files[claim["ref"]], claim, url, captured_at)
+        index = seller_reference_context_path(url, captured_at)
+        files[index] = _seller_json(claim).encode()
+        return CaptureReplay(files, "frozen_absent" if source is None else "frozen_present")
+
+
+def verified_members(
+    raw: bytes, job: str, operation: str, reference: dict, *, require_current: bool = False,
+) -> dict[str, bytes]:
+    """Verify legacy objects for reads and require seller-complete envelopes for new transfers."""
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_ARCHIVE_BYTES:
+        raise ValueError("capture_archive_length")
+    data = _json_object(raw)
+    fields = {"job", "operation", "files"}
+    if (data.get("job") != job or data.get("operation") != operation
+            or type(data.get("files")) is not dict):
         raise ValueError("capture_archive_binding")
+    if set(data) == fields:
+        if require_current:
+            raise ValueError("capture_archive_version")
+        current = False
+    elif (set(data) == fields | {"version"} and type(data["version"]) is int
+          and data["version"] == ARCHIVE_VERSION):
+        current = True
+    else:
+        raise ValueError("capture_archive_version")
     files = data["files"]
-    capture = base64.b64decode(files[reference["ref"]], validate=True)
+
     def archived_member(ref, checksum):
-        """Decode a declared member and verify its original record hash."""
-        if not _SOURCE_PATH.fullmatch(ref):
-            raise ValueError("capture_archive_member_binding")
-        contents = base64.b64decode(files[ref], validate=True)
-        if not 0 < len(contents) <= MAX_MEMBER_BYTES or _sha256(contents) != checksum:
+        """Decode one closed-schema member and verify its original content hash."""
+        limit = _member_limit(ref)
+        encoded = files[ref]
+        if type(encoded) is not str or len(encoded) > 4 * ((limit + 2) // 3):
+            raise ValueError("capture_archive_member_size")
+        contents = base64.b64decode(encoded, validate=True)
+        if not 0 < len(contents) <= limit or _sha256(contents) != checksum:
             raise ValueError("capture_archive_member_changed")
         return contents
 
-    result = _source_files(_capture_facts(capture, reference), reference, archived_member)
+    capture = archived_member(reference["ref"], reference["record_sha256"])
+    facts = _capture_facts(capture, reference)
+    result = _source_files(facts, reference, archived_member)
+    if current:
+        seller_path, seller_record = _seller_member(facts, archived_member)
+        result[seller_path] = seller_record
     result[reference["ref"]] = capture
     if set(files) != set(result):
         raise ValueError("capture_archive_dependencies")
