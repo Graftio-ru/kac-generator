@@ -1000,7 +1000,8 @@ def _save_research_job_locked(job_id: str, *, force: bool = True) -> bool:
     fields = copy.deepcopy({k: v for k, v in RESEARCH_JOBS[job_id].items()
               if k not in {'job_id','rows','progress_rows','total','completed','revision',
                            'configured_hosts','primary_hosts','fallback_hosts','refresh_first','force_discovery',
-                           '_catalogue_search_route','_catalogue_search_receipt','_catalogue_xmlriver'}})
+                           '_catalogue_search_route','_catalogue_search_receipt','_catalogue_xmlriver',
+                           '_runner_owned_research','_drained_supplier_holds'}})
     if fields == _RESEARCH_LIFECYCLES.get(key):
         if force:
             publisher.drain()
@@ -1549,7 +1550,7 @@ def _recheck_catalogue_missing(position, store, identity, product, revision, hos
 
 
 def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
-    """Run acquisition and preserve both confirmed refusals independently of cleanup authority."""
+    """Run native acquisition and close a drained supplier hold only for its one-shot runner."""
     global _ACTIVE_RESEARCH_ID
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from .search.catalogue import Acquisition, CatalogueStoreError, identity_for_position
@@ -1557,6 +1558,7 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
     from .llm import LLMRequestGuard,_JOB_REQUEST_LIMITS
     from .search.session import PersistentSupplierHealth
     from .search.session import research_cancellation_check, research_deadline
+    from .runner_protocol import SUPPLIER_HOLD_REASON, SUPPLIER_HOLD_REPORT
     parent_deadline=research_deadline()
     check_runner_stop = research_cancellation_check()
     job=RESEARCH_JOBS[job_id];positions=_RESEARCH_INPUTS[job_id]
@@ -1580,6 +1582,8 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
                             diagnostic_job_id=job_id)
     health = PersistentSupplierHealth(hosts=hosts)
     job.update(awaiting_provider=False,awaiting_provider_reason='',awaiting_provider_code='',catalogue_awaiting_products=[],awaiting_supplier=False,awaiting_supplier_reason='',awaiting_supplier_retry_at=None,awaiting_slice=False,awaiting_slice_reason='')
+    if resumed is None and job.get('_runner_owned_research') is True:
+        job['_drained_supplier_holds'] = set()
     from .search.acquisition_lease import AcquisitionLeaseKeeper
     from .search.failure_policy import ResearchControlError
     from .search.session import SearchBudgetExceeded
@@ -1595,6 +1599,7 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
             raise SearchBudgetExceeded('Общий срок получения завершён')
     lease_keeper=AcquisitionLeaseKeeper(store,lease_control,cancelled=lambda:bool(job.get('cancel_requested')),owner=job_id)
     admission_stop = None
+    supplier_holds = {}
     # Only a fresh, acknowledged cleanup may publish report eligibility.
     job.pop('catalogue_admission_stop', None)
     try:
@@ -1739,6 +1744,23 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
         if job['status'] in {'error','cancelled'}:job.update(awaiting_provider=False,awaiting_supplier=False,awaiting_slice=False)
         if stop:job.update(error=stop['reason'],error_code=stop['code'],first_stop=stop)
         elif terminal_errors:job.update(error='; '.join(dict.fromkeys(terminal_errors.values()))[:2048],error_code='catalogue_acquisition_failed')
+        # A local supplier hold is resumable. Remote research is a one-shot
+        # dispatch: only the returned scheduler and its own parked leases can
+        # authorize a truthful terminal partial result.
+        if (resumed is None and job.get('_runner_owned_research') is True
+                and job['acquisition_mode']=='missing_data' and job['status']=='running'
+                and job.get('awaiting_supplier') is True
+                and not (job.get('awaiting_provider') or job.get('awaiting_slice'))
+                and job['catalogue_awaiting_products'] and check_runner_stop is not None):
+            parked = set(job['catalogue_awaiting_products'])
+            owned_holds = {key:admission for key,admission in admissions.items()
+                           if admission.product_id in parked}
+            if parked==job.get('_drained_supplier_holds') and len(owned_holds)==len(parked):
+                if check_runner_stop():
+                    job.update(status='cancelled')
+                else:
+                    supplier_holds = owned_holds
+                    job.update(status='error',error_code=SUPPLIER_HOLD_REPORT,error=SUPPLIER_HOLD_REASON)
     except CatalogueStoreError:
         stop=guard.diagnostic()
         if job.get('cancel_requested'):job.update(status='cancelled',error='Задание отменено',error_code='catalogue_acquisition_failed')
@@ -1762,9 +1784,24 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
         if job.get('status') in {'error','cancelled'}:job.update(awaiting_provider=False,awaiting_supplier=False,awaiting_slice=False)
         try:
             lease_keeper.stop(revoke=bool(job.get('cancel_requested') or guard.diagnostic() or job.get('status')=='error'),reason=job.get('error') or 'Получение каталога остановлено',cancelled=bool(job.get('cancel_requested')))
-            for admission in admissions.values():
+            for key, admission in admissions.items():
                 if job.get('cancel_requested'):store.cancel_acquisition(admission)
+                elif key in supplier_holds:
+                    if not store.finish_acquisition(admission,error=SUPPLIER_HOLD_REASON,owner=job_id):
+                        raise CatalogueStoreError('Supplier hold ownership was not closed')
                 elif job.get('status')=='error' or admission.product_id not in job.get('catalogue_awaiting_products',[]):store.finish_acquisition(admission,error=job.get('error',''))
+            if supplier_holds:
+                if check_runner_stop() or job.get('cancel_requested'):
+                    job.update(status='cancelled')
+                elif job['status']=='error' and job.get('error_code')==SUPPLIER_HOLD_REPORT:
+                    publisher = _research_publisher(job_id)
+                    for key in supplier_holds:
+                        for index in groups[key]:
+                            job['rows'][index]['catalogue_acquisition_running'] = False
+                            publisher.publish(index,row_patch={'catalogue_acquisition_running':False},
+                                              terminal=False,force=True)
+                    job.update(catalogue_awaiting_products=[],acquisition_resume_only=False,
+                               supplier_hold_stop={'job_id':job_id,'cleanup_confirmed':True})
             if (admission_stop is not None and job.get('status') == 'error'
                     and job.get('error_code') == 'catalogue_store_error' and not job.get('cancel_requested')
                     and not guard.diagnostic() and lease_keeper.revocations_confirmed(admissions.values())):
@@ -1772,6 +1809,7 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
         except CatalogueStoreError:
             job.update(status='error',error='Каталог недоступен; получение остановлено',error_code='catalogue_store_error')
         job.pop('_catalogue_xmlriver',None)
+        job.pop('_drained_supplier_holds',None)
         try:_save_research_job(job_id)
         finally:
             with _RESEARCH_LOCK:
@@ -1940,7 +1978,7 @@ def _catalogue_discovery_diagnostic_fields(saved,value):
 def _catalogue_product_steps(job_id, store, identity, indices, admission, guard, health,
                              parent_deadline=None, lease_keeper=None, frontier=None,
                              slice_until=None, *, attribution=None, capture_archive=None):
-    """Yield bounded operations and checkpoint outcomes, including optional private capture receipts."""
+    """Yield bounded operations and record an acknowledged supplier-only park for this runner."""
     from collections import deque
     from .search.acquisition_scheduler import Operation,SelectCard,OperationParked,advance_substage
     import httpx
@@ -2711,7 +2749,13 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                 for host,saved in store.lookup(identity)['coverage'].items():
                     if saved['status']=='unknown':store.publish_coverage(product_id,host,status='deferred',reason=reason,acquisition=admission)
             if lease_keeper is not None:
-                if paused and not (error or job.get('cancel_requested') or guard.diagnostic()):lease_keeper.release(admission)
+                if paused and not (error or job.get('cancel_requested') or guard.diagnostic()):
+                    released = lease_keeper.release(admission)
+                    if released and supplier_pending and not (slice_pending or guard.search_deferred()):
+                        with _RESEARCH_LOCK:
+                            holds = job.get('_drained_supplier_holds')
+                            if holds is not None:
+                                holds.add(product_id)
                 else:lease_keeper.finish(admission,error=error if not job.get('cancel_requested') else 'Acquisition cancelled',completion=completion if not error and not job.get('cancel_requested') else None)
     return error
 
@@ -3730,6 +3774,7 @@ def _launch_research_job(job_id: str) -> None:
 
 
 def _start_research_job(positions: list[PositionIn], *, acquisition_slice_seconds=None, acquisition_mode='catalogue_read', _runner_job_id=None) -> str:
+    """Start native research locally, or bind an explicit one-shot runner dispatch without launching a thread."""
     if type(acquisition_mode) is not str or acquisition_mode not in {'catalogue_read','missing_data'}:
         raise ValueError('Invalid research acquisition mode')
     acquisition_slice_seconds=_acquisition_slice_seconds(acquisition_slice_seconds)
@@ -3742,6 +3787,7 @@ def _start_research_job(positions: list[PositionIn], *, acquisition_slice_second
     job = {"job_id": job_id, "status": "pending", "total": len(snapshot),
            "completed": 0, "rows": [None] * len(snapshot), "refresh_first": True,
            "acquisition_slice_seconds":acquisition_slice_seconds,"acquisition_mode":acquisition_mode}
+    if _runner_job_id is not None:job['_runner_owned_research']=True
     if acquisition_slice_seconds is not None:job['acquisition_resume_only']=True
     from .search.whitelist import whitelist_hosts
     job['primary_hosts'] = list(dict.fromkeys(whitelist_hosts()))

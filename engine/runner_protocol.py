@@ -10,6 +10,8 @@ from pathlib import PurePosixPath
 from typing import TypedDict, cast
 from urllib.parse import urlsplit
 CATALOGUE_ADMISSION_REPORT='catalogue_admission_snapshot_changed'
+SUPPLIER_HOLD_REPORT='supplier_checks_deferred'
+SUPPLIER_HOLD_REASON='Проверки поставщиков отложены; показаны сохранённые результаты'
 MAX_JSON=16*1024*1024
 MAX_ARTIFACT=64*1024*1024
 MAX_TOTAL=256*1024*1024
@@ -31,6 +33,19 @@ def catalogue_admission_stop_valid(stop: object, job: str) -> bool:
          and type(stop['position_number']) is int
          and type(first) is int and type(retry) is int and 0<=first<retry
          and (generation is None or type(generation) is int and generation>0))
+
+def supplier_hold_report_valid(snapshot: object, job: str) -> bool:
+ """Recognize only a native supplier hold closed after confirmed catalogue cleanup."""
+ if type(snapshot) is not dict:
+  return False
+ stop=snapshot.get('supplier_hold_stop')
+ return (snapshot.get('job_id')==job and snapshot.get('status')=='error'
+         and snapshot.get('error_code')==SUPPLIER_HOLD_REPORT
+         and snapshot.get('acquisition_mode')=='missing_data'
+         and not any(snapshot.get(key) for key in ('cancel_requested','first_stop','awaiting_supplier',
+                                                   'awaiting_provider','awaiting_slice','catalogue_awaiting_products'))
+         and type(stop) is dict and set(stop)=={'job_id','cleanup_confirmed'}
+         and stop['job_id']==job and stop['cleanup_confirmed'] is True)
 
 def canonical(value):
  try:return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()

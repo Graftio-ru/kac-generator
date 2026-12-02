@@ -8,6 +8,7 @@ from contextlib import closing,contextmanager
 from pathlib import Path
 from .runner_protocol import bounded,canonical,digest,identifier,manifest,public_snapshot,MAX_ARTIFACT,command,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import catalogue_admission_stop_valid
+from .runner_protocol import SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
 class DispatchError(ValueError):pass
 class RunnerControl:
  def __init__(self,root,source_seal,*,clock=time.time,lease_seconds=30):
@@ -276,13 +277,14 @@ class RunnerControl:
     os.replace(temp,path);fd=os.open(folder,os.O_RDONLY);os.fsync(fd);os.close(fd)
    db.execute('INSERT OR IGNORE INTO artifacts VALUES(?,?,?)',(job,entry['name'],canonical(entry).decode()))
  def complete(self,job,token,fence,entries,snapshot,outcome):
-  """Publish under the live fence, binding catalogue reports to the checkpoint of both refusals."""
+  """Publish under the live fence and bind scoped interrupted reports to their saved proof."""
   entries=manifest(entries);snap=public_snapshot(snapshot,job,entries)
   if outcome not in {'done','error','cancelled','uncertain'}:raise DispatchError('runner_outcome_invalid')
   with self.tx()as db:
    row=self._owned(db,job,token,fence)
    if row['state']!='started':raise DispatchError('runner_not_started')
    catalogue_report=bool(entries) and snap.get('finalization_reason')==CATALOGUE_ADMISSION_REPORT
+   supplier_report=bool(entries) and snap.get('finalization_reason')==SUPPLIER_HOLD_REPORT
    if catalogue_report:
     if row['cancel']:raise DispatchError('runner_cancelled')
     checkpoint=json.loads(row['snapshot']) if row['snapshot'] else {}
@@ -293,12 +295,20 @@ class RunnerControl:
         or checkpoint.get('partial') is not True or checkpoint.get('business_complete') is not False
         or checkpoint.get('catalogue_admission_stop')!=snap['catalogue_admission_stop']):
      raise DispatchError('runner_catalogue_report_checkpoint_invalid')
+   if supplier_report:
+    if row['cancel']:raise DispatchError('runner_cancelled')
+    checkpoint=json.loads(row['snapshot']) if row['snapshot'] else {}
+    if (outcome!='error' or not supplier_hold_report_valid(snap,job)
+        or snap.get('partial') is not True or snap.get('business_complete') is not False
+        or snap!=checkpoint
+        or {entry['name'] for entry in entries}!={'supplier-research-summary.xlsx','supplier-research-package.zip'}):
+     raise DispatchError('runner_supplier_report_checkpoint_invalid')
    for entry in entries:
     registered=db.execute('SELECT payload FROM artifacts WHERE job=? AND name=?',(job,entry['name'])).fetchone()
     if not registered or json.loads(registered[0])!=entry:raise DispatchError('runner_artifact_unregistered')
     path=self.root/'artifacts'/job/entry['sha256']
     if path.is_symlink()or not path.is_file()or path.stat().st_size!=entry['bytes']or hashlib.sha256(path.read_bytes()).hexdigest()!=entry['sha256']:raise DispatchError('runner_artifact_missing')
-   if catalogue_report and self.clock()>=min(row['lease'],row['deadline']):
+   if (catalogue_report or supplier_report) and self.clock()>=min(row['lease'],row['deadline']):
     raise DispatchError('runner_fence_lost')
    if row['cancel']and outcome=='done':outcome='cancelled'
    if outcome in {'done','error','cancelled'}:

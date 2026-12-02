@@ -13,6 +13,7 @@ from urllib.error import URLError
 from urllib.request import Request,urlopen
 from .runner_protocol import canonical,digest,manifest,command,ProtocolError,MAX_JSON,MAX_ARTIFACT,MAX_TOTAL,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import catalogue_admission_stop_valid
+from .runner_protocol import SUPPLIER_HOLD_REASON, SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
 from .runner_saved_reports import saved_candidates as _saved_catalogue_candidates
 class RunnerExecutionError(ValueError):pass
 
@@ -157,7 +158,7 @@ class NativeResearchRunner:
 
   Persists begin_pending before the first state-changing RPC. Research and
   known-card work retain source identity, ownership, cancellation and deadline
-  guards. A timer cutoff or confirmed no-write catalogue stop may publish
+  guards. A timer cutoff, drained supplier hold or confirmed catalogue stop may publish
   previously persisted raw rows after an acknowledged checkpoint. An unknown
   begin/completion outcome stays uncertain and is never automatically repeated.
   DONE for known cards excludes reports and full business readiness.
@@ -431,14 +432,17 @@ class NativeResearchRunner:
    model_report = model_stop_reason is not None
    time_reserved = reserve_stop.is_set()
    deadline_report = time_reserved and not known_cards
+   supplier_report = not known_cards and not deadline_report and supplier_hold_report_valid(snapshot,job)
    # Interrupted research uses the acknowledged snapshot without reopening
    # the catalogue, requalifying prices or attaching cached images.
-   saved_report = catalogue_report or deadline_report or model_report
+   saved_report = catalogue_report or deadline_report or model_report or supplier_report
    interruption_reason = model_stop_reason
    if catalogue_report:
     interruption_reason = 'Каталог изменился перед сбором; показаны сохранённые результаты'
    elif deadline_report and interruption_reason is None:
     interruption_reason = 'Лимит времени сбора исчерпан'
+   elif supplier_report:
+    interruption_reason = SUPPLIER_HOLD_REASON
    partial_report_allowed = saved_report or time_reserved
    if snapshot['status'] in {'error','cancelled'} and (
        not partial_report_allowed or lost.is_set() or external_cancel.is_set()
@@ -454,6 +458,8 @@ class NativeResearchRunner:
     snapshot=dict(snapshot,partial=True,finalization_reason=CATALOGUE_ADMISSION_REPORT,business_complete=False)
    elif time_reserved:
     snapshot=dict(snapshot,partial=True,finalization_reason='research_time_reserved',business_complete=False)
+   elif supplier_report:
+    snapshot=dict(snapshot,partial=True,finalization_reason=SUPPLIER_HOLD_REPORT,business_complete=False)
    if saved_report:
     # Persist the final prices and interruption reason before optional export work.
     # Later checkpoints keep publishing this same snapshot within the lease.
@@ -471,7 +477,7 @@ class NativeResearchRunner:
      frozen_partial_snapshot = snapshot
     if saved['cancel_requested']:
      external_cancel.set()
-     return terminal_owned(native_terminal if catalogue_report else snapshot)
+     return terminal_owned(native_terminal if catalogue_report or supplier_report else snapshot)
    # Report projection is still the native runner authority, never client prices.
    rows=[]
    navigation_timings=[]
@@ -552,7 +558,7 @@ class NativeResearchRunner:
    if control['cancel_requested']:
     if snapshot['status']in {'error','cancelled'}:
      finalization_phase='terminal_ack'
-     return terminal_owned(native_terminal if catalogue_report else snapshot,proof=control)
+     return terminal_owned(native_terminal if catalogue_report or supplier_report else snapshot,proof=control)
     raise RunnerExecutionError('runner_cancelled')
    if ownership_lost():raise RunnerExecutionError('runner_lease_lost')
    finalization_phase='terminal_ack'
