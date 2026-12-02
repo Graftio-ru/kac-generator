@@ -19,6 +19,7 @@ _LOG = logging.getLogger(__name__)
 _ERROR_BODY_LIMIT = 16 * 1024
 _OFFICIAL_HOST = 'foundation-models.api.cloud.ru'
 _COMPLETIONS_PATH = '/v1/chat/completions'
+GIGA_CARD_MODEL = 'ai-sage/GigaChat3-10B-A1.8B'
 _ERROR_CODES = frozenset({
     'model_not_found', 'invalid_request', 'invalid_provider_config',
     'all_providers_exhausted', 'internal_error', 'rate_limit_exceeded',
@@ -36,6 +37,14 @@ def _official_completions(url: str) -> bool:
     """Recognize the fixed HTTPS completion route without preserving configured URL text."""
     return url in {f'https://{_OFFICIAL_HOST}{_COMPLETIONS_PATH}',
                    f'https://{_OFFICIAL_HOST}:443{_COMPLETIONS_PATH}'}
+
+
+def gigachat_card_configured():
+    """Recognize the explicit card opt-in on an official direct Cloud.ru executor."""
+    endpoint = settings.cloudru_base_url.rstrip('/') + '/chat/completions'
+    return (settings.cloudru_card_extraction_model == GIGA_CARD_MODEL
+            and settings.runner_role == 'executor' and settings.llm_provider.lower() == 'cloudru'
+            and _official_completions(endpoint) and not settings.cloudru_proxy_server.strip())
 
 
 def _error_fields(response: httpx.Response) -> dict[str, str]:
@@ -192,7 +201,16 @@ def _request(payload,timeout_seconds,*,output_kind='json',compatible_models=None
 
 @guarded_llm
 def complete_json(prompt, system, smart, max_tokens, images, timeout_seconds,
-                  response_schema=None):
+                  response_schema=None, *, gigachat_card=False):
+    """Use the configured general model or the allowlisted native card-only override."""
+    if gigachat_card:
+        from .llm import captured_request_guard
+        from .search.catalogue_producer import _NATIVE_SOURCE_PRICE
+
+        guard = captured_request_guard()
+        if (images or smart or not response_schema or not gigachat_card_configured()
+                or not _NATIVE_SOURCE_PRICE.get() or guard is None or guard.run_limits is not None):
+            raise LLMUnavailable('Условия отправки строгого ответа карточки Cloud.ru изменились')
     system = system or 'Ты помощник сметчика. Отвечай только валидным JSON.'
     if 'json' not in (system + prompt).lower():
         system += ' Ответ верни в формате JSON.'
@@ -203,6 +221,10 @@ def complete_json(prompt, system, smart, max_tokens, images, timeout_seconds,
         blocks.append(block)
     model = (settings.cloudru_model_vision if images else
              settings.cloudru_model_smart if smart else settings.cloudru_model_fast)
+    compatible = settings.cloudru_vision_fallback_models if images else settings.cloudru_text_fallback_models
+    if gigachat_card:
+        model = GIGA_CARD_MODEL
+        compatible = None
     # Extraction is a fast JSON task. The live independent text request
     # exceeded 120s without an explicit thinking toggle; disabled completed.
     fast_deepseek = (not images and not smart
@@ -221,9 +243,9 @@ def complete_json(prompt, system, smart, max_tokens, images, timeout_seconds,
             if response_schema is not None else {'type': 'json_object'}),
         'messages': [{'role': 'system', 'content': system},
                      {'role': 'user', 'content': blocks if images else prompt}],
-    }, timeout_seconds,compatible_models=(settings.cloudru_vision_fallback_models if images else settings.cloudru_text_fallback_models),model_kind='vision' if images else 'text_smart' if smart else 'text_fast')
+    }, timeout_seconds,compatible_models=compatible,model_kind='vision' if images else 'text_smart' if smart else 'text_fast')
     from .cloudru_failover import parsed_metadata
-    return parsed_metadata(_parse_model_json(content,provider='cloudru'),content)
+    return parsed_metadata(_parse_model_json(content,provider='cloudru',strict=gigachat_card),content)
 
 
 @timed_call('llm')

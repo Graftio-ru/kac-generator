@@ -911,11 +911,15 @@ def _research_store():
 
 
 def _research_policy():
+    """Recognize the fixed card model in telemetry, including on CONTROL with opt-in off."""
+    from .cloudru import GIGA_CARD_MODEL
     from .research_publication import STAGES, PLAIN_LABELS
     def models(*names):
+        """List configured model labels in stable order without duplicates."""
         return list(dict.fromkeys(str(getattr(settings, name, '')) for name in names))
+    cloudru = models('cloudru_model_fast','cloudru_model_smart','cloudru_model_vision','cloudru_model_ocr')
     return {'stages': STAGES, 'labels': PLAIN_LABELS, 'usage': {
-        'cloudru': models('cloudru_model_fast','cloudru_model_smart','cloudru_model_vision','cloudru_model_ocr'),
+        'cloudru': list(dict.fromkeys([*cloudru, GIGA_CARD_MODEL])),
         'deepseek': models('deepseek_model_fast','deepseek_model_smart','deepseek_model_vision'),
         'anthropic': models('model_fast','model_smart')}}
 
@@ -1044,13 +1048,15 @@ def _catalogue_image_store():
 
 
 def _catalogue_frontier_runtime(search_route=None):
+    """Bind the effective card-only route without changing disabled frontier fingerprints."""
     import hashlib,json
+    from .cloudru import GIGA_CARD_MODEL, gigachat_card_configured
     from .search.supplier_discovery import discovery_intent_key
     fields={'anthropic':('model_fast','model_smart'),
         'deepseek':('deepseek_model_fast','deepseek_model_smart','deepseek_base_url'),
         'cloudru':('cloudru_model_fast','cloudru_model_smart','cloudru_text_fallback_models','cloudru_base_url')}
     model_intent={name:getattr(settings,name) for name in fields.get(settings.llm_provider,())}
-    return dict(planner='native-acquisition-v1',discovery=discovery_intent_key(),
+    runtime = dict(planner='native-acquisition-v1',discovery=discovery_intent_key(),
         candidate_admission_sha256=hashlib.sha256((Path(__file__).parent/'search/candidate_admission.py').read_bytes()).hexdigest(),
         search_endpoint=settings.xmlriver_url,search_region=settings.xmlriver_lr,
         search_account_sha256=hashlib.sha256(settings.xmlriver_user.encode()).hexdigest(),
@@ -1058,6 +1064,9 @@ def _catalogue_frontier_runtime(search_route=None):
         strategies=('own_or_serp','serp_only','own_only'),
         provider=settings.llm_provider,models=model_intent,
         cache_owner=str(CACHE_DIR.resolve()))
+    if gigachat_card_configured():
+        runtime['card_extraction_model'] = GIGA_CARD_MODEL
+    return runtime
 
 
 def _catalogue_frontier_intent(search_route=None):

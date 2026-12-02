@@ -1,6 +1,6 @@
 """Regressions for source-only card reuse and review after a received invalid model reply."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -419,3 +419,189 @@ class NativeSourcePriceTests(unittest.TestCase):
         self.assertEqual(len(projected.all_offers), 1)
         self.assertEqual(projected.all_offers[0].listed_price_with_vat, 120)
         self.assertTrue(projected.all_offers[0].unit_review_required)
+
+    @contextmanager
+    def giga_card_runtime(self, *, guard=None, **settings):
+        """Set isolated exact Giga request conditions without changing service configuration."""
+        guard = llm.LLMRequestGuard() if guard is None else guard
+        values = {'runner_role':'executor', 'llm_provider':'cloudru',
+                  'cloudru_base_url':'https://foundation-models.api.cloud.ru/v1',
+                  'cloudru_proxy_server':'', 'cloudru_api_key':'offline-fixture',
+                  'cloudru_model_fast':'deepseek-ai/DeepSeek-V4-Flash',
+                  'cloudru_card_extraction_model':'ai-sage/GigaChat3-10B-A1.8B',
+                  'cloudru_text_fallback_models':'deepseek-ai/DeepSeek-V4-Pro', **settings}
+        with ExitStack() as context:
+            for name, value in values.items():
+                context.enter_context(patch.object(config.settings, name, value))
+            with (native_source_price_scope(), llm.llm_request_scope(guard),
+                  patch.object(region_policy, 'region_approval', return_value=True)):
+                yield
+
+    @staticmethod
+    def giga_completion(text):
+        """Supply only a generated Cloud.ru HTTP reply at the transport edge."""
+        return httpx.Response(200, json={'choices':[{'finish_reason':'stop', 'message':{'content':text}}]})
+
+    def test_strict_giga_wire_binds_exact_id_and_nullable_source_fields(self):
+        """Use the real adapter and preserve the original source amount without conversion."""
+        from . import cloudru
+
+        snapshot = self.snapshot()
+        response = {'cards':[{'id':snapshot.card_id, 'extraction':{
+            'price_unit':'шт', 'listed_price_with_vat':120, 'seller_inn':None,
+        }}]}
+        with (self.giga_card_runtime(), patch.object(cloudru, 'provider_post',
+                return_value=self.giga_completion(json.dumps(response))) as post):
+            fields, error = card_batch.extract_batch([snapshot])[snapshot.card_id]
+        post.assert_called_once()
+        self.assertIsNone(error)
+        self.assertEqual((fields['listed_price_with_vat'], fields['price_unit']), (120, 'шт'))
+        self.assertIs(fields['matches_requested_product'], True)
+        self.assertNotIn('seller_inn', fields)
+        self.assertNotIn('price_with_vat', fields)
+        body = post.call_args.kwargs['json']
+        self.assertEqual(body['model'], 'ai-sage/GigaChat3-10B-A1.8B')
+        self.assertIn('верни null', body['messages'][0]['content'])
+        self.assertNotIn('Пропускай', body['messages'][0]['content'])
+        self.assertEqual(body['response_format']['type'], 'json_schema')
+        format_ = body['response_format']['json_schema']
+        self.assertIs(format_['strict'], True)
+        root = format_['schema']
+        item = root['properties']['cards']['items']
+        self.assertEqual(item['properties']['id']['enum'], [snapshot.card_id])
+        extraction = item['properties']['extraction']
+        self.assertEqual(extraction['properties']['listed_price_with_vat']['type'], ['number','null'])
+        request = json.loads(body['messages'][1]['content'])['cards'][0]
+        self.assertEqual(set(extraction['properties']), set(request['unresolved_fields']))
+        self.assertEqual(set(extraction['required']), set(request['unresolved_fields']))
+        self.assertTrue(all(not node['additionalProperties'] for node in (root, item, extraction)))
+
+    def test_strict_giga_rejects_bad_envelopes_keys_and_amount_types(self):
+        """Reject wrong IDs, old flattened output, additions, and ill-typed price values."""
+        from . import cloudru
+
+        snapshot = self.snapshot()
+        extraction = {'price_unit':'шт','listed_price_with_vat':120,'seller_inn':None}
+        item = {'id':snapshot.card_id,'extraction':extraction}
+        responses = (
+            {'cards':[{'id':snapshot.card_id, **extraction}]},
+            {'cards':[{**item,'id':'0'*32}]},
+            {'cards':[item,item]},
+            {'cards':[]},
+            {'cards':[item],'extra':True},
+            {'cards':[{**item,'extraction':{'price_unit':'шт'}}]},
+            *({'cards':[{**item,'extraction':{**extraction, **fields}}]} for fields in (
+                {'price_with_vat':40}, {'region_status':'confirmed'}, {'product_title':'Cable ABC123'},
+                {'listed_price_with_vat':'120'}, {'listed_price_with_vat':True},
+                {'listed_price_with_vat':10**400},
+            )),
+        )
+        for index, response in enumerate(responses):
+            with (self.subTest(index=index), self.giga_card_runtime(),
+                  patch.object(cloudru,'provider_post',return_value=self.giga_completion(json.dumps(response))) as post):
+                try:
+                    data, failure = card_batch.extract_batch([snapshot])[snapshot.card_id]
+                except llm.ModelOutputInvalid as error:
+                    data, failure = None, error
+                self.assertIsNone(data)
+                self.assertIsInstance(failure, card_batch.CardBatchSchemaInvalid)
+                post.assert_called_once()
+
+    def test_strict_giga_refuses_json_repair_and_has_no_fallback(self):
+        """Duplicate/nonstandard replies and a transient failure use no retry or repair."""
+        from . import cloudru
+
+        snapshot = self.snapshot()
+        raw = json.dumps({'cards':[{'id':snapshot.card_id,'extraction':{
+            'price_unit':'шт', 'listed_price_with_vat':120, 'seller_inn':None,
+        }}]})
+        for bad in (raw.replace('120', 'NaN'), raw.replace('120', '1e309'),
+                    raw.replace('120', '120, "listed_price_with_vat": 120'), '```json\n'+raw+'\n```'):
+            with (self.giga_card_runtime(),
+                  patch.object(cloudru,'provider_post',return_value=self.giga_completion(bad)) as post):
+                try:
+                    data, failure = card_batch.extract_batch([snapshot])[snapshot.card_id]
+                except llm.ModelOutputInvalid as error:
+                    data, failure = None, error
+                self.assertIsNone(data)
+                self.assertIsInstance(failure, llm.ModelOutputInvalid)
+                post.assert_called_once()
+        with (self.giga_card_runtime(), patch.object(cloudru,'provider_post',
+                return_value=httpx.Response(503, json={'error':{}})) as post,
+              self.assertRaises(llm.LLMUnavailable)):
+            card_batch.extract_batch([snapshot])
+        post.assert_called_once()
+
+    def test_other_card_routes_keep_original_format(self):
+        """Mixed batches, other models, capped runs and custom routes do not acquire a strict schema."""
+        from . import cloudru
+
+        first = self.snapshot()
+        second = card_batch.CardSnapshot.create({**first.facts(), 'url':'https://other.example/owned'})
+        caps = {'cloud':1,'search_query':1,'search_account':1}
+        for cards, guard, settings in (
+            ([first, second], None, {}),
+            ([first], llm.LLMRequestGuard(run_limits=caps), {}),
+            ([first], None, {'cloudru_card_extraction_model':''}),
+            ([first], None, {'cloudru_card_extraction_model':'invalid-operator-value'}),
+            ([first], None, {'runner_role':'control'}),
+            ([first], None, {'cloudru_base_url':'https://compat.example/v1'}),
+        ):
+            answer = {'cards':[{'id':snapshot.card_id,'extraction':{}} for snapshot in cards]}
+            with (self.giga_card_runtime(guard=guard, **settings),
+                  patch.object(region_policy,'region_approval',side_effect=self.approve_original_url),
+                  patch.object(cloudru,'provider_post',return_value=self.giga_completion(json.dumps(answer))) as post):
+                result = card_batch.extract_batch(cards)
+            self.assertTrue(all(error is None for _fields,error in result.values()))
+            post.assert_called_once()
+            self.assertEqual(post.call_args.kwargs['json']['model'], 'deepseek-ai/DeepSeek-V4-Flash')
+            self.assertEqual(post.call_args.kwargs['json']['response_format'], {'type':'json_object'})
+
+    def approve_original_url(self, offer):
+        """Distinguish a server-approved card from an unrelated supplier in scope tests."""
+        return offer['url'] == self.url
+
+    def test_isolated_card_opt_in_preserves_other_fast_smart_and_vision_wire(self):
+        """The real generic Cloud.ru adapter emits the same requests with the card opt-in on or off."""
+        from . import cloudru
+
+        for request in ({}, {'smart':True}, {'images':['fixture.png']}):
+            wires = []
+            for value in ('', cloudru.GIGA_CARD_MODEL):
+                with (self.giga_card_runtime(cloudru_card_extraction_model=value),
+                      patch.object(cloudru,'_deepseek_image_block',return_value={'type':'image_url','image_url':{}}),
+                      patch.object(cloudru,'provider_post', return_value=self.giga_completion('{"value":1}')) as post):
+                    self.assertEqual(llm.complete_json('Проверь данные', **request), {'value':1})
+                post.assert_called_once()
+                wires.append(post.call_args.kwargs['json'])
+            self.assertEqual(wires[0], wires[1])
+            self.assertNotEqual(wires[1]['model'], cloudru.GIGA_CARD_MODEL)
+
+    def test_control_knows_usage_with_opt_in_off_and_worker_binds_activated_route(self):
+        """CONTROL's persisted policy can retain executor-only usage after an opt-in."""
+        from . import app, cloudru
+        from .research_store import ResearchStore
+
+        with self.giga_card_runtime(runner_role='control',cloudru_card_extraction_model=''):
+            control_policy = app._research_policy()
+            self.assertNotIn('card_extraction_model', app._catalogue_frontier_runtime())
+        with self.giga_card_runtime(cloudru_card_extraction_model='invalid-operator-value'):
+            self.assertNotIn('card_extraction_model', app._catalogue_frontier_runtime())
+        with self.giga_card_runtime():
+            self.assertEqual(app._catalogue_frontier_runtime()['card_extraction_model'], cloudru.GIGA_CARD_MODEL)
+            self.assertEqual(config.settings.cloudru_model_fast, 'deepseek-ai/DeepSeek-V4-Flash')
+        event = {'stage':'llm_usage','provider':'cloudru','model':cloudru.GIGA_CARD_MODEL,
+                 'input_tokens':15,'output_tokens':7,'cache_hit_tokens':0}
+        self.assertEqual(ResearchStore._sanitize(event, control_policy), event)
+
+    def test_previous_source_seal_reads_without_authorizing_current_schema(self):
+        """Read an older v7 digest, while current execution still requires the added adapter."""
+        from .search.acquisition_source_intent import (IntentInvalid, attest, components, digest, validate, verify)
+
+        sources = components(Path(config.__file__).parent)
+        current = attest({}, sources)
+        previous = {**current, 'components':{name:value for name,value in sources.items() if name != 'cloudru.py'}}
+        previous['sha256'] = digest({name:value for name,value in previous.items() if name != 'sha256'})
+        self.assertEqual(validate(previous), previous)
+        with self.assertRaisesRegex(IntentInvalid, 'acquisition_source_changed'):
+            verify(previous, {}, sources, {})

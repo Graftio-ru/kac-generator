@@ -119,12 +119,15 @@ def _completion_text(data, *, provider, output_kind='json'):
     return _validated_model_text(content,provider=provider,
         finish_reason=choice.get('finish_reason'),output_kind=output_kind)
 
-def _parse_model_json(text, *, provider, finish_reason=None):
+def _parse_model_json(text, *, provider, finish_reason=None, strict=False):
+    """Decode model JSON; a strict contract never repairs or merges the reply."""
     import time
     finish_reason = finish_reason if finish_reason is not None else getattr(text,'finish_reason',None)
     text=_validated_model_text(text,provider=provider,finish_reason=finish_reason)
+    if strict and finish_reason != 'stop':
+        raise ModelOutputInvalid('invalid_schema',provider=provider,finish_reason=finish_reason)
     try:
-        value=_extract_json(text)
+        value=_decode_strict_model_json(text) if strict else _extract_json(text)
     except json.JSONDecodeError:
         raise ModelOutputInvalid('invalid_json',provider=provider,finish_reason=finish_reason) from None
     metadata=ModelOutputMetadata('valid_json',provider,
@@ -132,6 +135,25 @@ def _parse_model_json(text, *, provider, finish_reason=None):
         'json',False,time.time())
     _record_model_output(metadata)
     return value
+
+
+def _decode_strict_model_json(text):
+    """Read exact JSON and reject duplicate properties and nonstandard constants."""
+    def unique_fields(pairs):
+        """A repeated field is ambiguous even if both values are identical."""
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError('duplicate_model_json_field')
+        return value
+
+    def invalid_constant(_value):
+        """Do not interpret Python's extra NaN and Infinity tokens as JSON."""
+        raise ValueError('nonstandard_model_json_constant')
+
+    try:
+        return json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    except (ValueError, RecursionError):
+        raise json.JSONDecodeError('invalid_strict_model_json', '', 0) from None
 
 class LLMUnavailable(ResearchControlError):
     def __init__(self, message):
@@ -687,18 +709,23 @@ def complete_json(
     images: list[str] | None = None,
     timeout_seconds: float = MODEL_OPERATION_TIMEOUT_SECONDS,
     response_schema: dict | None = None,
+    cloudru_gigachat_card: bool = False,
 ) -> Any:
     """Запрос к LLM с ожиданием JSON-ответа. Возвращает распарсенный объект.
 
     smart=True → более сильная модель (matching, сложные случаи); иначе быстрая/дешёвая.
     images — локальные изображения для Anthropic или DeepSeek vision.
+    The private native-card lane uses its exact Cloud.ru model and strict JSON response.
     """
     from .search.session import bounded_timeout
     timeout_seconds = bounded_timeout(timeout_seconds, minimum=min(5, timeout_seconds))
     if settings.llm_provider.lower() == "cloudru":
         from .cloudru import complete_json as cloudru_json
+        strict_options = {'gigachat_card': True} if cloudru_gigachat_card else {}
         return cloudru_json(prompt, system, smart, max_tokens, images, timeout_seconds,
-                            response_schema=response_schema)
+                            response_schema=response_schema, **strict_options)
+    if cloudru_gigachat_card:
+        raise LLMUnavailable('Строгий ответ карточки требует выбранного Cloud.ru')
     if settings.llm_provider.lower() == "deepseek":
         return _complete_deepseek(
             prompt, system, smart, max_tokens, images, timeout_seconds

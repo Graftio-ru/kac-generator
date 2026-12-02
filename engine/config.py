@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     cloudru_base_url: str = "https://foundation-models.api.cloud.ru/v1"
     cloudru_proxy_server: str = ""  # Opt-in Cloud transport only; empty is deliberate DIRECT without ambient proxies.
     cloudru_model_fast: str = "deepseek-ai/DeepSeek-V4-Flash"
+    cloudru_card_extraction_model: str = ""  # Exact allowlisted native card model; empty disables it.
     cloudru_model_smart: str = "deepseek-ai/DeepSeek-V4-Flash"
     cloudru_model_ocr: str = "deepseek-ai/DeepSeek-OCR-2"
     cloudru_spec_reader: str = "vision"  # vision | ocr (legacy OCR2 path)

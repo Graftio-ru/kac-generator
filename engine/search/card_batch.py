@@ -6,6 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from collections import deque
 import hashlib,json,threading,time,uuid
+import sys
 from .failure_policy import ResearchControlError
 from ..llm import ModelOutputInvalid
 
@@ -24,15 +25,22 @@ _LEGACY_BATCH_REPLY = ('\nReturn {"cards":[{"id":"exact request id","extraction"
 _BATCH_REPLY = ('\nВерни JSON {"cards":[{"id":"точный входной id","extraction":{...}}]}. '
                 'Обработай карточки независимо, сохрани точные id. Возвращай только ключи из '
                 'unresolved_fields каждой карточки. Не меняй readonly_observed_fields.')
-_SOURCE_ONLY_SYSTEM = (
+_SOURCE_ONLY_FIELDS = (
     'Извлеки буквальные сведения основной карточки. listed_price_with_vat — числовая сумма, '
     'как она напечатана, без предположений о НДС, либо null. Цена «от», диапазон, цена по '
     'запросу и стоимость доставки не являются текущей ценой товара. price_unit — буквальная '
     'единица продажи, если она указана. product_title — название товара; matches_requested_product '
     '— соответствие запрошенной модели и назначению; match_reason — краткое обоснование; '
-    'seller_inn — ИНН продавца, если прямо указан. Пропускай неизвестные строковые и логические поля, '
-    'не заполняй их null. Не угадывай отсутствующие сведения.'
+    'seller_inn — ИНН продавца, если прямо указан. '
 )
+_SOURCE_ONLY_SYSTEM = (_SOURCE_ONLY_FIELDS + 'Пропускай неизвестные строковые и логические поля, '
+                       'не заполняй их null. Не угадывай отсутствующие сведения.')
+_GIGA_CARD_SYSTEM = (_SOURCE_ONLY_FIELDS + _BATCH_REPLY +
+                     ' Вложи поля только в объект extraction. Включи все его обязательные ключи из схемы. '
+                     'Если значение неизвестно, верни null. Сумма должна быть JSON-числом без кавычек.')
+_GIGA_FIELD_TYPES = {'product_title':'string', 'matches_requested_product':'boolean',
+                     'match_reason':'string', 'price_unit':'string', 'listed_price_with_vat':'number',
+                     'seller_inn':'string'}
 
 
 class SourceOnlyCardFields(dict):
@@ -69,6 +77,41 @@ def _prepare_native_model_cards(requests, legacy_system):
               'применяй только первый раздел. Второй раздел применяй только к остальным карточкам.\n'
               'Первый раздел. ' + _SOURCE_ONLY_SYSTEM + '\nВторой раздел. ' + legacy_system)
     return system + _BATCH_REPLY, approved
+
+
+def _strict_giga_schema(requests, approved):
+    """Close the response shape only for one already approved, uncapped executor card."""
+    if len(requests) != 1 or requests[0]['id'] not in approved:
+        return None
+    from ..cloudru import gigachat_card_configured
+    from ..llm import captured_request_guard
+
+    if not gigachat_card_configured():
+        return None
+    guard = captured_request_guard()
+    if guard is None or guard.run_limits is not None:
+        return None
+    request, = requests
+    fields = request['unresolved_fields']
+    if not set(fields) <= _GIGA_FIELD_TYPES.keys():
+        raise CardBatchSchemaInvalid('extraction')
+    extraction = {'type':'object', 'properties':{name:{'type':[_GIGA_FIELD_TYPES[name], 'null']} for name in fields},
+                  'required':fields, 'additionalProperties':False}
+    item = {'type':'object', 'properties':{'id':{'type':'string', 'enum':[request['id']]}, 'extraction':extraction},
+            'required':['id','extraction'], 'additionalProperties':False}
+    return {'type':'object', 'properties':{'cards':{'type':'array', 'items':item}},
+            'required':['cards'], 'additionalProperties':False}
+
+
+def _strict_giga_fields(supplied, request):
+    """Enforce per-card keys and omit only explicit unknowns before native typed validation."""
+    if set(supplied) != set(request['unresolved_fields']):
+        raise CardBatchSchemaInvalid('extraction')
+    amount = supplied.get('listed_price_with_vat')
+    if type(amount) is int and abs(amount) > sys.float_info.max:
+        raise CardBatchSchemaInvalid('field_type', field='listed_price_with_vat',
+                                     received='number', expected='finite_number')
+    return {name:value for name,value in supplied.items() if value is not None}
 
 
 def json_type(value):
@@ -163,23 +206,30 @@ def batch_payload(snapshots):
  return requests,json.dumps({'cards':requests},ensure_ascii=False)
 
 def extract_batch(snapshots):
- """One text call with server-bound per-card fields and exact response IDs."""
+ """Call the model with exact card IDs and the scoped Giga schema when eligible."""
  from ..llm import complete_json,ModelOutputInvalid,MODEL_OPERATION_TIMEOUT_SECONDS
  from .agent import EXTRACT_SYSTEM,_validate_extraction_fields
  requests=[extraction_request(snapshot) for snapshot in snapshots]
  system,approved=_prepare_native_model_cards(requests,EXTRACT_SYSTEM)
  payload=json.dumps({'cards':requests},ensure_ascii=False)
  if len(payload)>60000:raise CardBatchInputLimit()
- value=complete_json(payload,system=system,timeout_seconds=MODEL_OPERATION_TIMEOUT_SECONDS,max_tokens=4096)
+ strict_schema=_strict_giga_schema(requests,approved)
+ options={}
+ if strict_schema is not None:
+  system=_GIGA_CARD_SYSTEM
+  options=dict(response_schema=strict_schema,cloudru_gigachat_card=True)
+ value=complete_json(payload,system=system,timeout_seconds=MODEL_OPERATION_TIMEOUT_SECONDS,max_tokens=4096,**options)
  from ..cloudru_failover import ModelDict
  # Trusted provider metadata is an attribute, never a JSON/source field.
  # Normalize only this exact outer wrapper; all nested checks stay strict.
  if type(value) is ModelDict:value=dict(value)
  if type(value) is not dict:raise CardBatchSchemaInvalid('wrapper',received=json_type(value),expected='object')
+ if strict_schema is not None and set(value)!={'cards'}:raise CardBatchSchemaInvalid('wrapper')
  if type(value.get('cards')) is not list:raise CardBatchSchemaInvalid('cards',received=json_type(value.get('cards')),expected='array')
  expected={s.card_id for s in snapshots};mapped={};duplicates=set()
  for item in value['cards']:
   if type(item) is not dict:raise CardBatchSchemaInvalid('item',received=json_type(item),expected='object',count=len(value['cards']))
+  if strict_schema is not None and set(item)!={'id','extraction'}:raise CardBatchSchemaInvalid('item')
   if type(item.get('id')) is not str:raise CardBatchSchemaInvalid('id',received=json_type(item.get('id')),expected='string')
   if item['id'] not in expected:raise CardBatchSchemaInvalid('id',received='string',expected='known_id')
   if item['id'] in mapped:duplicates.add(item['id'])
@@ -192,7 +242,9 @@ def extract_batch(snapshots):
    request=next(r for r in requests if r['id']==snapshot.card_id)
    if type(mapped[snapshot.card_id]) is not dict:raise CardBatchSchemaInvalid('extraction',received=json_type(mapped[snapshot.card_id]),expected='object')
    supplied=mapped[snapshot.card_id]
-   if snapshot.card_id in approved:
+   if strict_schema is not None:
+    supplied=_strict_giga_fields(supplied,request)
+   elif snapshot.card_id in approved:
     supplied={key:value for key,value in supplied.items() if key not in _REGION_FIELDS | _CONVERSION_FIELDS}
    supplied=_validate_extraction_fields(supplied)
    readonly=request['readonly_observed_fields']
