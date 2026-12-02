@@ -2124,16 +2124,10 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
         return emitted
     @advance_substage('publish')
     def build_progress():
-        """Project each row independently and publish it only after approval reads settle."""
-        from functools import partial
-        from .search.catalogue_projection import project_progress_row
-
         check()
         product=store.lookup(identity)
         for index in indices:
-            build = partial(_catalogue_known_row, _RESEARCH_INPUTS[job_id][index],
-                            store=store, product=product, hosts=hosts)
-            row = project_progress_row(store, build) if product and product.get('heads') else build()
+            row=_catalogue_known_row(_RESEARCH_INPUTS[job_id][index],store=store,product=product,hosts=hosts)
             _catalogue_completion_diagnostics(row,job['rows'][index],job_id=job_id,store=store,identity=identity,product=product,refusal=completion_refusal)
             row['catalogue_acquisition_running']=True
             job['rows'][index]=row;_publish_catalogue_row(job_id,index,row,terminal=False)

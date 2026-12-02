@@ -34,65 +34,6 @@ class EstimatorApproval375Tests(unittest.TestCase):
   req=self.request();r=self.client.post('/candidate-approvals/review',json=req);self.assertEqual(r.status_code,200,r.text);c=r.json()['candidate'];req.update(expected_material_sha256=c['material_sha256'],confirmed_product_title=c['product']['title'],confirmed_article=c['product']['article'],confirmed_raw_amount=c['raw_amount'],confirmed_sale_unit=c['sale_unit'],requested_unit='шт',units_per_sale_unit=factor,reason='Сметчик проверил упаковку и текущую цену');r=self.client.post('/candidate-approvals/confirm',json=req);self.assertEqual(r.status_code,200,r.text);return r.json()
  def project(self):
   with catalogue_scope(self.store):return project_product(self.store,self.identity,self.pos)
- def test_progress_row_reuses_approval_reads_without_changing_row(self):
-  """Compare the real full intermediate row and count underlying approval reads."""
-  from .search import catalogue_projection as projection
-  product=self.store.lookup(self.identity)
-  def build():
-   """Project the same frozen source set through the ordinary application entry point."""
-   return app._catalogue_known_row(self.position,store=self.store,product=product)
-  with patch.object(projection,'_read_estimator_approval',wraps=projection._read_estimator_approval) as reads:
-   baseline=build()
-   baseline_reads=reads.call_count
-   reads.reset_mock()
-   actual=projection.project_progress_row(self.store,build)
-  self.assertEqual(actual,baseline)
-  self.assertEqual(reads.call_count,3)
-  self.assertGreater(baseline_reads,reads.call_count)
-  self.confirm()
-  self.assertEqual(projection.project_progress_row(self.store,build),build())
-  self.assertTrue(any(offer['estimator_approval_ref'] for offer in build()['offers']))
-
- def test_progress_row_discards_cached_result_on_revision_change(self):
-  """A real approval revoked during projection is absent from the returned row."""
-  from .search.catalogue_projection import project_progress_row
-  confirmed=self.confirm()
-  counts=[]
-  def build():
-   """Revoke after the first projection so the revision fence must rebuild."""
-   row=app._catalogue_known_row(self.position,store=self.store)
-   counts.append(sum(bool(offer['estimator_approval_ref']) for offer in row['offers']))
-   if len(counts)==1:
-    approval.revoke(self.store,confirmed['approval']['approval_id'],1,'Offline concurrent revoke')
-   return row
-  actual=project_progress_row(self.store,build)
-  self.assertEqual(counts,[1,0])
-  self.assertEqual(actual,app._catalogue_known_row(self.position,store=self.store))
-  self.assertEqual(project_progress_row(self.store,lambda:app._catalogue_known_row(
-      self.position,store=self.store)),actual)
-
- def test_failed_progress_approval_read_reaches_caller_and_clears_scope(self):
-  """A failed authority read or revision check cannot result in a publishable row."""
-  from .search import catalogue_projection as projection
-  from .search.catalogue import CatalogueStoreError
-  def build():
-   """Use the native row builder so the first approval lookup must reach storage."""
-   return app._catalogue_known_row(self.position,store=self.store)
-  with patch.object(projection,'_read_estimator_approval',side_effect=CatalogueStoreError('approval unavailable')):
-   with self.assertRaisesRegex(CatalogueStoreError,'approval unavailable'):
-    projection.project_progress_row(self.store,build)
-  self.assertIsNone(projection._PROGRESS_APPROVAL_READS.get())
-  native_read=self.store.read_snapshot
-  def read_snapshot(identities,**kwargs):
-   """Fail the revision fence after the full native row has been read."""
-   if identities==[] and probe.call_count>1:
-    raise CatalogueStoreError('revision unavailable')
-   return native_read(identities,**kwargs)
-  with patch.object(self.store,'read_snapshot',side_effect=read_snapshot) as probe:
-   with self.assertRaisesRegex(CatalogueStoreError,'revision unavailable'):
-    projection.project_progress_row(self.store,build)
-  self.assertEqual(projection.project_progress_row(self.store,build),build())
-
  def test_native_api_confirm_cold_reload_selection_report_and_save_roundtrip(self):
   from .offer_selection import offer_is_comparable
   from .final_eligibility import prepare_final_results

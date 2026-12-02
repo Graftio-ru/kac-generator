@@ -10,8 +10,6 @@ _SCOPED_STORE = ContextVar('catalogue_projection_store', default=None)
 _SCOPED_SNAPSHOT = ContextVar('catalogue_projection_snapshot', default=None)
 _SCOPED_READ_CACHE = ContextVar('catalogue_projection_read_cache', default=None)
 _SAVED_REPORT = ContextVar('saved_catalogue_report', default=False)
-_PROGRESS_APPROVAL_READS = ContextVar('catalogue_progress_approval_reads', default=None)
-_MAX_PROGRESS_APPROVAL_READS = 256
 
 def configure_store(store):
     """Server composition only. Request data must never supply a store."""
@@ -68,24 +66,6 @@ def _scoped_read(store, kind, key, read):
         cache[bound] = read()
     return cache[bound]
 
-
-def project_progress_row(store, build):
-    """Reuse exact approval reads for one intermediate row at a stable catalogue revision.
-
-    A concurrent catalogue write discards the speculative row and rebuilds it
-    with the ordinary live reads. Errors propagate before the caller can publish.
-    """
-    revision = store.read_snapshot([])['revision']
-    token = _PROGRESS_APPROVAL_READS.set((store, {}))
-    try:
-        row = build()
-    finally:
-        _PROGRESS_APPROVAL_READS.reset(token)
-    if store.read_snapshot([])['revision'] == revision:
-        return row
-    return build()
-
-
 def _resolve_observation(store, product_id, observation_id):
     return _scoped_read(store, 'observation', (product_id, observation_id),
                         lambda: store.resolve_observation(product_id, observation_id))
@@ -130,44 +110,11 @@ def _image(observation):
         return '', {}, 'Сохранённый снимок каталога недоступен'
 
 def _estimator_approval(observation,position,store=None):
-    """Reuse only an exact intermediate-row approval lookup on the bound store."""
-    target = current_catalogue_store(store)
-    scope = _PROGRESS_APPROVAL_READS.get()
-    if scope is None or scope[0] is not target or position is None:
-        return _read_estimator_approval(target, observation, position)
-    key = _progress_approval_key(observation, position)
-    if key is None:
-        return _read_estimator_approval(target, observation, position)
-    reads = scope[1]
-    if key in reads:
-        return reads[key]
-    result = _read_estimator_approval(target, observation, position)
-    if len(reads) < _MAX_PROGRESS_APPROVAL_READS:
-        reads[key] = result
-    return result
-
-
-def _progress_approval_key(observation, position):
-    """Bind the full authority material plus the source text used to qualify its price."""
-    from .estimator_approval import _json, _material
-
-    if type(observation) is not dict:
-        return None
-    source_text = observation.get('source_text')
-    source_hash = observation.get('source_sha256')
-    if type(source_text) is not str or type(source_hash) is not str:
-        return None
-    try:
-        return source_text, source_hash, _json(_material(observation, position))
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
-def _read_estimator_approval(target, observation, position):
-    """Resolve active approval using the existing source validation and live catalogue read."""
+    """Resolve active approvals only for a verified observation under a live catalogue scope."""
     from .estimator_approval import active_approval,_exists,_material,_hash
     from .catalogue import CatalogueStoreError
-    # No authority exists without its durable table. Check schema on uncached reads;
+    target=current_catalogue_store(store)
+    # No authority exists without its durable table. Recheck schema every use;
     # do not parse/qualify a price just to discover there is no approval source.
     valid_source=False
     if type(observation)is dict and type(observation.get('source_text'))is str and type(observation.get('source_sha256'))is str:
