@@ -142,6 +142,29 @@ def _reason(value):
     return match.group(1) if match else 'unknown'
 
 
+# CDP connect time includes TLS. Keep the two intervals explicitly named.
+_DOCUMENT_TIMING_INTERVALS = {
+    'dns_ms': ('dnsStart', 'dnsEnd'),
+    'connect_including_tls_ms': ('connectStart', 'connectEnd'),
+    'tls_ms': ('sslStart', 'sslEnd'),
+    'send_to_first_headers_ms': ('sendEnd', 'receiveHeadersStart'),
+}
+
+
+def _document_response_timing(response):
+    """Keep only measured CDP durations in milliseconds. Missing and reused phases stay absent."""
+    timing = response.get('timing')
+    if type(timing) is not dict:
+        return None
+    result = {}
+    for label, (start_key, end_key) in _DOCUMENT_TIMING_INTERVALS.items():
+        start, end = timing.get(start_key), timing.get(end_key)
+        if (type(start) in (int, float) and type(end) in (int, float)
+                and 0 <= start <= end <= 3600000):
+            result[label] = round(end - start, 3)
+    return result or None
+
+
 class ArrivalTrace:
     MAX_REQUESTS = 256
     MAX_DOCUMENTS = 16
@@ -249,10 +272,33 @@ class ArrivalTrace:
         self.point('commit' if mode == 'native_goto' else 'content_applied')
 
     def attempt_error(self, error):
+        """Snapshot what CDP observed before recovery and page cleanup can emit more events."""
         if self.data['attempts'] and self.data['attempts'][-1]['id'] == self.attempt:
-            self.data['attempts'][-1]['error'] = dict(at=self.elapsed(), error_type=type(error).__name__,
-                                                       reason=_reason(str(error)[:4096]))
+            attempt = self.data['attempts'][-1]
+            observed_at = self.elapsed()
+            attempt['error'] = dict(at=observed_at, error_type=type(error).__name__,
+                                    reason=_reason(str(error)[:4096]))
+            if attempt['mode'] == 'native_goto':
+                attempt['document_at_error'] = self._document_at_error(observed_at)
         self.point('attempt_error')
+
+    def _document_at_error(self, observed_at):
+        """Describe only the latest main document of this attempt, without inferring a wire phase."""
+        for document in reversed(self.data['documents']):
+            if document['attempt'] == self.attempt and document['delivery_mode'] == 'native_goto':
+                if document['generation'] != self.generation:
+                    break
+                reason = document.get('failure_reason')
+                return dict(
+                    state=document['completion'],
+                    generation=document['generation'],
+                    status=document['status'],
+                    response_observed=document['response_at'] is not None,
+                    request_event_age_seconds=round(max(0, observed_at - document['started_at']), 6),
+                    failure_code=reason if reason in _OWNED_REASONS else None,
+                    response_timing_ms=document.get('response_timing_ms'),
+                )
+        return dict(state='document_not_observed', capture=self.data['capture'])
 
     def request(self, params):
         """Track request generations and privately mark an exact, fresh goto document."""
@@ -271,6 +317,8 @@ class ArrivalTrace:
         if previous and type(redirect) is dict:
             previous.update(response_at=self.elapsed(), status=redirect.get('status') if type(redirect.get('status')) is int else None,
                             completion='redirect', completed_at=self.elapsed(), encoded_bytes=_number(redirect.get('encodedDataLength')))
+            if previous['main']:
+                previous['response_timing_ms'] = _document_response_timing(redirect)
         main = kind == 'Document' and params.get('frameId') == self.main_frame
         record = dict(attempt=self.attempt, started_at=self.elapsed(), response_at=None, completed_at=None,
                       completion='pending', encoded_bytes=None, status=None, kind=kind,
@@ -301,6 +349,7 @@ class ArrivalTrace:
         group['started'] += 1
 
     def response(self, params):
+        """Keep main document response timings separate from native recovery evidence."""
         record = self.requests.get(params.get('requestId'))
         if record is None:
             return
@@ -311,6 +360,7 @@ class ArrivalTrace:
             native.update(url=response.get('url'),status=response.get('status'))
         if record['main']:
             record['response_url'] = safe_url(response.get('url'))
+            record['response_timing_ms'] = _document_response_timing(response)
 
     def native_frame_response(self,frame):
         """Private actual response binding, distinct from sanitized passive diagnostics."""

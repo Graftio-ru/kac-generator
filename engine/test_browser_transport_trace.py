@@ -34,10 +34,15 @@ class ArrivalTraceTests(unittest.TestCase):
         self.assertNotIn('SECRET', json.dumps(trace.data))
 
     def test_redirect_links_generations_and_real_completion(self):
+        """Associate each response timing with its own redirect hop."""
         trace = self.trace()
         self.request(trace)
-        self.request(trace, redirectResponse={'status': 302, 'encodedDataLength': 120})
-        trace.response(dict(requestId='doc', response={'status': 200, 'url': 'https://supplier.example/final'}))
+        self.request(trace, redirectResponse={'status': 302, 'encodedDataLength': 120,
+            'timing': {'sendEnd': 40, 'receiveHeadersStart': 65}})
+        trace.response(dict(requestId='doc', response={'status': 200, 'url': 'https://supplier.example/final',
+            'timing': {'dnsStart': -1, 'dnsEnd': -1, 'connectStart': 0, 'connectEnd': 20,
+                       'sslStart': 5, 'sslEnd': 20, 'sendEnd': 22, 'receiveHeadersStart': 52,
+                       'headers': {'cookie': 'SECRET'}, 'requestTime': 1700000000}}))
         trace.finished(dict(requestId='doc', encodedDataLength=300))
         first, second = trace.data['documents']
         self.assertEqual('redirect', first['completion'])
@@ -45,6 +50,63 @@ class ArrivalTraceTests(unittest.TestCase):
         self.assertEqual(2, second['generation'])
         self.assertEqual(300, second['encoded_bytes'])
         self.assertEqual('finished', second['completion'])
+        self.assertEqual({'send_to_first_headers_ms': 25}, first['response_timing_ms'])
+        self.assertEqual({'connect_including_tls_ms': 20, 'tls_ms': 15, 'send_to_first_headers_ms': 30},
+                         second['response_timing_ms'])
+        self.assertNotIn('SECRET', json.dumps(trace.data))
+
+    def test_timeout_keeps_pre_cleanup_evidence_in_retained_file(self):
+        """An aborted cleanup and a subresource response cannot fill a missing navigation phase."""
+        trace = self.trace()
+        self.request(trace)
+        self.request(trace, 'script', kind='Script')
+        trace.response(dict(requestId='script', response={'status': 200,
+            'timing': {'sendEnd': 1, 'receiveHeadersStart': 2}}))
+        error = TimeoutError('timeout SECRET')
+        trace.attempt_error(error)
+        trace.point('page_close_start')
+        trace.failed(dict(requestId='doc', type='Document', errorText='net::ERR_ABORTED'))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            trace.finalize(path, error)
+            raw = (path / error._kac_browser_transport_trace['ref']).read_text()
+        retained = json.loads(raw)
+        failure = retained['attempts'][0]['document_at_error']
+        self.assertEqual('pending', failure['state'])
+        self.assertFalse(failure['response_observed'])
+        self.assertIsNone(failure['response_timing_ms'])
+        self.assertIsNone(failure['failure_code'])
+        self.assertGreaterEqual(failure['request_event_age_seconds'], 0)
+        self.assertTrue(retained['documents'][0]['during_cleanup'])
+        self.assertNotIn('SECRET', raw)
+
+    def test_no_document_and_explicit_transport_failure_are_distinct(self):
+        """Retain a safe Chromium DNS failure when observed, and no inferred phase otherwise."""
+        trace = self.trace()
+        trace.attempt_error(TimeoutError())
+        self.assertEqual({'state': 'document_not_observed', 'capture': 'unavailable'},
+                         trace.data['attempts'][0]['document_at_error'])
+        trace.begin_attempt()
+        self.request(trace)
+        trace.failed(dict(requestId='doc', type='Document', errorText='net::ERR_NAME_NOT_RESOLVED'))
+        trace.attempt_error(TimeoutError())
+        self.assertEqual('ERR_NAME_NOT_RESOLVED',
+                         trace.data['attempts'][1]['document_at_error']['failure_code'])
+
+    def test_invalid_timing_cannot_pollute_trace(self):
+        """Ignore nonnumeric, nonfinite, reversed and out-of-range timing intervals."""
+        trace = self.trace()
+        self.request(trace)
+        trace.response(dict(requestId='doc', response={'status': 200,
+            'timing': {'dnsStart': 10, 'dnsEnd': 9, 'connectStart': True, 'connectEnd': 5,
+                       'sslStart': 0, 'sslEnd': float('nan'), 'sendEnd': 7,
+                       'receiveHeadersStart': 9999999}}))
+        trace.attempt_error(TimeoutError())
+        failure = trace.data['attempts'][0]['document_at_error']
+        self.assertTrue(failure['response_observed'])
+        self.assertEqual(200, failure['status'])
+        self.assertIsNone(failure['response_timing_ms'])
+        json.dumps(trace.data, allow_nan=False)
 
     def test_subframe_and_failed_dependency_never_become_main_document(self):
         trace = self.trace()
