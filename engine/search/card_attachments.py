@@ -66,7 +66,7 @@ def reusable_photo(offer):
     except (OSError,ValueError,TypeError):return False
 
 
-def capture_current(browser, position, url, *, extract=True, neutral_sink=None, http_preflight=False, photos=True, financial_outcome=None, on_retained=None, source_price=None, on_source_review=None):
+def capture_current(browser, position, url, *, extract=True, neutral_sink=None, http_preflight=False, photos=True, financial_outcome=None, on_retained=None, source_price=None, conditional_price=None, on_source_review=None):
     """Capture with existing transport/authority, then separately apply native quote rules.
 
     An active fact scope observes retained HTTP input before expected-product
@@ -75,6 +75,8 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
     The internal on_retained hook links the exact snapshot before price work.
     The ordinary catalogue producer can supply verified source price and review hooks.
     A source-bound conditional amount goes back for review without model or quote.
+    Explicit captures can supply a conditional-only callback after the owned link
+    without enabling the ordinary firm-price fallback or contradiction handling.
     A proved article contradiction after retention stops before model or publication.
     """
     from . import agent
@@ -163,7 +165,16 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
         row=from_facts(snapshot.facts())
         raw_rejections=[]
         data=agent._deterministic_card_data(snapshot) if financial_outcome is None else agent._deterministic_card_data(snapshot,financial_outcome=raw_rejections.append)
-        owned_amount = source_price(snapshot) if data is None and extract and source_price is not None else None
+        owned_amount = None
+        if data is None and extract:
+            if source_price is not None:
+                owned_amount = source_price(snapshot)
+            elif conditional_price is not None and on_source_review is not None:
+                conditional = conditional_price(snapshot)
+                if conditional is not None:
+                    bounded_timeout(1)
+                    on_source_review(conditional.diagnostic())
+                    return snapshot,None
         if isinstance(owned_amount, ConditionalBasePrice):
             if on_source_review is not None:
                 bounded_timeout(1)
@@ -264,14 +275,14 @@ def _ready_source_price_fields(agent, snapshot, amount):
     return None
 
 
-def collect_current(browser, position, url, *, extract=True, neutral_sink=None, http_preflight=False, on_retained=None, source_price=None, on_source_review=None):
+def collect_current(browser, position, url, *, extract=True, neutral_sink=None, http_preflight=False, on_retained=None, source_price=None, conditional_price=None, on_source_review=None):
     """Collect source facts without photographs, preserving them independently of quote admission.
 
     The ordinary capture/extraction/catalogue path remains the quote authority.
     Additive fact-journal references are emitted even if matching later refuses
     the item. Facts are neither a normalized price nor a catalogue-head update.
     Context and diagnostics are settled on cancellation/error without retry.
-    Forward internal hooks for capture provenance and optional source-price review.
+    Forward capture provenance, ordinary source-price hooks or conditional-only review.
     """
     from . import agent
     from .observed_fact_capture import fact_capture_scope, observe_rendered
@@ -285,8 +296,11 @@ def collect_current(browser, position, url, *, extract=True, neutral_sink=None, 
 
     with fact_capture_scope(agent.CACHE_DIR, position.type_mark) as facts:
         try:
-            options = ({'source_price': source_price, 'on_source_review': on_source_review}
-                       if source_price is not None else {})
+            options = {}
+            if source_price is not None:
+                options.update(source_price=source_price,on_source_review=on_source_review)
+            elif conditional_price is not None:
+                options.update(conditional_price=conditional_price,on_source_review=on_source_review)
             snapshot, offer = capture_current(
                 browser, position, url, extract=extract, neutral_sink=sink,
                 http_preflight=http_preflight, photos=False, on_retained=on_retained,

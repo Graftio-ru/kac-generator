@@ -508,6 +508,18 @@ def _native_review_or_firm_price(position, snapshot, *, image_store):
     return _conditional_snapshot_price(position,facts) or _owned_firm_card_price(facts,image_store)
 
 
+def _explicit_conditional_price(store, identity, observation_id, position, snapshot, *, image_store):
+    """Recheck the spent action and durable owned link, then return conditional evidence only."""
+    from .known_capture_intent import require_owned_observation_link
+
+    require_owned_observation_link(store,identity.key,observation_id)
+    try:
+        facts = _validated_snapshot_facts(position,snapshot,image_store)
+    except (CataloguePublicationError,OSError,KeyError,TypeError,ValueError):
+        return None
+    return _conditional_snapshot_price(position,facts)
+
+
 def publish_snapshot(
     store: CatalogueStore, identity: ProductIdentity, position: SpecPosition,
     snapshot: CardSnapshot, *, image_store: CatalogueImageStore,
@@ -617,9 +629,10 @@ def capture_and_publish(store,identity,position,url,*,browser,image_store,captur
         return _capture_and_publish_owned(store,identity,position,url,browser=browser,image_store=image_store,capture=capture,acquisition=acquisition,supplier_host=supplier_host,observation_id=observation_id,photo_only=photo_only)
 
 def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store,capture=None,acquisition=None,supplier_host=None,observation_id=None,photo_only=False):
-    """Keep ordinary source-only handling and explicit refusals inside acquisition."""
+    """Apply ordinary source policy or conditional-only review under a spent explicit action."""
     from . import agent
     from .card_attachments import OwnedArticleConflict, capture_current
+    from .known_capture_intent import active_intent
     records=[]
     if type(photo_only) is not bool:raise ValueError('Explicit photo publication mode required')
     native_source_price = _NATIVE_SOURCE_PRICE.get()
@@ -679,11 +692,14 @@ def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store
                             'out_of_stock','minimum_price','minimum_order'}
             if not any(d.get('code') in contradictions for d in diagnostics):return None
     else:
+        from functools import partial
         options = {}
         if native_source_price:
-            from functools import partial
             options.update(source_price=partial(_native_review_or_firm_price, position, image_store=image_store),
                            on_source_review=source_review.append)
+        elif capture is not None and acquisition is not None and active_intent() is not None:
+            options.update(conditional_price=partial(_explicit_conditional_price,store,identity,
+                observation_id,position,image_store=image_store),on_source_review=source_review.append)
         try:
             snapshot,offer=(capture or capture_current)(browser,position,url,neutral_sink=records.append,**options)
         except OwnedArticleConflict:

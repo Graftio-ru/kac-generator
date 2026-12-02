@@ -1,6 +1,6 @@
 """Prove the native review-only path for an owned conditional base amount."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
@@ -31,7 +31,8 @@ class ConditionalBaseReviewTests(unittest.TestCase):
     def setUp(self):
         """Own an isolated catalogue, source cache, and synthetic approved supplier."""
         self.stack = self.enterContext(ExitStack())
-        self.root = Path(self.stack.enter_context(TemporaryDirectory()))
+        self.root = Path(self.stack.enter_context(TemporaryDirectory()))/'cache'
+        self.root.mkdir()
         for module in (config, agent, http_card):
             self.stack.enter_context(patch.object(module, 'CACHE_DIR', self.root))
         suppliers = self.root/'suppliers.md'
@@ -104,13 +105,6 @@ class ConditionalBaseReviewTests(unittest.TestCase):
 
     def test_native_reports_show_raw_amount_without_financial_fields(self):
         """Read both cold native artifacts and verify source, raw amount, condition and exclusion."""
-        from openpyxl import load_workbook
-        from . import app
-        from .runner_control import RunnerControl
-        from .runner_executor import NativeResearchRunner, DirectControl
-        from .runner_protocol import digest
-        from .search.acquisition_source_intent import components
-
         capture = self.snapshot()
         self.assertIsNone(agent._deterministic_card_data(capture))
         observed = self.publish(capture)
@@ -132,6 +126,17 @@ class ConditionalBaseReviewTests(unittest.TestCase):
                 with self.subTest(alteration=alteration):
                     self.assertFalse(_reportable_offer(offer.model_copy(update=alteration),self.position))
         self.assertTrue(self.store.finish_acquisition(self.admission))
+        self.assert_native_reports(observed.observed_at)
+
+    def assert_native_reports(self, observed_at):
+        """Use a separate ordinary catalogue-read command to verify both registered reports."""
+        from openpyxl import load_workbook
+        from . import app
+        from .runner_control import RunnerControl
+        from .runner_executor import NativeResearchRunner, DirectControl
+        from .runner_protocol import digest
+        from .search.acquisition_source_intent import components
+
         seal = digest(components(Path(__file__).parent))
         control_root = self.root/'control'
         control = RunnerControl(control_root,seal,lease_seconds=1800)
@@ -168,12 +173,138 @@ class ConditionalBaseReviewTests(unittest.TestCase):
             self.assertEqual(sheet['H2'].value,'Не подтверждена')
             self.assertEqual(sheet['Q2'].value,'Нет')
             self.assertIn(self.url,[cell.value for cell in sheet[2]])
-            self.assertIn(datetime.fromtimestamp(observed.observed_at, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC'),
+            self.assertIn(datetime.fromtimestamp(observed_at, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC'),
                           [cell.value for cell in sheet[2]])
             reasons = [cell.value for cell in workbook['Позиции × сайты']['L'][1:]]
             self.assertEqual(sum(reason.count(self.terms) for reason in reasons if reason),1)
         finally:
             workbook.close()
+
+    def run_known_capture(self, *, extract=True, explicit=True, matching_parent=True, extra=''):
+        """Drive an actual sealed runner command over one isolated historic pending target."""
+        from . import app, known_card_runner
+        from .runner_control import RunnerControl
+        from .runner_executor import DirectControl, NativeResearchRunner
+        from .runner_protocol import digest
+        from .search.acquisition_source_intent import components
+        from .search.known_capture_intent import issue_authority
+
+        binding = dict(product_id=self.identity.key,host=self.host,url=self.url)
+        parent = uuid4().hex
+        admitted = self.store.card_operation(**binding,operation_id=parent,acquisition=self.admission,
+            evidence={'job_id':'test','generation':self.admission.generation})
+        self.assertTrue(admitted['allowed'])
+        self.assertTrue(self.store.finish_acquisition(self.admission))
+        snapshot = self.snapshot(extra=extra)
+        self.assertIsNone(agent._deterministic_card_data(snapshot))
+        seal = digest(components(Path(__file__).parent))
+        root = self.root/'known-control'
+        control = RunnerControl(root,seal,lease_seconds=1800)
+        with control.lifecycle_fence('de4fbff1-83ab-449b-8b35-b3dbcc3816db','start','test-start') as grant:
+            grant.publish_intent('test-conditional-known')
+            control.reconcile_lifecycle(grant,'running')
+        actor = 'server-basic:fixture'
+        targets = [{'index':0,'url':self.url}]
+        payload = dict(positions=[self.request.model_dump(mode='json')],targets=targets,extract=extract)
+        new_operation = None
+        if explicit:
+            payload['authorization'] = issue_authority([self.request],targets,
+                [{'index':0,'operation_ids':[parent] if matching_parent else []}],
+                actor=actor,source_seal=seal,reason='Isolated explicit conditional source test')
+            new_operation = payload['authorization']['captures'][0]['new_operation_id']
+        envelope = dict(version=1,kind='known_cards_new_capture' if explicit else 'known_cards',payload=payload)
+        job = control.enqueue(envelope,'conditional_known_fixture_123456789',actor,work_seconds=900)
+        claim = control.claim('fixture-runner',seal)
+
+        @contextmanager
+        def browser():
+            """Provide the configured synthetic browser boundary without network or processes."""
+            yield object()
+
+        def reject_model(_snapshots):
+            """Observe a legacy capped fallback without invoking any model provider."""
+            from .search.catalogue_producer import _NATIVE_SOURCE_PRICE
+            self.assertFalse(_NATIVE_SOURCE_PRICE.get())
+            raise card_batch.CardBatchSchemaInvalid('cards')
+
+        with (patch.object(app,'_catalogue_store',return_value=self.store),
+              patch.object(app,'RESEARCH_JOB_DIR',self.root/'known-native'),
+              patch.object(app,'CACHE_DIR',self.root),
+              patch.object(app,'_browser_factory',browser),
+              patch.object(known_card_runner,'selected',return_value={'host':self.host,'method':'browser'}),
+              patch.object(agent,'_capture_card',return_value=snapshot) as capture,
+              patch.object(card_batch,'extract_batch',side_effect=reject_model) as model):
+            try:
+                NativeResearchRunner(self.root/'known-runner',DirectControl(control),app,
+                                     heartbeat_seconds=10000).execute(claim,seal)
+            finally:
+                app._research_store().close()
+        result = RunnerControl(root,seal).public(job)
+        self.assertEqual(result['downloads'],[])
+        product = self.store.lookup(self.identity)
+        attempts = [item['card_operation'] for item in product['refresh_attempts'] if item.get('card_operation')]
+        states = {item['operation_id']:item['state'] for item in attempts}
+        self.assertEqual(states[parent],'pending')
+        return result, snapshot, new_operation, states, capture.call_count, model.call_count
+
+    def test_explicit_extract_records_new_conditional_observation_without_replaying_parent(self):
+        """The verified exact-card action stores review-only cash after its own durable input link."""
+        result, snapshot, operation, states, captures, models = self.run_known_capture()
+        self.assertEqual((captures,models),(1,0))
+        self.assertEqual(states[operation],'resolved')
+        self.assertEqual(len(states),2)
+        self.assertEqual(result['dispatch_state'],'done')
+        target = result['rows'][0]['known_card_result']
+        self.assertEqual((target['status'],target['observation_id'],target['quote_qualified']),
+                         ('observed',operation,False))
+        self.assertTrue(result['report_unavailable'])
+        journal = self.store.lookup(self.identity)['refresh_attempts']
+        references = [item['card_operation']['evidence']['captured_input'] for item in journal
+                      if item.get('card_operation',{}).get('operation_id')==operation
+                      and item['card_operation']['evidence'].get('captured_input')]
+        self.assertTrue(references)
+        for reference in references:
+            self.assertEqual(reference['snapshot_sha256'],snapshot.sha256)
+            self.assertEqual(reference['record_sha256'],sha256((self.root/reference['ref']).read_bytes()).hexdigest())
+        spent, = (self.root.parent/'known_capture_spends').glob('*.spent')
+        self.assertTrue(spent.name.endswith(f'-{operation}.spent'))
+        coverage = self.store.read_coverage(self.identity.key,self.host)
+        self.assertEqual(coverage['diagnostics'][-1]['code'],'conditional_base_price')
+        safe = self.store.resolve_observation(self.identity.key,operation)['observation']
+        self.assertEqual((safe['raw_amount'],safe['sale_unit'],safe['state']),(470.25,'unknown','review'))
+        self.assertEqual(safe['observed_at'],snapshot.facts()['captured_at'])
+        self.assert_native_reports(safe['observed_at'])
+
+    def test_ambiguous_explicit_extract_preserves_legacy_capped_model_path(self):
+        """Without a single proven amount the existing model seam and unresolved state remain."""
+        result, _, operation, states, captures, models = self.run_known_capture(extra='<td>123,45 ₽</td>')
+        self.assertEqual((captures,models),(1,1))
+        self.assertEqual(states[operation],'pending')
+        self.assertEqual(result['dispatch_state'],'error')
+        self.assertEqual(self.store.lookup(self.identity)['heads'],[])
+
+    def test_explicit_extract_false_preserves_existing_neutral_publication(self):
+        """The no-extraction path retains its existing neutral result without the new diagnostic."""
+        result, _, operation, states, captures, models = self.run_known_capture(extract=False)
+        self.assertEqual((captures,models),(1,0))
+        self.assertEqual(states[operation],'resolved')
+        self.assertEqual(result['dispatch_state'],'done')
+        coverage = self.store.read_coverage(self.identity.key,self.host)
+        self.assertNotIn('conditional_base_price',[item['code'] for item in coverage.get('diagnostics',[])])
+
+    def test_explicit_parent_mismatch_prevents_new_operation_and_any_capture(self):
+        """An incorrect parent set cannot reach retained-input, conditional or model processing."""
+        result, _, operation, states, captures, models = self.run_known_capture(matching_parent=False)
+        self.assertEqual((captures,models),(0,0))
+        self.assertNotIn(operation,states)
+        self.assertFalse(result['rows'][0]['known_card_result']['quote_qualified'])
+
+    def test_ordinary_known_card_cannot_repeat_the_historical_pending_operation(self):
+        """The legacy exact-card path cannot acquire explicit-new capture authority."""
+        result, _, _, states, captures, models = self.run_known_capture(explicit=False)
+        self.assertEqual((captures,models),(0,0))
+        self.assertEqual(len(states),1)
+        self.assertEqual(result['rows'][0]['known_card_result']['reason_code'],'card_pending_unknown')
 
     def test_ambiguous_monetary_roles_and_wrong_article_do_not_grant_raw_authority(self):
         """Reject suffixes, other currencies, tiers, a second price and missing own terms."""
