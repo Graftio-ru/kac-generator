@@ -491,15 +491,16 @@ class Browser:
     @contextmanager
     def page(self, url: str) -> Iterator:
         """Yield a supplier page or attach a scoped goto failure after successful cleanup."""
-        from playwright.sync_api import Error as PlaywrightError
-        from .search.failure_policy import FailureContext
+        from playwright.sync_api import Error as PlaywrightError, TimeoutError as NavigationTimeout
+        from .search.failure_policy import FailureContext, note_navigation_timeout_document, supplier_timeout_active
 
         from . import supplier_methods as methods
         grant=methods.selected(url)
         started = time.monotonic()
         ready = False
         page_timeout = max(1, int(bounded_timeout(20, minimum=3) * 1000))
-        trace = ArrivalTrace(url, started)
+        watch_navigation_timeout = supplier_timeout_active()
+        trace = ArrivalTrace(url, started, watch_navigation_timeout=watch_navigation_timeout)
         trace.point('acquisition_start')
         try:
             context = self._context_for_url(url)
@@ -576,6 +577,8 @@ class Browser:
                 methods.response(grant,response_status)
             except PlaywrightError as error:
                 trace.attempt_error(error)
+                if watch_navigation_timeout and error is failed_goto and isinstance(error, NavigationTimeout):
+                    note_navigation_timeout_document(error, trace.navigation_timeout_document(url))
                 _supplier_failure(error, url, 'supplier_navigation')
                 recovered_native=_recover_native_document(page,trace,url)
                 if getattr(page,'_kac_context_cleanup_required',False) is True:raise

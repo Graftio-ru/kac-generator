@@ -2,7 +2,8 @@ from __future__ import annotations
 """Source-bound failures and passive, finite shared-route corroboration."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Literal
 import re
 import time
 
@@ -147,6 +148,7 @@ class ResearchInternalFailure(ResearchControlError):
 
 
 SUPPLIER_TIMEOUT_REASON = 'supplier_card_network_timeout'
+NAVIGATION_REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 # Upper bound for an individual measured call, including dispatch delay.
 _MAX_SUPPLIER_TIMEOUT_SECONDS = 120
 _SUPPLIER_TIMEOUT_STAGES = {
@@ -171,12 +173,30 @@ class SupplierTimeoutBinding:
 
 
 @dataclass(frozen=True)
+class NavigationTimeoutDocument:
+    """Version-one observations from the failed goto before recovery or cleanup."""
+
+    request: Literal['observed', 'not_observed', 'unknown'] = 'unknown'
+    response: Literal['observed', 'not_observed', 'unknown'] = 'unknown'
+    status: int | None = None
+
+    def payload(self) -> dict:
+        """Serialize only observations, with commit unconfirmed on the reliable timeout path."""
+        result = dict(version=1, request=self.request, response=self.response,
+                      commit='unknown' if self.request == 'unknown' else 'unconfirmed')
+        if self.status is not None:
+            result['http_status'] = self.status
+        return result
+
+
+@dataclass(frozen=True)
 class SupplierTimeoutEvidence:
     """One typed failure at the real transport boundary, prior to cleanup."""
 
     binding: SupplierTimeoutBinding
     timeout_class: str
     elapsed_seconds: float | None
+    document: NavigationTimeoutDocument | None = None
 
 
 _supplier_timeout_binding: ContextVar[SupplierTimeoutBinding | None] = ContextVar(
@@ -250,6 +270,14 @@ def note_supplier_timeout(error: Exception, url: str, source: str, *, wire_url: 
     error._kac_supplier_timeout = SupplierTimeoutEvidence(binding, timeout_class, duration)
 
 
+def note_navigation_timeout_document(error: Exception, document: NavigationTimeoutDocument) -> None:
+    """Attach the pre-cleanup document snapshot only to the same measured canary timeout."""
+    evidence = getattr(error, '_kac_supplier_timeout', None)
+    if (type(evidence) is SupplierTimeoutEvidence and evidence.binding is _supplier_timeout_binding.get()
+            and evidence.timeout_class == 'NavigationTimeout' and evidence.document is None):
+        error._kac_supplier_timeout = replace(evidence, document=document)
+
+
 def supplier_timeout_payload(error: Exception, binding: SupplierTimeoutBinding | None) -> dict | None:
     """Project private details only from the accepted final failed transport of this capture."""
     if binding is None:
@@ -268,13 +296,15 @@ def supplier_timeout_payload(error: Exception, binding: SupplierTimeoutBinding |
                   stage=stage, timeout_class=evidence.timeout_class)
     if evidence.elapsed_seconds is not None:
         result['elapsed_seconds'] = evidence.elapsed_seconds
+    if evidence.document is not None:
+        result['document'] = evidence.document.payload()
     return result
 
 
 def validate_supplier_timeout_payload(value, event, *, outcome: str, reason: str) -> None:
     """Validate the optional detail against its exact settled native journal event."""
     required = {'job_id', 'operation_id', 'stage', 'timeout_class'}
-    if (type(value) is not dict or not required <= value.keys() <= required | {'elapsed_seconds'}
+    if (type(value) is not dict or not required <= value.keys() <= required | {'elapsed_seconds', 'document'}
             or event is None or event['state'] != 'settled'
             or outcome != 'network_error' or reason != SUPPLIER_TIMEOUT_REASON
             or type(value['job_id']) is not str or re.fullmatch(r'[a-f0-9]{12}', value['job_id']) is None
@@ -286,6 +316,29 @@ def validate_supplier_timeout_payload(value, event, *, outcome: str, reason: str
     if 'elapsed_seconds' in value and (
             value['stage'] == 'http_allocation' or not _valid_supplier_elapsed(value['elapsed_seconds'])):
         raise ValueError('Invalid recorded supplier timeout duration')
+    if 'document' in value:
+        if value['stage'] != 'browser_navigation':
+            raise ValueError('Document observations require a browser timeout')
+        validate_navigation_timeout_document(value['document'])
+
+
+def validate_navigation_timeout_document(value) -> None:
+    """Accept only versioned, coherent observations from the main document of a failed goto."""
+    required = {'version', 'request', 'response', 'commit'}
+    if (type(value) is not dict or not required <= value.keys() <= required | {'http_status'}
+            or type(value['version']) is not int or value['version'] != 1
+            or any(type(value[name]) is not str for name in ('request', 'response', 'commit'))
+            or (value['request'], value['response'], value['commit']) not in {
+                ('unknown', 'unknown', 'unknown'),
+                ('not_observed', 'not_observed', 'unconfirmed'),
+                ('observed', 'not_observed', 'unconfirmed'),
+                ('observed', 'observed', 'unconfirmed'),
+            }):
+        raise ValueError('Invalid navigation timeout document')
+    if 'http_status' in value and (
+            value['response'] != 'observed' or type(value['http_status']) is not int
+            or not 100 <= value['http_status'] <= 599 or value['http_status'] in NAVIGATION_REDIRECT_STATUS):
+        raise ValueError('Invalid navigation timeout document status')
 
 
 @dataclass(frozen=True)

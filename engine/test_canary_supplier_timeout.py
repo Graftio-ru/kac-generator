@@ -45,7 +45,7 @@ class CanarySupplierTimeoutTests(PriceRefreshTests):
         self.assertEqual(self.cold_runner(job), 'acknowledged')
         return before, result, self.cold_catalogue()
 
-    def assert_timeout(self, before, result, after, *, stage, timeout_class, elapsed=None):
+    def assert_timeout(self, before, result, after, *, stage, timeout_class, elapsed=None, document=None):
         """Join safe operation facts to the exact settled record, leaving the price intact."""
         self.assertEqual(result['dispatch_state'], 'done')
         self.assertNotIn('model_failure', result)
@@ -64,6 +64,8 @@ class CanarySupplierTimeoutTests(PriceRefreshTests):
                         stage=stage, timeout_class=timeout_class)
         if elapsed is not None:
             expected['elapsed_seconds'] = elapsed
+        if document is not None:
+            expected['document'] = document
         self.assertEqual(card['supplier_timeout'], expected)
         self.assertEqual(attempt['supplier_timeout'], expected)
         self.assertNotIn('PRIVATE', json.dumps(card))
@@ -167,7 +169,8 @@ class CanarySupplierTimeoutTests(PriceRefreshTests):
 
         before, result, after = self.dispatch(capture)
         self.assert_timeout(before, result, after, stage='browser_navigation',
-                            timeout_class='NavigationTimeout', elapsed=4.0)
+                            timeout_class='NavigationTimeout', elapsed=4.0,
+                            document=dict(version=1, request='unknown', response='unknown', commit='unknown'))
 
     def test_other_same_host_request_has_no_timing_claim(self):
         """A valid host alone does not bind a different request to the recorded card."""
@@ -279,7 +282,8 @@ class CanarySupplierTimeoutTests(PriceRefreshTests):
         before, result, after = self.dispatch(capture)
         self.assertEqual(operations, ['http', 'navigation'])
         self.assert_timeout(before, result, after, stage='browser_navigation',
-                            timeout_class='NavigationTimeout', elapsed=3.75)
+                            timeout_class='NavigationTimeout', elapsed=3.75,
+                            document=dict(version=1, request='unknown', response='unknown', commit='unknown'))
 
     def test_parent_cancel_takes_priority_over_http_allocation(self):
         """A simultaneous cancellation propagates its own control outcome from the adapter."""

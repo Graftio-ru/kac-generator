@@ -9,7 +9,12 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 import uuid
 
-from .search.failure_policy import ResearchControlError, STRUCTURAL_CARD_FAILURE_CODES
+from .search.failure_policy import (
+    NAVIGATION_REDIRECT_STATUS,
+    STRUCTURAL_CARD_FAILURE_CODES,
+    NavigationTimeoutDocument,
+    ResearchControlError,
+)
 
 _DIAGNOSTICS = ContextVar('browser_trace_diagnostics', default=None)
 
@@ -171,7 +176,7 @@ class ArrivalTrace:
     MAX_POINTS = 64
     MAX_FAILURES = 12
 
-    def __init__(self, requested_url, started=None):
+    def __init__(self, requested_url, started=None, *, watch_navigation_timeout=False):
         """Initialize bounded diagnostics and private correlation for one owned page."""
         self.started = time.monotonic() if started is None else started
         self.sink = _DIAGNOSTICS.get()
@@ -181,6 +186,9 @@ class ArrivalTrace:
         self.native_requests = {}
         self._requested_digest = _wire_url_digest(requested_url)
         self.native_goto_active = False
+        self._watch_navigation_timeout = watch_navigation_timeout
+        self._navigation_capture_ambiguous = False
+        self._navigation_response_bound = None
         self.attempt = 0
         self.generation = 0
         self.data = dict(version=1, role='browser_transport_trace', requested_url=safe_url(requested_url),
@@ -300,11 +308,65 @@ class ArrivalTrace:
                 )
         return dict(state='document_not_observed', capture=self.data['capture'])
 
+    def navigation_timeout_document(self, requested_url) -> NavigationTimeoutDocument:
+        """Project the existing error snapshot, requiring one exact pre-cleanup document."""
+        unknown = NavigationTimeoutDocument()
+        if (not self._watch_navigation_timeout or self.data['capture'] != 'cdp_network'
+                or not self.main_frame or self.data['dropped']
+                or self.data['errors'] or self._navigation_capture_ambiguous
+                or 'cleanup_started_at' in self.data or self.attempt != 1
+                or not self._requested_digest or self._requested_digest != _wire_url_digest(requested_url)):
+            return unknown
+        attempt = self.data['attempts'][0]
+        if attempt['mode'] != 'native_goto' or attempt['commit'] is not None:
+            return unknown
+        document = attempt.get('document_at_error')
+        if document is None:
+            return unknown
+        if self.generation == 0 and document['state'] == 'document_not_observed':
+            return NavigationTimeoutDocument('not_observed', 'not_observed')
+        if self.generation != 1 or len(self.native_requests) != 1 or document.get('generation') != 1:
+            return unknown
+        native = next(iter(self.native_requests.values()))
+        if (not native['card_request'] or native['failed']
+                or document['state'] not in {'pending', 'finished'}):
+            return unknown
+        if not document['response_observed']:
+            if document['state'] != 'pending':
+                return unknown
+            return NavigationTimeoutDocument('observed', 'not_observed')
+        status = document['status']
+        if not self._navigation_response_bound or status in NAVIGATION_REDIRECT_STATUS:
+            return unknown
+        return NavigationTimeoutDocument('observed', 'observed',
+                                         status if type(status) is int and 100 <= status <= 599 else None)
+
+    def _ambiguous_document_event(self, params, recorded_request=None):
+        """Refuse negative claims for potentially main events with missing or conflicting requests."""
+        frame = params.get('frameId')
+        kind = params.get('type')
+        if (not self._watch_navigation_timeout or not self.native_goto_active
+                or frame not in (self.main_frame, None) or kind not in ('Document', None)):
+            return
+        if recorded_request is not None:
+            if recorded_request['main'] or kind != 'Document':
+                return
+            # A matching subframe Document may omit the frame on its response/failure.
+            if recorded_request['kind'] == 'Document' and frame is None:
+                return
+        self._navigation_capture_ambiguous = True
+
     def request(self, params):
         """Track request generations and privately mark an exact, fresh goto document."""
         rid = params.get('requestId')
         if type(rid) is not str or len(rid) > 128:
+            self._ambiguous_document_event(params)
             return
+        if self._watch_navigation_timeout:
+            if not rid or params.get('frameId') is None or params.get('type') is None:
+                self._ambiguous_document_event(params)
+            if self.native_goto_active and rid in self.native_requests:
+                self._navigation_capture_ambiguous = True
         previous = self.requests.get(rid)
         if previous is None and len(self.requests) >= self.MAX_REQUESTS:
             self.data['dropped'] += 1
@@ -351,12 +413,22 @@ class ArrivalTrace:
     def response(self, params):
         """Keep main document response timings separate from native recovery evidence."""
         record = self.requests.get(params.get('requestId'))
+        self._ambiguous_document_event(params, record)
         if record is None:
             return
         response = params.get('response', {})
         record.update(response_at=self.elapsed(), status=response.get('status') if type(response.get('status')) is int else None)
         native=self.native_requests.get(params.get('requestId'))
         if native is not None:
+            if self._watch_navigation_timeout and self.native_goto_active:
+                self._navigation_response_bound = (
+                    self._navigation_response_bound is None and record['main']
+                    and record.get('generation') == native['generation']
+                    and params.get('type') == 'Document' and params.get('loaderId') == native['loader_id']
+                    and params.get('frameId') in (native['frame_id'], None)
+                    and self._requested_digest is not None
+                    and _wire_url_digest(response.get('url')) == self._requested_digest
+                )
             native.update(url=response.get('url'),status=response.get('status'))
         if record['main']:
             record['response_url'] = safe_url(response.get('url'))
@@ -392,6 +464,7 @@ class ArrivalTrace:
         """Retain the safe CDP code only for an unambiguous terminal Document failure."""
         native = self.native_requests.get(params.get('requestId'))
         record = self.requests.get(params.get('requestId'))
+        self._ambiguous_document_event(params, record)
         if record is None:
             return
         if native is not None:
