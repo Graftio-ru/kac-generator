@@ -164,10 +164,12 @@ def command(value: object) -> dict:
  if value['kind'] == CATALOGUE_PRICE_REFRESH:
   payload = value['payload']
   if payload:
-   if set(payload) not in ({'canary'}, {'canary', 'target'}) or payload['canary'] is not True:
+   if set(payload) not in ({'canary'}, {'canary', 'target'}, {'canary', 'target', 'network_diagnostic'}) or payload['canary'] is not True:
     raise ProtocolError('runner_price_refresh_payload_invalid')
    if 'target' in payload:
     price_refresh_target(payload['target'])
+   if 'network_diagnostic' in payload and payload['network_diagnostic'] is not True:
+    raise ProtocolError('runner_price_refresh_payload_invalid')
  if value['kind'] == 'known_cards':
   known_cards_payload(value['payload'])
  if value['kind'] == 'known_cards_new_capture':

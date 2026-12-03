@@ -324,6 +324,7 @@ class Browser:
         self._stopped_pw = None
         self._cleanup_failed = False
         self._cleanup_completed = False
+        self.network_diagnostic = None
 
     @property
     def shutdown_confirmed(self) -> bool:
@@ -357,9 +358,16 @@ class Browser:
             raise
 
     def _start(self) -> "Browser":
+        """Launch the ordinary configured browser, optionally observing its private canary instance."""
         from playwright.sync_api import sync_playwright
         self._pw = sync_playwright().start()
-        launch_kwargs = {"headless": not self.headed, "args": _LAUNCH_ARGS,
+        diagnostic_args = []
+        if self.network_diagnostic is not None:
+            try:
+                diagnostic_args = self.network_diagnostic.launch_args()
+            except Exception:
+                self.network_diagnostic.incompatible = True
+        launch_kwargs = {"headless": not self.headed, "args": [*_LAUNCH_ARGS, *diagnostic_args],
                          "timeout": _budget_ms(30000)}
         proxy_server = settings.browser_proxy_server.strip()
         if proxy_server:
@@ -383,6 +391,8 @@ class Browser:
             else:
                 kwargs["storage_state"] = str(COOKIE_FILE)
         self._context = self._browser.new_context(**kwargs)
+        if self.network_diagnostic is not None:
+            self.network_diagnostic.context_ready("storage_state" in kwargs)
         self._context_closed = False
         self._context.on('close', self._on_context_close)
         self._context.add_init_script(_STEALTH_JS)  # маскировка автоматизации (меньше капчи)
@@ -464,6 +474,8 @@ class Browser:
             self._profile_lock = None
         self._stopped_pw = self._pw
         self._cleanup_completed = True
+        if self.network_diagnostic is not None:
+            self.network_diagnostic.finish(shutdown_confirmed=self.shutdown_confirmed)
         if failed_profile_cleanup:
             message = "Supplier browser cleanup failed; profile remains locked until engine restart"
             primary = (exc[1] if len(exc) > 1 else None) or cleanup_control
@@ -595,15 +607,23 @@ class Browser:
                 trace.point('transport_admitted')
                 goto_timeout = max(1, int(bounded_timeout(10, minimum=3) * 1000))
                 trace.native_goto_active = True
+                diagnostic = self.network_diagnostic
+                if diagnostic is not None:
+                    diagnostic.begin(url, goto_timeout, compatible=context is self._context)
+                diagnostic_outcome = 'failed'
                 try:
                     with (_measure_supplier_timeout(url, 'supplier_navigation'),
                           observe_recorded_capture_failure('supplier_adapter', url)):
                         response = page.goto(url, wait_until="commit", timeout=goto_timeout)
+                        diagnostic_outcome = "committed"
                 except PlaywrightError as error:
                     failed_goto = error
+                    diagnostic_outcome = "timeout" if isinstance(error, NavigationTimeout) else "failed"
                     raise
                 finally:
                     trace.native_goto_active = False
+                    if diagnostic is not None:
+                        diagnostic.freeze(diagnostic_outcome)
                 response_status=response.status if response else None
                 document_url=str(response.url)if response else ''
                 trace.commit(getattr(response,'url',None),response_status)

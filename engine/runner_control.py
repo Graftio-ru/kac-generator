@@ -46,13 +46,17 @@ class RunnerControl:
   """Enqueue an ordinary command without access to the reserved service actor or kind."""
   return self._enqueue(value,key,actor,work_seconds=work_seconds,service=False)
  def enqueue_price_refresh(self, key: str, *, work_seconds: int, canary: bool = False,
-                           target: PriceRefreshTarget | None = None) -> str:
-  """Queue a private refresh with an optional exact current observation in canary mode."""
+                           target: PriceRefreshTarget | None = None, network_diagnostic: bool = False) -> str:
+  """Queue a private refresh; diagnostics require an explicit pinned one-card canary."""
   if type(canary) is not bool or (target is not None and not canary):
+   raise DispatchError('runner_price_refresh_payload_invalid')
+  if type(network_diagnostic) is not bool or (network_diagnostic and (not canary or target is None)):
    raise DispatchError('runner_price_refresh_payload_invalid')
   payload: dict[str, object] = {'canary': True} if canary else {}
   if target is not None:
    payload['target'] = target
+  if network_diagnostic:
+   payload['network_diagnostic'] = True
   value = {'version': 1, 'kind': CATALOGUE_PRICE_REFRESH, 'payload': payload}
   return self._enqueue(value,key,CATALOGUE_REFRESH_ACTOR,work_seconds=work_seconds,service=True)
  def _enqueue(self,value,key,actor,*,work_seconds,service):
@@ -144,6 +148,9 @@ class RunnerControl:
    r,e=self._approval_recovery(db,job,token)
    return dict(command_id=job,kind=e['kind'],payload_sha256=digest(e['payload']),actor=r['actor'],source_seal=r['source_seal'],input_sha256=r['request_sha'])
  def approval_recovery_complete(self,job,token,snapshot,receipt_sha):
+  """Republish only approval evidence; this lane cannot carry a canary network diagnostic."""
+  if type(snapshot) is dict and ('network_diagnostic' in snapshot or type(snapshot.get('canary')) is dict and 'network_diagnostic' in snapshot['canary']):
+   raise DispatchError('runner_network_diagnostic_terminal_only')
   if type(receipt_sha)is not str or not re.fullmatch('[a-f0-9]{64}',receipt_sha)or type(snapshot)is not dict or snapshot.get('status')!='done':raise DispatchError('runner_receipt_recovery_invalid')
   with self.tx()as db:
    r,e=self._approval_recovery(db,job,token)
@@ -205,6 +212,8 @@ class RunnerControl:
  def checkpoint(self,job,token,fence,sequence,snapshot,*,renew_lease=True):
   """Commit an ordered snapshot; only legacy callers renew ownership from this lane."""
   if type(renew_lease)is not bool:raise DispatchError('runner_checkpoint_mode_invalid')
+  if type(snapshot) is dict and ('network_diagnostic' in snapshot or type(snapshot.get('canary')) is dict and 'network_diagnostic' in snapshot['canary']):
+   raise DispatchError('runner_network_diagnostic_terminal_only')
   raw=canonical(public_snapshot(snapshot,job)).decode()
   with self.tx()as db:
    row=self._owned(db,job,token,fence,compact=True)
@@ -307,11 +316,34 @@ class RunnerControl:
     with temp.open('xb')as handle:handle.write(raw);handle.flush();os.fsync(handle.fileno())
     os.replace(temp,path);fd=os.open(folder,os.O_RDONLY);os.fsync(fd);os.close(fd)
    db.execute('INSERT OR IGNORE INTO artifacts VALUES(?,?,?)',(job,entry['name'],canonical(entry).decode()))
- def _check_price_refresh_target(self, row, snapshot):
+ def _check_price_refresh_target(self, row, snapshot, outcome):
   """Bind the runner's terminal receipt to the private target in the immutable input."""
+  diagnostic = snapshot.get('network_diagnostic')
+  if type(snapshot.get('canary')) is dict and 'network_diagnostic' in snapshot['canary']:
+   raise DispatchError('runner_network_diagnostic_invalid')
+  payload = command(json.loads(row['input']))['payload']
+  if diagnostic is not None:
+   from .browser_network_diagnostic import validate_diagnostic
+   try:
+    validate_diagnostic(diagnostic)
+   except (ValueError, TypeError):
+    raise DispatchError('runner_network_diagnostic_invalid') from None
+   prior = json.loads(row['snapshot']) if row['snapshot'] else {}
+   nomination = prior.get('canary')
+   card = snapshot.get('canary')
+   if (row['actor'] != CATALOGUE_REFRESH_ACTOR or payload.get('network_diagnostic') is not True
+       or diagnostic['job_id'] != row['id'] or type(nomination) is not dict
+       or type(card) is not dict or diagnostic['operation_id'] != nomination.get('operation_id')
+       or card.get('operation_id') != nomination.get('operation_id')
+       or nomination.get('target') != payload.get('target')
+       or outcome not in {'done', 'error', 'cancelled'} or snapshot.get('status') != outcome
+       or card.get('state') != 'settled' or card.get('admitted') is not True):
+    raise DispatchError('runner_network_diagnostic_binding_invalid')
+  elif 'network_diagnostic' in snapshot:
+   raise DispatchError('runner_network_diagnostic_invalid')
   if row['actor'] != CATALOGUE_REFRESH_ACTOR:
    return
-  target = command(json.loads(row['input']))['payload'].get('target')
+  target = payload.get('target')
   if target is None:
    return
   card = snapshot.get('canary')
@@ -327,7 +359,7 @@ class RunnerControl:
   with self.tx()as db:
    row=self._owned(db,job,token,fence)
    if row['state']!='started':raise DispatchError('runner_not_started')
-   self._check_price_refresh_target(row, snap)
+   self._check_price_refresh_target(row, snap, outcome)
    catalogue_report=bool(entries) and snap.get('finalization_reason')==CATALOGUE_ADMISSION_REPORT
    supplier_report=bool(entries) and snap.get('finalization_reason')==SUPPLIER_HOLD_REPORT
    model_reason=model_stop_report_reason(snap) if entries else None

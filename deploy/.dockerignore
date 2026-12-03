@@ -141,3 +141,5 @@
 !public/Поставщики_резерв_Москва.md
 !public/ТСН-2001_электро_автоматика.md
 !public/индексы.md
+!public/engine/browser_network_diagnostic.py
+!public/engine/browser_netlog_summary.py

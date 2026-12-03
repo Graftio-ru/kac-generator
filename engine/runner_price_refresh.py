@@ -188,10 +188,12 @@ class _PriceRefreshLease:
 class _CanaryRun:
     """Bind one CONTROL nomination to the native attempt without exposing supplier data."""
 
-    def __init__(self, lease: _PriceRefreshLease, target: PriceRefreshTarget | None):
+    def __init__(self, lease: _PriceRefreshLease, target: PriceRefreshTarget | None, *, network_diagnostic: bool = False):
         """Track the immutable opt-in target and the one nominated operation for this run."""
         self.lease = lease
         self.target = target.copy() if target is not None else None
+        from .browser_network_diagnostic import NetworkDiagnostic
+        self.network_diagnostic = NetworkDiagnostic() if network_diagnostic else None
         self.target_not_current = False
         self.refresh: RecordedRefresh | None = None
         self.nomination: dict[str, str] = {}
@@ -334,6 +336,8 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
                 canary.target_not_current = True
                 return [], None
         browser = runner.native._browser_factory()
+        if canary is not None and canary.network_diagnostic is not None:
+            browser.network_diagnostic = canary.network_diagnostic
         prices = []
         failure = None
         try:
@@ -365,13 +369,15 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
 
 
 def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: bool,
-                          target: PriceRefreshTarget | None = None) -> dict:
+                          target: PriceRefreshTarget | None = None, network_diagnostic: bool = False) -> dict:
     """Execute the validated private mode under the original fenced dispatch authority."""
+    if type(network_diagnostic) is not bool or (network_diagnostic and (not canary or target is None)):
+        raise PriceRefreshExecutionError("runner_price_refresh_payload_invalid")
     deadline = claim["deadline"]
     if type(deadline) not in (float, int) or not math.isfinite(deadline) or deadline <= runner.clock():
         raise PriceRefreshExecutionError("runner_price_refresh_deadline_invalid")
     lease = _PriceRefreshLease(runner, claim)
-    canary_run = _CanaryRun(lease, target) if canary else None
+    canary_run = _CanaryRun(lease, target, network_diagnostic=network_diagnostic) if canary else None
     job = lease.job
     with sqlite3.connect(runner.path) as db:
         try:
@@ -425,6 +431,11 @@ def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: 
             snapshot["canary"] = receipt
             snapshot["recorded_cards"] = int(receipt["admitted"])
             snapshot["observed_cards"] = int(receipt["outcome"] == "observed")
+        if (canary_run is not None and canary_run.network_diagnostic is not None
+                and receipt is not None and receipt["state"] == "settled" and receipt["admitted"] is True):
+            diagnostic = canary_run.network_diagnostic.result(job, canary_run.nomination['operation_id'])
+            if diagnostic is not None:
+                snapshot['network_diagnostic'] = diagnostic
         if failure is not None and status == "error":
             snapshot["error_code"] = ("runner_price_refresh_canary_budget"
                                       if isinstance(failure, _CanaryBudgetExpired)
