@@ -9,7 +9,7 @@ Cookie сохраняются в файл (data/cache/cookies.json, storage_stat
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from html import escape
 from pathlib import Path
 import json
@@ -139,6 +139,31 @@ def _measure_supplier_timeout(url, source, *, wire_url=None):
         raise
 
 
+@contextmanager
+def _supplier_stream(client, url, wire_url, timeout):
+    """Observe stream entry separately from local interpretation and stream exit."""
+    from .search.failure_policy import observe_recorded_capture_failure
+
+    with ExitStack() as stack:
+        with observe_recorded_capture_failure('supplier_adapter', url, wire_url=wire_url):
+            response = stack.enter_context(client.stream('GET', wire_url, timeout=timeout))
+        yield response
+
+
+def _supplier_raw_chunks(response, url, wire_url):
+    """Observe only raw SDK iteration, before handing bytes to the local decoder."""
+    from .search.failure_policy import observe_recorded_capture_failure
+
+    chunks = response.iter_raw()
+    while True:
+        try:
+            with observe_recorded_capture_failure('supplier_adapter', url, wire_url=wire_url, continuation=True):
+                chunk = next(chunks)
+        except StopIteration:
+            return
+        yield chunk
+
+
 def _supplier_failure(error, url, source):
     """Annotate only at supplier I/O; never classify provider exception text."""
     from .search.failure_policy import FailureContext
@@ -210,8 +235,11 @@ def _supplier_http_get_unchecked(url: str, *, max_bytes=None, max_redirects=3) -
     if proxy_server:
         kwargs["proxy"] = proxy_server
     try:
+        from .search.failure_policy import discard_recorded_capture_failure
         from .search.session import transport_started
         transport_started('supplier_http', url)
+        # This convenience call owns its redirects and cleanup internally.
+        discard_recorded_capture_failure()
         return httpx.get(url, **kwargs)
     except httpx.RequestError as error:
         from .search.failure_policy import note_supplier_timeout
@@ -239,7 +267,7 @@ def _bounded_supplier_http_get(url,max_bytes,max_redirects):
                 wire_timeout = bounded_timeout(15)
                 with (timed_stage('supplier_http_wire'),
                       _measure_supplier_timeout(url, 'supplier_http', wire_url=current),
-                      client.stream('GET', current, timeout=wire_timeout) as response):
+                      _supplier_stream(client, url, current, wire_timeout) as response):
                     bounded_timeout(1)
                     if response.status_code in {301,302,303,307,308}:
                         target=urljoin(current,response.headers.get('location',''))
@@ -254,7 +282,7 @@ def _bounded_supplier_http_get(url,max_bytes,max_redirects):
                         error=SupplierHttpRepresentation('Сырой объём сжатого HTTP-ответа не подтверждён')
                         error._kac_http_representation={'version':VERSION,'encoding_kind':encoding_kind(encoding),'outcome':'unsupported_or_invalid','reason':'consumed_compressed','raw_bytes':None,'decoded_bytes':None,'members':0}
                         raise error
-                    upstream=iter((response.content,)) if response.is_stream_consumed else response.iter_raw()
+                    upstream=iter((response.content,)) if response.is_stream_consumed else _supplier_raw_chunks(response, url, current)
                     try:decoded=decode_chunks(encoding,upstream,max_bytes,lambda:bounded_timeout(1))
                     except (RepresentationError,RepresentationLimit) as failure:
                         error=SupplierHttpLimit('HTTP-карточка превышает ограничение объёма') if isinstance(failure,RepresentationLimit) else SupplierHttpRepresentation('Представление HTTP-карточки не подтверждено; требуется браузер')
@@ -492,7 +520,10 @@ class Browser:
     def page(self, url: str) -> Iterator:
         """Yield a supplier page or attach a scoped goto failure after successful cleanup."""
         from playwright.sync_api import Error as PlaywrightError, TimeoutError as NavigationTimeout
-        from .search.failure_policy import FailureContext, note_navigation_timeout_document, supplier_timeout_active
+        from .search.failure_policy import (
+            FailureContext, discard_recorded_capture_failure, note_navigation_timeout_document,
+            observe_recorded_capture_failure, supplier_timeout_active,
+        )
 
         from . import supplier_methods as methods
         grant=methods.selected(url)
@@ -503,8 +534,9 @@ class Browser:
         trace = ArrivalTrace(url, started, watch_navigation_timeout=watch_navigation_timeout)
         trace.point('acquisition_start')
         try:
-            context = self._context_for_url(url)
-            page = context.new_page()
+            with observe_recorded_capture_failure('pre_supplier_adapter', url):
+                context = self._context_for_url(url)
+                page = context.new_page()
         except BaseException as acquisition_error:
             trace.finalize(CACHE_DIR, acquisition_error)
             raise
@@ -564,7 +596,8 @@ class Browser:
                 goto_timeout = max(1, int(bounded_timeout(10, minimum=3) * 1000))
                 trace.native_goto_active = True
                 try:
-                    with _measure_supplier_timeout(url, 'supplier_navigation'):
+                    with (_measure_supplier_timeout(url, 'supplier_navigation'),
+                          observe_recorded_capture_failure('supplier_adapter', url)):
                         response = page.goto(url, wait_until="commit", timeout=goto_timeout)
                 except PlaywrightError as error:
                     failed_goto = error
@@ -581,7 +614,11 @@ class Browser:
                     note_navigation_timeout_document(error, trace.navigation_timeout_document(url))
                 _supplier_failure(error, url, 'supplier_navigation')
                 recovered_native=_recover_native_document(page,trace,url)
-                if getattr(page,'_kac_context_cleanup_required',False) is True:raise
+                if recovered_native is not None or trace.data.get('first_owned_failure'):
+                    discard_recorded_capture_failure()
+                if getattr(page,'_kac_context_cleanup_required',False) is True:
+                    discard_recorded_capture_failure()
+                    raise
                 if not recovered_native:
                     # Only previously unclassified goto errors may use the CDP fallback.
                     if (error is failed_goto and type(error) is PlaywrightError
@@ -628,6 +665,7 @@ class Browser:
             try:
                 page.close(run_before_unload=True)
             except BaseException as cleanup:
+                discard_recorded_capture_failure()
                 cleanup_error = cleanup
                 trace.error('page_close', cleanup)
                 self._context_closed = True
@@ -636,6 +674,8 @@ class Browser:
                 primary.add_note(f"Browser page cleanup failed: {type(cleanup).__name__}")
             finally:
                 trace.finalize(CACHE_DIR, primary or cleanup_error)
+                if any(item['stage'] == 'cdp_detach' for item in trace.data['errors']):
+                    discard_recorded_capture_failure()
             if (card_failure_code is not None and primary is failed_goto and cleanup_error is None
                     and context is self._context and self.is_usable()
                     and trace.card_document_failure_code() == card_failure_code):

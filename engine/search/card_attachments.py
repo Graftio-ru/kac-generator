@@ -322,12 +322,15 @@ def collect_current(browser, position, url, *, extract=True, neutral_sink=None, 
                     })
     if snapshot is not None:
         from .card_batch import CardSnapshot
+        from .failure_policy import observe_recorded_capture_failure
+
         observed = snapshot.facts()
-        observed.update(
-            screenshot_context='', context_capture_evidence={},
-            context_capture_review_reason=NOT_SELECTED,
-        )
-        snapshot = CardSnapshot.create(observed, snapshot.deadline)
+        with observe_recorded_capture_failure('local_processing', observed.get('requested_url')):
+            observed.update(
+                screenshot_context='', context_capture_evidence={},
+                context_capture_review_reason=NOT_SELECTED,
+            )
+            snapshot = CardSnapshot.create(observed, snapshot.deadline)
     return snapshot, offer
 
 

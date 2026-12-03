@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from inspect import currentframe
+from types import FrameType, TracebackType
 from typing import Literal
 import re
 import time
@@ -224,6 +226,191 @@ def recorded_supplier_timeout_scope(job_id: str | None, operation_id: str, host:
 def supplier_timeout_active() -> bool:
     """Tell the supplier adapter whether to measure the current canary call."""
     return _supplier_timeout_binding.get() is not None
+
+
+RECORDED_CAPTURE_FAILURE_REASON = 'refresh_failed'
+_CAPTURE_SETUP_TYPES = {OSError, PermissionError, FileNotFoundError, TypeError, ValueError}
+_CAPTURE_PROCESSING_TYPES = {OSError, TypeError, ValueError, KeyError}
+_CAPTURE_FAILURE_TYPES = {
+    'pre_supplier_adapter': {kind.__name__ for kind in _CAPTURE_SETUP_TYPES} | {'PlaywrightError'},
+    'supplier_adapter': {'PlaywrightError', 'RemoteProtocolError', 'LocalProtocolError', 'ProxyError'},
+    'local_processing': {kind.__name__ for kind in _CAPTURE_PROCESSING_TYPES},
+}
+
+
+_MAX_CAPTURE_PROPAGATION_FRAMES = 64
+
+
+@dataclass(frozen=True)
+class _CaptureFailureObservation:
+    """Hold bounded in-memory evidence of the original raise and its active callers."""
+
+    error: Exception
+    stage: str
+    error_type: str
+    traceback_nodes: frozenset[TracebackType]
+    callers: tuple[tuple[FrameType, int], ...]
+
+
+def _observe_capture_propagation(error: Exception, stage: str, kind: str) -> _CaptureFailureObservation | None:
+    """Remember the witnessed traceback nodes and the ordered, suspended caller sites."""
+    traceback = error.__traceback__
+    nodes = set()
+    for _ in range(_MAX_CAPTURE_PROPAGATION_FRAMES):
+        if traceback is None:
+            break
+        nodes.add(traceback)
+        traceback = traceback.tb_next
+    if not nodes or traceback is not None:
+        return None
+
+    frame = currentframe()
+    if frame is None:
+        return None
+    frame = frame.f_back
+    callers = []
+    for _ in range(_MAX_CAPTURE_PROPAGATION_FRAMES):
+        if frame is None:
+            break
+        callers.append((frame, frame.f_lasti))
+        frame = frame.f_back
+    return _CaptureFailureObservation(error, stage, kind, frozenset(nodes), tuple(reversed(callers)))
+
+
+def _matches_capture_propagation(error: Exception, evidence: _CaptureFailureObservation) -> bool:
+    """Require the final exception to unwind through the same active call sites in order."""
+    if error is not evidence.error:
+        return False
+    callers = iter(evidence.callers)
+    traceback = error.__traceback__
+    for _ in range(_MAX_CAPTURE_PROPAGATION_FRAMES):
+        if traceback is None:
+            return False
+        if traceback in evidence.traceback_nodes:
+            return True
+        if not any(frame is traceback.tb_frame and offset == traceback.tb_lasti for frame, offset in callers):
+            return False
+        traceback = traceback.tb_next
+    return False
+
+
+@dataclass
+class _RecordedCaptureFailure:
+    """Hold only the current canary's last attributed exception until settlement."""
+
+    binding: SupplierTimeoutBinding
+    adapter_calls: int = 0
+    blocked: bool = False
+    evidence: _CaptureFailureObservation | None = None
+
+
+_recorded_capture_failure: ContextVar[_RecordedCaptureFailure | None] = ContextVar(
+    'recorded_capture_failure', default=None,
+)
+
+
+@contextmanager
+def recorded_capture_failure_scope(binding: SupplierTimeoutBinding | None):
+    """Reuse the nominated canary's exact job, operation, supplier and card binding."""
+    state = _RecordedCaptureFailure(binding) if binding is not None else None
+    token = _recorded_capture_failure.set(state)
+    try:
+        yield
+    finally:
+        if state is not None:
+            state.blocked = True
+            state.evidence = None
+        _recorded_capture_failure.reset(token)
+
+
+def discard_recorded_capture_failure() -> None:
+    """Invalidate attribution after evidence of recovery or secondary cleanup failure."""
+    state = _recorded_capture_failure.get()
+    if state is not None:
+        state.blocked = True
+        state.evidence = None
+
+
+def _capture_failure_type(error: Exception, stage: str, host: str, wire_url: str | None) -> str | None:
+    """Map exact exception classes only, requiring the same HTTP request where applicable."""
+    kind = type(error)
+    if stage == 'local_processing':
+        return kind.__name__ if kind in _CAPTURE_PROCESSING_TYPES else None
+    from playwright.sync_api import Error as PlaywrightError
+
+    if stage == 'pre_supplier_adapter':
+        if kind is PlaywrightError:
+            return 'PlaywrightError'
+        return kind.__name__ if kind in _CAPTURE_SETUP_TYPES else None
+    if wire_url is None:
+        return 'PlaywrightError' if kind is PlaywrightError else None
+
+    import httpx
+    from .product_identity import canonical_card_url, card_host
+
+    if kind not in {httpx.RemoteProtocolError, httpx.LocalProtocolError, httpx.ProxyError}:
+        return None
+    expected = canonical_card_url(wire_url)
+    try:
+        actual = canonical_card_url(str(error.request.url))
+    except (RuntimeError, AttributeError):
+        return None
+    return kind.__name__ if expected and actual == expected and card_host(expected) == host else None
+
+
+@contextmanager
+def observe_recorded_capture_failure(stage: str, url: str, *, wire_url: str | None = None,
+                                     continuation: bool = False):
+    """Observe a narrow local boundary or exact SDK call without attesting wire delivery."""
+    state = _recorded_capture_failure.get()
+    if state is None or state.blocked:
+        yield
+        return
+    from .product_identity import canonical_card_url
+
+    state.evidence = None
+    if stage == 'supplier_adapter' and not continuation:
+        state.adapter_calls += 1
+    try:
+        yield
+    except Exception as error:
+        if (not state.blocked and state.adapter_calls <= 1
+                and (stage != 'pre_supplier_adapter' or state.adapter_calls == 0)
+                and (stage != 'supplier_adapter' or state.adapter_calls == 1)
+                and canonical_card_url(url) == state.binding.url):
+            kind = _capture_failure_type(error, stage, state.binding.host, wire_url)
+            if kind is not None:
+                state.evidence = _observe_capture_propagation(error, stage, kind)
+        raise
+
+
+def recorded_capture_failure_payload(error: Exception, binding: SupplierTimeoutBinding | None) -> dict | None:
+    """Copy only the same escaping exception in the still-current, unrepeated reservation."""
+    state = _recorded_capture_failure.get()
+    if (state is None or state.binding is not binding or state.blocked
+            or state.adapter_calls > 1 or state.evidence is None):
+        return None
+    evidence = state.evidence
+    if not _matches_capture_propagation(error, evidence):
+        return None
+    return dict(version=1, job_id=state.binding.job_id, operation_id=state.binding.operation_id,
+                stage=evidence.stage, error_type=evidence.error_type)
+
+
+def validate_recorded_capture_failure(value, *, job_id=None, operation_id, outcome, reason) -> None:
+    """Accept only the closed versioned detail of an exact generic-failure settlement."""
+    fields = {'version', 'job_id', 'operation_id', 'stage', 'error_type'}
+    if (type(value) is not dict or set(value) != fields
+            or type(value['version']) is not int or value['version'] != 1
+            or outcome != 'unknown' or reason != RECORDED_CAPTURE_FAILURE_REASON
+            or type(value['job_id']) is not str or re.fullmatch(r'[a-f0-9]{12}', value['job_id']) is None
+            or job_id is not None and value['job_id'] != job_id
+            or type(value['operation_id']) is not str or re.fullmatch(r'[a-f0-9]{32}', value['operation_id']) is None
+            or value['operation_id'] != operation_id
+            or type(value['stage']) is not str or type(value['error_type']) is not str
+            or value['error_type'] not in _CAPTURE_FAILURE_TYPES.get(value['stage'], ())):
+        raise ValueError('Invalid recorded capture failure')
+
 
 
 def _valid_supplier_elapsed(value) -> bool:

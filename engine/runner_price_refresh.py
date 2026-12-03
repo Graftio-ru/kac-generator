@@ -208,7 +208,7 @@ class _CanaryRun:
 
     def receipt(self, store: CatalogueStore, prices: list[dict], failure: BaseException | None) -> dict:
         """Join terminal status to an exact settled event, or report a witnessed skip."""
-        from .search.failure_policy import SUPPLIER_TIMEOUT_REASON
+        from .search.failure_policy import RECORDED_CAPTURE_FAILURE_REASON, SUPPLIER_TIMEOUT_REASON
 
         soft_stop = isinstance(failure, _CanaryBudgetExpired)
         result = dict(self.nomination, adapter=self.adapter, soft_stop=soft_stop)
@@ -225,6 +225,10 @@ class _CanaryRun:
                     details = attempt.get("supplier_timeout")
                     if details is not None and details["job_id"] == self.lease.job:
                         result["supplier_timeout"] = details
+                if attempt["reason"] == RECORDED_CAPTURE_FAILURE_REASON:
+                    details = attempt.get("capture_failure")
+                    if details is not None and details["job_id"] == self.lease.job:
+                        result.update(reason=RECORDED_CAPTURE_FAILURE_REASON, capture_failure=details)
                 return dict(result, state="settled", admitted=True, outcome=attempt["outcome"],
                             attempt_id=attempt["catalogue_attempt_id"],
                             observation_id=attempt["observation_id"] or refresh.current_id)

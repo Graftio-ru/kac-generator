@@ -806,8 +806,11 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
     """Run one scheduled price or photo capture, returning its safe report and any committed observation."""
     from . import agent
     from .catalogue import CatalogueStoreError, RecordedRefreshRefused, recorded_refresh_scope
-    from .failure_policy import (SUPPLIER_TIMEOUT_REASON, recorded_supplier_timeout_scope,
-                                 supplier_card_transport_diagnostic, supplier_timeout_payload)
+    from .failure_policy import (
+        RECORDED_CAPTURE_FAILURE_REASON, SUPPLIER_TIMEOUT_REASON, recorded_capture_failure_payload,
+        recorded_capture_failure_scope, recorded_supplier_timeout_scope,
+        supplier_card_transport_diagnostic, supplier_timeout_payload,
+    )
     from .session import bounded_timeout
 
     bounded_timeout(1)
@@ -818,9 +821,10 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
     # A store error leaves the claim unresolved unless the terminal transaction
     # committed. Neither case may lead to another capture in this invocation.
     observation = None
-    supplier_timeout = None
+    supplier_timeout = capture_failure = None
     with (recorded_supplier_timeout_scope(timeout_job_id, refresh.operation_id, refresh.host, refresh.url)
-          as timeout_binding, agent.capture_card_diagnostics() as diagnostics):
+          as timeout_binding, recorded_capture_failure_scope(timeout_binding),
+          agent.capture_card_diagnostics() as diagnostics):
         try:
             with recorded_refresh_scope(store, refresh, confirm_control=confirm_control,
                                         confirm_locked=confirm_locked):
@@ -857,7 +861,8 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
             else:
                 outcome, reason = _refresh_diagnostic(diagnostics, refresh.url)
                 if reason == 'no_new_owned_facts':
-                    outcome, reason = 'unknown', 'refresh_failed'
+                    outcome, reason = 'unknown', RECORDED_CAPTURE_FAILURE_REASON
+                    capture_failure = recorded_capture_failure_payload(error, timeout_binding)
         else:
             outcome, reason = ('observed', '') if observation else _refresh_diagnostic(diagnostics, refresh.url)
 
@@ -865,6 +870,7 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
         store.record_refresh_attempt(
             refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
             outcome=outcome, reason=reason, recorded_refresh=refresh, supplier_timeout=supplier_timeout,
+            capture_failure=capture_failure,
         )
     return dict(product_id=refresh.product_id, url=refresh.url, outcome=outcome, reason=reason,
                 image_status=observation.image.status if observation else 'unchanged',

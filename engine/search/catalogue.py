@@ -908,7 +908,7 @@ class CatalogueStore:
 
  def _write_recorded_refresh(self, db, refresh: RecordedRefresh, *, state: str, outcome: str, reason: str,
                              observation_id: str | None = None, source_url: str | None = None,
-                             supplier_timeout: dict | None = None):
+                             supplier_timeout: dict | None = None, capture_failure: dict | None = None):
   """Write one scheduled event into the existing attempts journal."""
   event = dict(version=1, state=state, operation_id=refresh.operation_id, current_id=refresh.current_id)
   result = dict(outcome=outcome, reason=reason, observation_id=observation_id, source_url=source_url,
@@ -917,13 +917,20 @@ class CatalogueStore:
    from .failure_policy import validate_supplier_timeout_payload
    validate_supplier_timeout_payload(supplier_timeout, event, outcome=outcome, reason=reason)
    result['supplier_timeout'] = supplier_timeout
+  if capture_failure is not None:
+   from .failure_policy import validate_recorded_capture_failure
+   if state != 'settled':
+    raise ValueError('Capture failure detail requires a settled refresh')
+   validate_recorded_capture_failure(capture_failure, operation_id=refresh.operation_id,
+                                     outcome=outcome, reason=reason)
+   result['capture_failure'] = capture_failure
   revision = self._revision(db)
   db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',
              (refresh.product_id, refresh.host, refresh.url, refresh.attempted_at, _json(result), revision))
 
  def _settle_recorded_refresh(self, db, refresh: RecordedRefresh, *, outcome: str, reason: str,
                               observation_id: str | None = None, source_url: str | None = None,
-                              supplier_timeout: dict | None = None):
+                              supplier_timeout: dict | None = None, capture_failure: dict | None = None):
   """Settle a matching reservation in the caller's transaction, including any price update."""
   attempt = self._read_recorded_refresh_attempt(db, refresh, operation_only=True)
   event = attempt['recorded_refresh'] if attempt is not None else None
@@ -931,16 +938,16 @@ class CatalogueStore:
    raise CatalogueConflict('Recorded refresh claim is unavailable')
   self._write_recorded_refresh(db, refresh, state='settled', outcome=outcome, reason=reason,
                                observation_id=observation_id, source_url=source_url,
-                               supplier_timeout=supplier_timeout)
+                               supplier_timeout=supplier_timeout, capture_failure=capture_failure)
 
  def record_refresh_attempt(self,product_id,host,url,*,attempted_at,outcome,reason='',observation_id=None,acquisition=None,
-                            recorded_refresh: RecordedRefresh | None = None, supplier_timeout: dict | None = None):
+                            recorded_refresh: RecordedRefresh | None = None, supplier_timeout: dict | None = None, capture_failure: dict | None = None):
   """Journal an ordinary attempt or settle a recorded refresh with a witnessed failure."""
   _host(host);url=_url(url);_stamp(attempted_at);_text(reason,2048,empty=True)
   if outcome not in {'observed','network_error','parse_error','account_error','cancelled','unknown'}:raise ValueError('Invalid refresh outcome')
   if (outcome=='observed')!=(observation_id is not None):raise ValueError('Observed attempt needs actual observation')
-  if supplier_timeout is not None and recorded_refresh is None:
-   raise ValueError('Supplier timeout detail requires a recorded refresh')
+  if (supplier_timeout is not None or capture_failure is not None) and recorded_refresh is None:
+   raise ValueError('Failure detail requires a recorded refresh')
   with self._connection(True) as db:
    if recorded_refresh is not None:
     if (type(recorded_refresh) is not RecordedRefresh or acquisition is not None or observation_id is not None
@@ -948,7 +955,7 @@ class CatalogueStore:
                                                      recorded_refresh.url, recorded_refresh.attempted_at)):
      raise ValueError('Recorded refresh failure binding differs')
     self._settle_recorded_refresh(db, recorded_refresh, outcome=outcome, reason=reason,
-                                  supplier_timeout=supplier_timeout)
+                                  supplier_timeout=supplier_timeout, capture_failure=capture_failure)
     return
    if acquisition is not None and not self._admitted(db,acquisition,product_id):raise CatalogueConflict('Acquisition ownership lost before proof attempt publication')
    self._known(db,product_id)
@@ -1173,6 +1180,13 @@ class CatalogueStore:
    if 'supplier_timeout' in payload:
     from .failure_policy import validate_supplier_timeout_payload
     validate_supplier_timeout_payload(payload['supplier_timeout'], payload.get('recorded_refresh'),
+                                      outcome=payload['outcome'], reason=payload['reason'])
+   if 'capture_failure' in payload:
+    from .failure_policy import validate_recorded_capture_failure
+    event = payload.get('recorded_refresh')
+    if event is None or event['state'] != 'settled':
+     raise ValueError('Capture failure detail requires a settled refresh')
+    validate_recorded_capture_failure(payload['capture_failure'], operation_id=event['operation_id'],
                                       outcome=payload['outcome'], reason=payload['reason'])
    return {**dict(host=row['host'],url=row['url'],attempted_at=row['attempted_at'],**payload),'catalogue_attempt_id':row['id'],'catalogue_attempt_revision':row['revision']}
   except (KeyError,TypeError,ValueError,AttributeError)as error:raise CatalogueStoreError('Invalid catalogue attempt journal')from error
