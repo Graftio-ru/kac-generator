@@ -10,7 +10,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Callable, TYPE_CHECKING
 from concurrent.futures import CancelledError
 
 from .catalogue import ProductIdentity, SourceObservation, ImageEvidence
@@ -759,7 +759,9 @@ def _recorded_control_failure(error: BaseException) -> tuple[str, str]:
 
 def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, position: SpecPosition,
                            refresh: RecordedRefresh, *, browser, image_store: CatalogueImageStore,
-                           capture=None, photo_only: bool = False) -> tuple[dict, SourceObservation | None]:
+                           capture=None, photo_only: bool = False,
+                           confirm_control: Callable[[], None] | None = None,
+                           confirm_locked: Callable[[], None] | None = None) -> tuple[dict, SourceObservation | None]:
     """Run one scheduled price or photo capture, returning its safe report and any committed observation."""
     from . import agent
     from .catalogue import CatalogueStoreError, RecordedRefreshRefused, recorded_refresh_scope
@@ -776,7 +778,8 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
     observation = None
     with agent.capture_card_diagnostics() as diagnostics:
         try:
-            with recorded_refresh_scope(store, refresh):
+            with recorded_refresh_scope(store, refresh, confirm_control=confirm_control,
+                                        confirm_locked=confirm_locked):
                 observation = capture_and_publish(
                     store, identity, position, refresh.url, browser=browser, image_store=image_store,
                     capture=capture, supplier_host=refresh.host, observation_id=refresh.operation_id,
@@ -823,8 +826,10 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
                 observation_id=observation.observation_id if observation else None), observation
 
 
-def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueImageStore, capture=None):
-    """Recheck the recorded frontier once, leaving price and date intact on inconclusive results."""
+def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueImageStore, capture=None,
+                     confirm_control: Callable[[], None] | None = None,
+                     confirm_locked: Callable[[], None] | None = None):
+    """Recheck recorded prices once; the service runner can fence both sides of SQLite admission."""
     from ..models import SpecPosition
     from .catalogue import RecordedRefresh
 
@@ -842,6 +847,7 @@ def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueIm
             refresh = RecordedRefresh(product['product_id'], head['host'], head['url'],
                                       current['observation_id'], uuid.uuid4().hex, time.time())
             result, _ = _refresh_recorded_card(store, identity, position, refresh, browser=browser,
-                                               image_store=image_store, capture=capture)
+                                               image_store=image_store, capture=capture,
+                                               confirm_control=confirm_control, confirm_locked=confirm_locked)
             report.append(result)
     return report

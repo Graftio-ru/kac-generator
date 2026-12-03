@@ -256,6 +256,7 @@ class Browser:
     """Лёгкая обёртка. Cookie сохраняются между запусками (storage_state)."""
 
     def __init__(self, headed: bool | None = None):
+        """Track the lazily owned browser resources and any unconfirmed cleanup."""
         self.headed = settings.browser_headed if headed is None else headed
         self._pw = None
         self._browser = None
@@ -265,6 +266,13 @@ class Browser:
         self._profile_lock = None
         self._shutdown = False
         self._stopped_pw = None
+        self._cleanup_failed = False
+        self._cleanup_completed = False
+
+    @property
+    def shutdown_confirmed(self) -> bool:
+        """Confirm that closure ended without losing a context, browser, or driver acknowledgement."""
+        return self._shutdown and self._cleanup_completed and not self._cleanup_failed
 
     def __enter__(self) -> "Browser":
         if self._shutdown and self._pw is self._stopped_pw:self._pw=None
@@ -359,9 +367,11 @@ class Browser:
         self._context_closed = True
 
     def __exit__(self, *exc) -> None:
+        """Close all owned resources and remember failures even for best-effort callers."""
         if self._shutdown and self._pw is self._stopped_pw:
             return
         self._shutdown = True
+        self._cleanup_completed = False
         self._context_closed = True
         cleanup_control = None
         try:
@@ -382,9 +392,10 @@ class Browser:
                     if obj is self._pw:
                         driver_stopped = True
             except ResearchControlError as error:
+                self._cleanup_failed = True
                 cleanup_control = cleanup_control or error
             except Exception:
-                pass
+                self._cleanup_failed = True
         self._supplier_context = self._context = self._browser = None
         failed_profile_cleanup = False
         if self._profile_lock is not None:
@@ -393,8 +404,10 @@ class Browser:
             else:
                 _FAILED_PROFILE_LOCKS.append(self._profile_lock)
                 failed_profile_cleanup = True
+                self._cleanup_failed = True
             self._profile_lock = None
         self._stopped_pw = self._pw
+        self._cleanup_completed = True
         if failed_profile_cleanup:
             message = "Supplier browser cleanup failed; profile remains locked until engine restart"
             primary = (exc[1] if len(exc) > 1 else None) or cleanup_control

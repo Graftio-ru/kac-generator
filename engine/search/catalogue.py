@@ -11,6 +11,7 @@ from enum import Enum
 import hashlib,json,math,re,sqlite3,time,uuid
 from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit
+from typing import Callable
 
 VERSION=1
 class _PrimarySourceAbsent(Enum):
@@ -336,9 +337,10 @@ _RECORDED_REFRESH = ContextVar('catalogue_recorded_refresh', default=None)
 
 
 @contextmanager
-def recorded_refresh_scope(store, refresh: RecordedRefresh):
- """Bind ordinary native publication to this store and this reserved card operation."""
- token = _RECORDED_REFRESH.set((store, refresh))
+def recorded_refresh_scope(store, refresh: RecordedRefresh, *, confirm_control: Callable[[], None] | None = None,
+                           confirm_locked: Callable[[], None] | None = None):
+ """Bind native publication to the reserved card and any owning dispatch fence."""
+ token = _RECORDED_REFRESH.set((store, refresh, confirm_control, confirm_locked))
  try:
   yield
  finally:
@@ -748,7 +750,16 @@ class CatalogueStore:
        'automatic_replay': False}])[0]
   scope = _RECORDED_REFRESH.get()
   refresh = scope[1] if scope is not None and scope[0] is self else None
+  confirm_control = scope[2] if refresh is not None else None
+  confirm_locked = scope[3] if refresh is not None else None
+  if confirm_control is not None:
+   from .session import bounded_timeout
+   confirm_control()  # Confirm remote ownership before taking the local write lock.
   with self._connection(True) as db:
+   if confirm_locked is not None:
+    confirm_locked()  # Preflight authority may have expired while SQLite waited.
+   if confirm_control is not None:
+    bounded_timeout(0)
    self._known(db,product_id)
    if acquisition is not None and not self._admitted(db,acquisition,product_id):return False
    if acquisition is not None and observation.observed_at<db.execute('SELECT created_at FROM products WHERE id=?',(product_id,)).fetchone()[0]:raise ValueError('Acquisition observation predates product admission')
@@ -794,6 +805,8 @@ class CatalogueStore:
    if refresh is not None:
     self._settle_recorded_refresh(db, refresh, outcome='observed', reason='',
                                   observation_id=observation.observation_id, source_url=observation.url)
+   if confirm_control is not None:
+    bounded_timeout(0)  # A locally observed stop rolls back the entire native transaction.
    return True
 
  def _recorded_head(self, db, refresh: RecordedRefresh):
@@ -874,6 +887,16 @@ class CatalogueStore:
    self._write_recorded_refresh(db, refresh, state='pending', outcome='unknown',
                                 reason='refresh_capture_pending')
   return ''
+
+ def has_pending_recorded_refresh(self) -> bool:
+  """Find unresolved refresh intent without granting permission to replay or discard it."""
+  states = {}
+  with self._connection() as db:
+   rows = db.execute("SELECT * FROM attempts WHERE json_type(payload,'$.recorded_refresh') IS NOT NULL ORDER BY id")
+   for row in rows:
+    event = self._stored_attempt(row)['recorded_refresh']
+    states[row['product_id'], row['host'], row['url'], event['operation_id']] = event['state']
+  return 'pending' in states.values()
 
  def _write_recorded_refresh(self, db, refresh: RecordedRefresh, *, state: str, outcome: str, reason: str,
                              observation_id: str | None = None, source_url: str | None = None):

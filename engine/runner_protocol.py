@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 CATALOGUE_ADMISSION_REPORT='catalogue_admission_snapshot_changed'
 SUPPLIER_HOLD_REPORT='supplier_checks_deferred'
 MODEL_STOP_REPORT='llm_unavailable'
+CATALOGUE_PRICE_REFRESH = 'catalogue_price_refresh'
+CATALOGUE_REFRESH_ACTOR = 'service:catalogue-price-refresh'
 SUPPLIER_HOLD_REASON='Проверки поставщиков отложены; показаны сохранённые результаты'
 MAX_JSON=16*1024*1024
 MAX_ARTIFACT=64*1024*1024
@@ -123,7 +125,7 @@ def command(value: object) -> dict:
  Legacy research input is wrapped as version1. Known-card targets are checked
  here before queue persistence; full native positions are validated by the
  executor. ProtocolError means refusal, never an empty/successful command.
- Existing parse/build/candidate command validation is unchanged.
+ The service price command accepts no caller-supplied native inputs.
  """
  value=bounded(value)
  if type(value)is not dict:raise ProtocolError('runner_command_invalid')
@@ -132,7 +134,7 @@ def command(value: object) -> dict:
   return {'version':1,'kind':'research','payload':value}
  supported_kinds = {
   'parse', 'research', 'known_cards', 'known_cards_new_capture', 'build',
-  'candidate_review', 'candidate_confirm', 'candidate_revoke',
+  'candidate_review', 'candidate_confirm', 'candidate_revoke', CATALOGUE_PRICE_REFRESH,
  }
  if (
   set(value) != {'version', 'kind', 'payload'}
@@ -142,6 +144,8 @@ def command(value: object) -> dict:
   or type(value['payload']) is not dict
  ):
   raise ProtocolError('runner_command_invalid')
+ if value['kind'] == CATALOGUE_PRICE_REFRESH and value['payload']:
+  raise ProtocolError('runner_price_refresh_payload_invalid')
  if value['kind'] == 'known_cards':
   known_cards_payload(value['payload'])
  if value['kind'] == 'known_cards_new_capture':

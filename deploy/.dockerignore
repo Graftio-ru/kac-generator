@@ -55,6 +55,7 @@
 !public/engine/runner_cloud_http.py
 !public/engine/runner_control.py
 !public/engine/runner_executor.py
+!public/engine/runner_price_refresh.py
 !public/engine/runner_protocol.py
 !public/engine/runner_service.py
 !public/engine/schemas.py

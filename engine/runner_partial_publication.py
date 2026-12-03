@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 
-from .runner_protocol import canonical, command, digest, identifier, manifest
+from .runner_protocol import CATALOGUE_REFRESH_ACTOR, canonical, command, digest, identifier, manifest
 
 _REPORT_NAMES = {
     "supplier-research-summary.xlsx": "supplier-research-partial-summary.xlsx",
@@ -28,6 +28,7 @@ LEFT JOIN runner_lease_reports AS report ON report.job=d.id
 WHERE d.state='uncertain' AND d.outcome='runner_lease_lost'
   AND d.cancel=0 AND d.source_seal=? AND (d.lease<=? OR d.deadline<=?)
   AND d.snapshot IS NOT NULL AND (d.manifest IS NULL OR d.manifest='[]')
+  AND d.actor IS NOT ?
   AND report.job IS NULL
   AND EXISTS (SELECT 1 FROM lifecycle WHERE singleton=1 AND phase='STOPPED' AND action='stop')
   AND NOT EXISTS (SELECT 1 FROM dispatch WHERE state IN ('claimed','started'))
@@ -51,7 +52,7 @@ def _next_checkpoint(control):
     with closing(sqlite3.connect(control.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=4)) as database:
         now = control.clock()
         row = database.execute(
-            _ELIGIBLE + " ORDER BY d.rowid LIMIT 1", (control.seal, now, now)
+            _ELIGIBLE + " ORDER BY d.rowid LIMIT 1", (control.seal, now, now, CATALOGUE_REFRESH_ACTOR)
         ).fetchone()
     return DrainedCheckpoint(*row) if row else None
 
@@ -117,7 +118,7 @@ def _publish(control, checkpoint, entries, blobs):
     with control.tx() as database:
         now = control.clock()
         row = database.execute(
-            _ELIGIBLE + " AND d.id=?", (control.seal, now, now, checkpoint.job)
+            _ELIGIBLE + " AND d.id=?", (control.seal, now, now, CATALOGUE_REFRESH_ACTOR, checkpoint.job)
         ).fetchone()
         if not row or DrainedCheckpoint(*row) != checkpoint:
             return False

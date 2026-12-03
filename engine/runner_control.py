@@ -9,6 +9,7 @@ from pathlib import Path
 from .runner_protocol import bounded,canonical,digest,identifier,manifest,public_snapshot,MAX_ARTIFACT,command,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
+from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR
 class DispatchError(ValueError):pass
 class RunnerControl:
  def __init__(self,root,source_seal,*,clock=time.time,lease_seconds=30):
@@ -42,7 +43,19 @@ class RunnerControl:
   # Claimed-but-not-started is held too: conservative no automatic reissue.
   db.execute("UPDATE dispatch SET state='uncertain',outcome='runner_lease_lost' WHERE state IN ('claimed','started') AND (lease<=? OR deadline<=?)",(self.clock(),self.clock()))
  def enqueue(self,value,key,actor,*,work_seconds=1800):
-  value=bounded(value);command(value)
+  """Enqueue an ordinary command without access to the reserved service actor or kind."""
+  return self._enqueue(value,key,actor,work_seconds=work_seconds,service=False)
+ def enqueue_price_refresh(self, key: str, *, work_seconds: int) -> str:
+  """Queue a server-owned refresh with a stable service event key and explicit work limit."""
+  value = {'version': 1, 'kind': CATALOGUE_PRICE_REFRESH, 'payload': {}}
+  return self._enqueue(value,key,CATALOGUE_REFRESH_ACTOR,work_seconds=work_seconds,service=True)
+ def _enqueue(self,value,key,actor,*,work_seconds,service):
+  """Validate authority before inserting immutable input into the shared FIFO."""
+  value=bounded(value);envelope=command(value)
+  price_refresh = envelope['kind'] == CATALOGUE_PRICE_REFRESH
+  service_actor = actor == CATALOGUE_REFRESH_ACTOR
+  if price_refresh != service or service_actor != service:
+   raise DispatchError('runner_service_command_refused')
   if type(key)is not str or not re.fullmatch('[A-Za-z0-9_-]{16,128}',key):raise DispatchError('idempotency_key_required')
   if type(work_seconds)is not int or not 1<=work_seconds<=1800:raise DispatchError('runner_deadline_invalid')
   sha=digest(value)
@@ -153,11 +166,19 @@ class RunnerControl:
     except MethodInvalid as error:raise DispatchError(str(error))from None
    return native.snapshot()
  def heartbeat(self,job,token,fence,sequence):
+  """Renew the exact fence and report the granted lease to the private price runner."""
   with self.tx()as db:
    row=self._owned(db,job,token,fence)
    if type(sequence)is not int or sequence<=row['sequence']:raise DispatchError('runner_sequence_invalid')
-   db.execute('UPDATE dispatch SET sequence=?,lease=? WHERE id=?',(sequence,min(row['deadline'],self.clock()+self.lease_seconds),job))
-   return {'cancel_requested':bool(row['cancel']),'deadline':row['deadline'],'owned':True}
+   now=self.clock()
+   if row['actor']==CATALOGUE_REFRESH_ACTOR and row['lease']<=now:
+    raise DispatchError('runner_fence_lost')
+   lease_until=min(row['deadline'],now+self.lease_seconds)
+   db.execute('UPDATE dispatch SET sequence=?,lease=? WHERE id=?',(sequence,lease_until,job))
+   reply={'cancel_requested':bool(row['cancel']),'deadline':row['deadline'],'owned':True}
+   if row['actor']==CATALOGUE_REFRESH_ACTOR:
+    reply.update(lease_until=lease_until,lease_remaining=lease_until-now)
+   return reply
  def renew(self,job,token,fence,sequence):
   """Extend live ownership using a sequence independent of progress publication."""
   with self.tx()as db:
@@ -368,7 +389,7 @@ class RunnerControl:
   if path.is_symlink()or not path.is_file()or path.stat().st_size!=entry['bytes']or hashlib.sha256(path.read_bytes()).hexdigest()!=sha:raise DispatchError('runner_artifact_changed')
   return path,entry
  def record_drained_work(self, job, token, fence):
-  """Persist fenced proof that this research execution ended, including finalization.
+  """Record fenced drain proof for research or an admitted service price refresh.
 
   The latest saved result, terminal state and dispatch authority stay intact.
   An expired claim can record proof with its original token and fence. The
@@ -381,9 +402,15 @@ class RunnerControl:
    if (not row or row['state'] not in {'started', 'uncertain'}
        or not row['snapshot'] or row['source_seal'] != self.seal
        or type(fence) is not int or fence != row['fence']
-       or type(token) is not str or not secrets.compare_digest(token, row['token'] or '')
-       or command(json.loads(row['input']))['kind'] != 'research'):
+       or type(token) is not str or not secrets.compare_digest(token, row['token'] or '')):
     raise DispatchError('runner_drained_proof_refused')
+   kind = command(json.loads(row['input']))['kind']
+   if kind != 'research':
+    snapshot = json.loads(row['snapshot'])
+    if (kind != CATALOGUE_PRICE_REFRESH or row['actor'] != CATALOGUE_REFRESH_ACTOR
+        or type(snapshot) is not dict or snapshot.get('job_id') != job or snapshot.get('command') != kind
+        or snapshot.get('status') != 'running' or snapshot.get('price_refresh_checkpoint') is not True):
+     raise DispatchError('runner_drained_proof_refused')
    db.execute('INSERT OR REPLACE INTO runner_drained_work VALUES (?, ?)', (job, fence))
    return {'recorded': True}
 

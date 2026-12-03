@@ -14,6 +14,7 @@ from urllib.request import Request,urlopen
 from .runner_protocol import canonical,digest,manifest,command,ProtocolError,MAX_JSON,MAX_ARTIFACT,MAX_TOTAL,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REASON, SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
+from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR
 from .runner_saved_reports import saved_candidates as _saved_catalogue_candidates
 class RunnerExecutionError(ValueError):pass
 
@@ -153,7 +154,7 @@ class NativeResearchRunner:
   begin/completion outcome stays uncertain and is never automatically repeated.
   DONE for known cards excludes reports and full business readiness.
   Reports include navigation timings from the saved
-  snapshot when present. Existing parse/build/approval delegation is unchanged.
+  snapshot when present. Service price refresh uses a separate native operation.
   The first heartbeat failure retains the current and previous timing cycles
   as bounded local evidence alongside its existing failure classification.
   """
@@ -166,6 +167,11 @@ class NativeResearchRunner:
    return self.client.action(job,'supplier-methods',token,fence,**({'report':payload}if action=='failure'else{}))
   bind_remote(method_control)
   envelope=command(request)
+  if envelope['kind']==CATALOGUE_PRICE_REFRESH:
+   if claim.get('actor')!=CATALOGUE_REFRESH_ACTOR:
+    raise RunnerExecutionError('runner_service_command_refused')
+   from .runner_price_refresh import execute_price_refresh
+   return execute_price_refresh(self,claim)
   if envelope['kind'].startswith('candidate_'):return self._execute_approval_command(claim,seal,envelope)
   if envelope['kind'] not in {'research', 'known_cards', 'known_cards_new_capture'}:
    return self._execute_document_command(claim, seal, envelope)
