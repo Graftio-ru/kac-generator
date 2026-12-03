@@ -29,6 +29,9 @@ ROUTES = {'unknown', 'direct', 'proxy'}
 REASONS = {'none', 'no_unique_request', 'clock_unverified', 'invalid_trace', 'ambiguous_chain',
            'proxy_scope', 'reused', 'unbound_phase', 'name_not_resolved', 'connection_refused',
            'connection_timeout', 'tls_protocol', 'other_net_error'}
+AMBIGUITY_REASONS = {'redirect_or_synthetic_response', 'second_linked_request',
+                     'socket_pool_ambiguity', 'quic_http3_ambiguity'}
+REASONS |= AMBIGUITY_REASONS
 NET_ERRORS = {-105: 'name_not_resolved', -102: 'connection_refused',
               -118: 'connection_timeout', -7: 'connection_timeout', -107: 'tls_protocol'}
 FIELDS = {'version', 'outcome', 'route', 'stage', 'state', 'reason', 'elapsed_ms'}
@@ -53,7 +56,7 @@ def receipt(outcome, elapsed, *, route='unknown', stage='unknown', state='unknow
 
 
 def validate(value):
-    """Reject unknown keys, non-enum values, invalid stage/state pairs and unbounded timing."""
+    """Validate closed receipts; new ambiguity reasons carry only unknown stage/state."""
     if (type(value) is not dict or set(value) != FIELDS or type(value['version']) is not int
             or value['version'] != 1 or type(value['elapsed_ms']) is not int
             or not 0 <= value['elapsed_ms'] <= MAX_WINDOW_MS):
@@ -66,6 +69,8 @@ def validate(value):
             or value['stage'] == 'headers' and value['state'] != 'completed'
             or value['stage'] == 'waiting_headers' and value['state'] != 'pending'
             or value['route'] != 'direct' and value['stage'] in PHASE_EVENTS):
+        raise ValueError('invalid_summary')
+    if value['reason'] in AMBIGUITY_REASONS and (value['stage'], value['state']) != ('unknown', 'unknown'):
         raise ValueError('invalid_summary')
     return value
 
@@ -116,25 +121,33 @@ def linked_sources(events, root):
 
 
 def pool_sources(events, bound):
-    """Before a socket binds, accept only one group requester and its sole non-backup job."""
+    """Keep the old pool admission rules; refine only established refusal evidence.
+
+    None has the old False meaning. Both closed reason strings have the old True
+    meaning. A specific marker requires the same native group plus compatible
+    time ordering and typed job flags; weak matches remain ambiguous_chain.
+    """
     requests = [e for e in events if e.name == 'TCP_CLIENT_SOCKET_POOL_REQUESTED_SOCKET'
                 and e.source in bound]
     if not requests:
-        return bound, False
+        return bound, None
     if len(requests) != 1 or type(requests[0].params.get('group_id')) is not str:
-        return bound, True
+        return bound, 'ambiguous_chain'
     request = requests[0]
     group = request.params['group_id']
     group_requests = [e for e in events if e.name == request.name and e.params.get('group_id') == group]
     jobs = [e for e in events if e.name == 'SOCKET_POOL_CONNECT_JOB_CREATED' and e.params.get('group_id') == group]
     if len(group_requests) != 1 or len(jobs) > 1:
-        return bound, True
+        sufficient = (bool(group) and all(e.time_ms >= request.time_ms for e in group_requests)
+                      and all(e.time_ms >= request.time_ms and type(e.params.get('backup_job')) is bool for e in jobs))
+        return bound, 'socket_pool_ambiguity' if sufficient else 'ambiguous_chain'
     if not jobs:
-        return bound, False
+        return bound, None
     job, = jobs
     if job.time_ms < request.time_ms or job.params.get('backup_job') is not False:
-        return bound, True
-    return bound | linked_sources(events,job.source), False
+        sufficient = bool(group) and job.time_ms >= request.time_ms and job.params.get('backup_job') is True
+        return bound, 'socket_pool_ambiguity' if sufficient else 'ambiguous_chain'
+    return bound | linked_sources(events,job.source), None
 
 
 def route_for(events, bound):
@@ -180,8 +193,37 @@ def phase_state(events, names):
     return max(result)[1:]
 
 
+def chain_ambiguities(events, root, bound):
+    """Collect only the old refusal markers on existing native source dependencies.
+
+    Redirect includes Chromium's synthetic-response marker: it never confirms an
+    HTTP redirect. QUIC/HTTP3 markers describe ambiguity, not an origin protocol.
+    No event or private parameter is exported.
+    """
+    relevant = [e for e in events if e.source in bound]
+    markers = set()
+    if any(e.name in REDIRECT and e.source == root for e in relevant):
+        markers.add('redirect_or_synthetic_response')
+    if any(e.name == 'URL_REQUEST_START_JOB' and e.phase == 1 and e.source != root for e in relevant):
+        markers.add('second_linked_request')
+    quic_jobs = {e.source for e in relevant if e.name == 'HTTP_STREAM_JOB' and e.phase == 1
+                 and e.params.get('using_quic') is True}
+    quic_finished = {e.source for e in relevant if e.name == 'HTTP_STREAM_JOB' and e.phase == 2}
+    if quic_jobs - quic_finished or any(e.name.startswith(('QUIC_SESSION', 'HTTP3_')) for e in relevant):
+        markers.add('quic_http3_ambiguity')
+    return markers
+
+
+def ambiguity_reason(markers, pool_reason):
+    """Expose exactly one established category; any weak or overlapping evidence stays generic."""
+    if pool_reason == 'ambiguous_chain':
+        return 'ambiguous_chain'
+    categories = markers | ({pool_reason} if pool_reason is not None else set())
+    return next(iter(categories)) if len(categories) == 1 else 'ambiguous_chain'
+
+
 def classify(raw, url, start_ms, cutoff_ms, outcome):
-    """Attribute only a unique main URL and events before the caller's monotonic cutoff."""
+    """Attribute one main URL before cutoff; refine refusals without moving positive guards."""
     elapsed = cutoff_ms-start_ms
     if outcome not in OUTCOMES or type(start_ms) is not int or type(cutoff_ms) is not int or not 0 <= elapsed <= MAX_WINDOW_MS:
         raise ValueError('invalid_navigation_window')
@@ -202,8 +244,15 @@ def classify(raw, url, start_ms, cutoff_ms, outcome):
         bound = linked_sources(events,root)
         route = route_for(events,bound)
         owned = [e for e in events if e.source == root]
-        if any(e.name in REDIRECT for e in owned) or any(e.name == 'URL_REQUEST_START_JOB' and e.phase == 1 and e.source != root and e.source in bound for e in events):
-            return receipt(outcome,elapsed,route=route,reason='ambiguous_chain')
+        early = chain_ambiguities(events,root,bound)
+        if early & {'redirect_or_synthetic_response', 'second_linked_request'}:
+            try:
+                expanded, pool_reason = pool_sources(events,bound)
+                markers = chain_ambiguities(events,root,expanded)
+            except (ValueError,TypeError,KeyError,AttributeError,RecursionError,OverflowError):
+                # Refinement must not turn an earlier generic refusal into another outcome.
+                markers, pool_reason = early, 'ambiguous_chain'
+            return receipt(outcome,elapsed,route=route,reason=ambiguity_reason(markers,pool_reason))
         if any(e.name in HEADERS for e in owned):
             return receipt(outcome,elapsed,route=route,stage='headers',state='completed')
         sent = phase_state(owned,{'HTTP_TRANSACTION_SEND_REQUEST'})
@@ -214,15 +263,11 @@ def classify(raw, url, start_ms, cutoff_ms, outcome):
             return receipt(outcome,elapsed,route=route,reason='proxy_scope')
         if route != 'direct':
             return receipt(outcome,elapsed,route=route,reason='unbound_phase')
-        bound, ambiguous = pool_sources(events,bound)
+        bound, pool_reason = pool_sources(events,bound)
         relevant = [e for e in events if e.source in bound]
-        quic_jobs = {e.source for e in relevant if e.name == 'HTTP_STREAM_JOB' and e.phase == 1
-                     and e.params.get('using_quic') is True}
-        quic_finished = {e.source for e in relevant if e.name == 'HTTP_STREAM_JOB' and e.phase == 2}
-        if (ambiguous or quic_jobs - quic_finished
-                or any(e.name == 'URL_REQUEST_START_JOB' and e.phase == 1 and e.source != root for e in relevant)
-                or any(e.name.startswith(('QUIC_SESSION','HTTP3_')) for e in relevant)):
-            return receipt(outcome,elapsed,route=route,reason='ambiguous_chain')
+        markers = chain_ambiguities(events,root,bound)
+        if pool_reason or markers:
+            return receipt(outcome,elapsed,route=route,reason=ambiguity_reason(markers,pool_reason))
         if any(e.name in {'SOCKET_POOL_REUSED_AN_EXISTING_SOCKET','HTTP2_SESSION_POOL_FOUND_EXISTING_SESSION'} for e in relevant):
             return receipt(outcome,elapsed,route=route,reason='reused')
         for stage in ('tls','tcp','dns'):
