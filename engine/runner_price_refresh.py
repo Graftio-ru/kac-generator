@@ -208,6 +208,8 @@ class _CanaryRun:
 
     def receipt(self, store: CatalogueStore, prices: list[dict], failure: BaseException | None) -> dict:
         """Join terminal status to an exact settled event, or report a witnessed skip."""
+        from .search.failure_policy import SUPPLIER_TIMEOUT_REASON
+
         soft_stop = isinstance(failure, _CanaryBudgetExpired)
         result = dict(self.nomination, adapter=self.adapter, soft_stop=soft_stop)
         refresh = self.refresh
@@ -218,6 +220,11 @@ class _CanaryRun:
                 if (attempt["recorded_refresh"]["state"] != "settled"
                         or (attempt["outcome"] == "observed" and self.adapter != "returned")):
                     raise PriceRefreshExecutionError("runner_price_refresh_native_outcome_uncertain")
+                if attempt["reason"] == SUPPLIER_TIMEOUT_REASON:
+                    result["reason"] = SUPPLIER_TIMEOUT_REASON
+                    details = attempt.get("supplier_timeout")
+                    if details is not None and details["job_id"] == self.lease.job:
+                        result["supplier_timeout"] = details
                 return dict(result, state="settled", admitted=True, outcome=attempt["outcome"],
                             attempt_id=attempt["catalogue_attempt_id"],
                             observation_id=attempt["observation_id"] or refresh.current_id)
@@ -315,6 +322,7 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
                             capture=capture, confirm_control=confirm_publication,
                             confirm_locked=lease.confirm_locked_publication,
                             nominate_canary=canary.nominate if canary is not None else None,
+                            timeout_job_id=lease.job if canary is not None else None,
                         )
                 except Exception as error:
                     failure = error

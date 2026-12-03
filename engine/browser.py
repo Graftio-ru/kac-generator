@@ -120,6 +120,25 @@ def _budget_ms(milliseconds):
     return max(1, int(bounded_timeout(milliseconds / 1000) * 1000))
 
 
+@contextmanager
+def _measure_supplier_timeout(url, source, *, wire_url=None):
+    """Measure one call, keeping setup, redirects, recovery and page cleanup separate."""
+    from .search.failure_policy import note_supplier_timeout, supplier_timeout_active
+
+    if not supplier_timeout_active():
+        yield
+        return
+    from playwright.sync_api import TimeoutError as NavigationTimeout
+
+    started = time.monotonic()
+    try:
+        yield
+    except (httpx.TimeoutException, NavigationTimeout) as error:
+        note_supplier_timeout(error, url, source, wire_url=wire_url,
+                              elapsed_seconds=time.monotonic() - started)
+        raise
+
+
 def _supplier_failure(error, url, source):
     """Annotate only at supplier I/O; never classify provider exception text."""
     from .search.failure_policy import FailureContext
@@ -150,7 +169,7 @@ def _supplier_failure(error, url, source):
     if cause:
         error._kac_supplier_failure = FailureContext(source, 'local', cause, time.time(),
             host=(urlparse(url).hostname or '').lower().removeprefix('www.'), route_context=route,
-            transport_error_code=transport_code)
+            transport_error_code=transport_code, supplier_timeout=getattr(error, '_kac_supplier_timeout', None))
     return error
 
 
@@ -195,11 +214,15 @@ def _supplier_http_get_unchecked(url: str, *, max_bytes=None, max_redirects=3) -
         transport_started('supplier_http', url)
         return httpx.get(url, **kwargs)
     except httpx.RequestError as error:
+        from .search.failure_policy import note_supplier_timeout
+        # httpx follows redirects internally here; one wire duration is unavailable.
+        note_supplier_timeout(error, url, 'supplier_http')
         _supplier_failure(error, url, 'supplier_http')
         raise
 
 
 def _bounded_supplier_http_get(url,max_bytes,max_redirects):
+    """Read bounded supplier HTML, measuring each admitted wire request separately."""
     from urllib.parse import urljoin
     from .search.product_identity import canonical_card_url,card_host
     from .search.session import deadline_scope,transport_started,SearchBudgetExceeded
@@ -213,7 +236,10 @@ def _bounded_supplier_http_get(url,max_bytes,max_redirects):
         with deadline_scope(deadline),httpx.Client(**kwargs) as client:
             transport_started('supplier_http',url)
             for hop in range(max_redirects+1):
-                with timed_stage('supplier_http_wire'),client.stream('GET',current,timeout=bounded_timeout(15)) as response:
+                wire_timeout = bounded_timeout(15)
+                with (timed_stage('supplier_http_wire'),
+                      _measure_supplier_timeout(url, 'supplier_http', wire_url=current),
+                      client.stream('GET', current, timeout=wire_timeout) as response):
                     bounded_timeout(1)
                     if response.status_code in {301,302,303,307,308}:
                         target=urljoin(current,response.headers.get('location',''))
@@ -246,7 +272,9 @@ def _bounded_supplier_http_get(url,max_bytes,max_redirects):
         # Recheck after deadline_scope has restored its parent: cancellation and
         # real parent expiry remain authoritative controls.
         bounded_timeout(1)
+        from .search.failure_policy import note_supplier_timeout
         error=httpx.ReadTimeout('Supplier HTTP allocation expired',request=httpx.Request('GET',current))
+        note_supplier_timeout(error, url, 'supplier_http', wire_url=current, allocation=True)
         _supplier_failure(error,url,'supplier_http');raise error from None
     except httpx.RequestError as error:
         _supplier_failure(error,url,'supplier_http');raise
@@ -535,7 +563,8 @@ class Browser:
                 goto_timeout = max(1, int(bounded_timeout(10, minimum=3) * 1000))
                 trace.native_goto_active = True
                 try:
-                    response = page.goto(url, wait_until="commit", timeout=goto_timeout)
+                    with _measure_supplier_timeout(url, 'supplier_navigation'):
+                        response = page.goto(url, wait_until="commit", timeout=goto_timeout)
                 except PlaywrightError as error:
                     failed_goto = error
                     raise

@@ -801,11 +801,13 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
                            refresh: RecordedRefresh, *, browser, image_store: CatalogueImageStore,
                            capture=None, photo_only: bool = False,
                            confirm_control: Callable[[], None] | None = None,
-                           confirm_locked: Callable[[], None] | None = None) -> tuple[dict, SourceObservation | None]:
+                           confirm_locked: Callable[[], None] | None = None,
+                           timeout_job_id: str | None = None) -> tuple[dict, SourceObservation | None]:
     """Run one scheduled price or photo capture, returning its safe report and any committed observation."""
     from . import agent
     from .catalogue import CatalogueStoreError, RecordedRefreshRefused, recorded_refresh_scope
-    from .failure_policy import supplier_card_transport_diagnostic
+    from .failure_policy import (SUPPLIER_TIMEOUT_REASON, recorded_supplier_timeout_scope,
+                                 supplier_card_transport_diagnostic, supplier_timeout_payload)
     from .session import bounded_timeout
 
     bounded_timeout(1)
@@ -816,7 +818,9 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
     # A store error leaves the claim unresolved unless the terminal transaction
     # committed. Neither case may lead to another capture in this invocation.
     observation = None
-    with agent.capture_card_diagnostics() as diagnostics:
+    supplier_timeout = None
+    with (recorded_supplier_timeout_scope(timeout_job_id, refresh.operation_id, refresh.host, refresh.url)
+          as timeout_binding, agent.capture_card_diagnostics() as diagnostics):
         try:
             with recorded_refresh_scope(store, refresh, confirm_control=confirm_control,
                                         confirm_locked=confirm_locked):
@@ -848,6 +852,8 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
             transport = supplier_card_transport_diagnostic(error, refresh.host)
             if transport is not None:
                 outcome, reason = 'network_error', transport['code']
+                if reason == SUPPLIER_TIMEOUT_REASON:
+                    supplier_timeout = supplier_timeout_payload(error, timeout_binding)
             else:
                 outcome, reason = _refresh_diagnostic(diagnostics, refresh.url)
                 if reason == 'no_new_owned_facts':
@@ -858,7 +864,7 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
     if observation is None:
         store.record_refresh_attempt(
             refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
-            outcome=outcome, reason=reason, recorded_refresh=refresh,
+            outcome=outcome, reason=reason, recorded_refresh=refresh, supplier_timeout=supplier_timeout,
         )
     return dict(product_id=refresh.product_id, url=refresh.url, outcome=outcome, reason=reason,
                 image_status=observation.image.status if observation else 'unchanged',
@@ -869,11 +875,14 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
 def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueImageStore, capture=None,
                      confirm_control: Callable[[], None] | None = None,
                      confirm_locked: Callable[[], None] | None = None,
-                     nominate_canary: Callable[[RecordedRefresh], None] | None = None):
+                     nominate_canary: Callable[[RecordedRefresh], None] | None = None,
+                     timeout_job_id: str | None = None):
     """Refresh all heads or nominate one canary head before attempting its reservation."""
     from ..models import SpecPosition
     from .catalogue import RecordedRefresh
 
+    if timeout_job_id is not None and nominate_canary is None:
+        raise ValueError('Supplier timeout diagnostics need a nominated canary')
     report = []
     if nominate_canary is not None:
         selected = store.first_recorded_product()
@@ -895,6 +904,7 @@ def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueIm
                 nominate_canary(refresh)
             result, _ = _refresh_recorded_card(store, identity, position, refresh, browser=browser,
                                                image_store=image_store, capture=capture,
-                                               confirm_control=confirm_control, confirm_locked=confirm_locked)
+                                               confirm_control=confirm_control, confirm_locked=confirm_locked,
+                                               timeout_job_id=timeout_job_id)
             report.append(result)
     return report

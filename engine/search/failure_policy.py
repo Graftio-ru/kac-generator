@@ -1,6 +1,9 @@
 from __future__ import annotations
 """Source-bound failures and passive, finite shared-route corroboration."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+import re
 import time
 
 
@@ -143,6 +146,148 @@ class ResearchInternalFailure(ResearchControlError):
 
 
 
+SUPPLIER_TIMEOUT_REASON = 'supplier_card_network_timeout'
+# Upper bound for an individual measured call, including dispatch delay.
+_MAX_SUPPLIER_TIMEOUT_SECONDS = 120
+_SUPPLIER_TIMEOUT_STAGES = {
+    'ConnectTimeout': 'http_connect',
+    'ReadTimeout': 'http_read',
+    'WriteTimeout': 'http',
+    'PoolTimeout': 'http',
+    'TimeoutException': 'http',
+    'NavigationTimeout': 'browser_navigation',
+    'SearchBudgetExceeded': 'http_allocation',
+}
+
+
+@dataclass(frozen=True)
+class SupplierTimeoutBinding:
+    """Private correlation for exactly one recorded canary capture."""
+
+    job_id: str
+    operation_id: str
+    host: str
+    url: str
+
+
+@dataclass(frozen=True)
+class SupplierTimeoutEvidence:
+    """One typed failure at the real transport boundary, prior to cleanup."""
+
+    binding: SupplierTimeoutBinding
+    timeout_class: str
+    elapsed_seconds: float | None
+
+
+_supplier_timeout_binding: ContextVar[SupplierTimeoutBinding | None] = ContextVar(
+    'recorded_supplier_timeout_binding', default=None,
+)
+
+
+@contextmanager
+def recorded_supplier_timeout_scope(job_id: str | None, operation_id: str, host: str, url: str):
+    """Correlate transport evidence within one private canary, isolated from other callers."""
+    binding = None
+    if job_id is not None:
+        from .product_identity import canonical_card_url, card_host
+
+        canonical = canonical_card_url(url)
+        if canonical and card_host(canonical) == host:
+            binding = SupplierTimeoutBinding(job_id, operation_id, host, canonical)
+    token = _supplier_timeout_binding.set(binding)
+    try:
+        yield binding
+    finally:
+        _supplier_timeout_binding.reset(token)
+
+
+def supplier_timeout_active() -> bool:
+    """Tell the supplier adapter whether to measure the current canary call."""
+    return _supplier_timeout_binding.get() is not None
+
+
+def _valid_supplier_elapsed(value) -> bool:
+    """Accept bounded numeric durations and reject booleans and non-finite data."""
+    return type(value) in (float, int) and 0 <= value <= _MAX_SUPPLIER_TIMEOUT_SECONDS
+
+
+def note_supplier_timeout(error: Exception, url: str, source: str, *, wire_url: str | None = None,
+                          elapsed_seconds: float | None = None, allocation: bool = False) -> None:
+    """Mark a typed local timeout on the exact supplier call for this canary.
+
+    For HTTP, verify the failed request against the individual wire target.
+    The caller may identify exhaustion of its own nested allocation after
+    rechecking the enclosing budget. This carries no measured wire duration.
+    """
+    binding = _supplier_timeout_binding.get()
+    if binding is None:
+        return
+    import httpx
+    from playwright.sync_api import TimeoutError as NavigationTimeout
+    from .product_identity import canonical_card_url, card_host
+
+    if canonical_card_url(url) != binding.url:
+        return
+    if source == 'supplier_http' and isinstance(error, httpx.TimeoutException):
+        expected_url = canonical_card_url(wire_url or url)
+        try:
+            actual_url = canonical_card_url(str(error.request.url))
+        except (RuntimeError, AttributeError):
+            return
+        if not expected_url or actual_url != expected_url or card_host(expected_url) != binding.host:
+            return
+        timeout_class = 'SearchBudgetExceeded' if allocation else type(error).__name__
+        if _SUPPLIER_TIMEOUT_STAGES.get(timeout_class) not in {'http', 'http_connect', 'http_read', 'http_allocation'}:
+            return
+    elif source == 'supplier_navigation' and isinstance(error, NavigationTimeout) and not allocation:
+        timeout_class = 'NavigationTimeout'
+    else:
+        return
+
+    duration = None
+    if not allocation and _valid_supplier_elapsed(elapsed_seconds):
+        duration = round(elapsed_seconds, 6)
+    error._kac_supplier_timeout = SupplierTimeoutEvidence(binding, timeout_class, duration)
+
+
+def supplier_timeout_payload(error: Exception, binding: SupplierTimeoutBinding | None) -> dict | None:
+    """Project private details only from the accepted final failed transport of this capture."""
+    if binding is None:
+        return None
+    context = getattr(error, '_kac_supplier_failure', None)
+    if (type(context) is not FailureContext or context.cause != 'network_timeout'
+            or context.scope != 'local' or context.host != binding.host or context.route_context):
+        return None
+    evidence = context.supplier_timeout
+    if type(evidence) is not SupplierTimeoutEvidence or evidence.binding is not binding:
+        return None
+    stage = _SUPPLIER_TIMEOUT_STAGES.get(evidence.timeout_class)
+    if stage is None or context.source != ('supplier_navigation' if stage == 'browser_navigation' else 'supplier_http'):
+        return None
+    result = dict(job_id=binding.job_id, operation_id=binding.operation_id,
+                  stage=stage, timeout_class=evidence.timeout_class)
+    if evidence.elapsed_seconds is not None:
+        result['elapsed_seconds'] = evidence.elapsed_seconds
+    return result
+
+
+def validate_supplier_timeout_payload(value, event, *, outcome: str, reason: str) -> None:
+    """Validate the optional detail against its exact settled native journal event."""
+    required = {'job_id', 'operation_id', 'stage', 'timeout_class'}
+    if (type(value) is not dict or not required <= value.keys() <= required | {'elapsed_seconds'}
+            or event is None or event['state'] != 'settled'
+            or outcome != 'network_error' or reason != SUPPLIER_TIMEOUT_REASON
+            or type(value['job_id']) is not str or re.fullmatch(r'[a-f0-9]{12}', value['job_id']) is None
+            or value['operation_id'] != event['operation_id']
+            or type(value['timeout_class']) is not str
+            or value['timeout_class'] not in _SUPPLIER_TIMEOUT_STAGES
+            or value['stage'] != _SUPPLIER_TIMEOUT_STAGES[value['timeout_class']]):
+        raise ValueError('Invalid recorded supplier timeout')
+    if 'elapsed_seconds' in value and (
+            value['stage'] == 'http_allocation' or not _valid_supplier_elapsed(value['elapsed_seconds'])):
+        raise ValueError('Invalid recorded supplier timeout duration')
+
+
 @dataclass(frozen=True)
 class FailureContext:
     source: str
@@ -153,8 +298,10 @@ class FailureContext:
     host: str = ''
     route_context: str = ''
     transport_error_code: str = ''
+    supplier_timeout: SupplierTimeoutEvidence | None = None
 
     def diagnostic(self, reason, *, code=None):
+        """Project the existing health fields for caller diagnostics."""
         result = dict(code=code or self.cause, reason=reason, url='',
                       failure_source=self.source, failure_scope=self.scope,
                       failure_cause=self.cause, observed_at=self.observed_at)
