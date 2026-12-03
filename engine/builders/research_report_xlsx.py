@@ -169,13 +169,58 @@ def _offer_key(offer):
     return (offer.url, offer.inn, offer.price_with_vat)
 
 
-def _checked_date(value):
+def _checked_date(value, *, missing: str | None = "Дата не сохранена") -> str | None:
+    """Render a Unix timestamp in UTC or return the sheet's missing-date value."""
     if value is None or value == "":
-        return "Дата не сохранена"
+        return missing
     try:
         return datetime.fromtimestamp(float(value), timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     except (ValueError, TypeError, OverflowError, OSError):
-        return "Дата не сохранена"
+        return missing
+
+
+def _matrix_check_date(check: dict, position: ResearchReportPositionIn) -> str | None:
+    """Render a dated result for this position and supplier, when one is recorded."""
+    from ..search.source_checks import current_quote_finished
+
+    catalogue = check.get('catalogue_snapshot') is True
+    code = check.get('code')
+    if (code == 'catalogue_identity_ambiguous' or check.get('not_attempted')
+            or (not catalogue and code in ('catalogue_unchecked', 'catalogue_deferred'))):
+        return None
+    status = check.get('status')
+    observation_id = check.get('observation_id')
+    if catalogue and status == 'no_match':
+        date = check.get('observed_at')
+    elif ((status == 'found' or (catalogue and status in ('review', 'error')))
+          and check.get('product_presence') == 'observed'
+          and isinstance(observation_id, str) and re.fullmatch(r'[a-f0-9]{32}', observation_id)):
+        date = check.get('observed_at')
+    elif catalogue:
+        # A newer inconclusive result can carry the last proven empty search.
+        date = check.get('prior_no_match_at')
+    else:
+        # Legacy dates require a completed supplier search or a bound quote.
+        dates = []
+        empty_count = check.get('empty_search_queries')
+        empty_at = check.get('empty_search_observed_at')
+        if (check.get('empty_search_xml_code') == '15' and type(empty_count) is int and empty_count > 0
+                and type(empty_at) in (int, float) and 0 < empty_at < math.inf):
+            dates.append(empty_at)
+        individual_count = check.get('individual_queries')
+        checked_at = check.get('checked_at')
+        if (status == 'no_match' and check.get('discovery_complete') is True
+                and check.get('coverage_obligation') == 'individual_confirmed'
+                and check.get('individual_success') is True and check.get('individual_window') == 'below_limit'
+                and type(individual_count) is int and individual_count > 0
+                and type(checked_at) in (int, float) and 0 < checked_at < math.inf):
+            dates.append(checked_at)
+        if current_quote_finished(check, position=position):
+            dates.append(check['checked_at'])
+        date = max(dates, default=None)
+    if type(date) not in (int, float) or not date > 0:
+        return None
+    return _checked_date(date, missing=None)
 
 
 def _article_check_label(
@@ -652,7 +697,7 @@ def build_research_report(
                           offer.url if offer else quote_source or next((i.url for i in issues_by_host.get(host, []) if i.url), ""),
                           shot or (("Нет доступного файла скриншота" if packaged else "В пакете со скриншотами") if offer and offer.screenshot_product else ""),
                           "; ".join(filter(None, [reason, _seller_origin_notice(offer)])), position.review_issue if position.needs_review and not position.review_accepted else "",
-                          _checked_date(check.get('checked_at') or check.get('observed_at')),
+                          _matrix_check_date(check, position),
                           _checked_date(check.get('deferred_at')) if check.get('deferred_at') is not None else "",
                           _checked_date(check.get('retry_at')) if check.get('retry_at') is not None else "",
                           check.get('failure_code', '')]
@@ -666,6 +711,8 @@ def build_research_report(
                 row = matrix_row
                 matrix_row += 1
                 for col, value in enumerate(values, 1):
+                    if col == 14 and value is None:
+                        continue  # Keep a missing check date blank in the workbook.
                     _put(matrix, row, col, value, url=col == 10)
                 if context_link:matrix.cell(row,18).hyperlink=context_link
                 matrix.cell(row, 7).number_format = '#,##0.00'

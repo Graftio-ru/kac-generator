@@ -897,6 +897,7 @@ class CatalogueStore:
        or not 0<evidence['generation']<=acquisition.generation):return None
    return item
  def publish_coverage(self,product_id,host,*,status,observed_at=None,reason='',product_presence='unknown',observation_id=None,diagnostics=None,acquisition=None,deferred_check=None):
+  """Publish coverage under its lease and retain the prior empty search until new evidence."""
   if deferred_check is not None:deferred_check=safe_deferred_check(deferred_check,host)
   _host(host);_text(reason,2048,empty=True)
   if status not in {'unknown','deferred','error','review','found','no_match'} or product_presence not in {'unknown','observed'}:raise ValueError('Invalid coverage')
@@ -907,23 +908,41 @@ class CatalogueStore:
   with self._connection(True) as db:
    if acquisition is not None and not self._admitted(db,acquisition,product_id):return False
    self._known(db,product_id)
-   if not db.execute('SELECT 1 FROM coverage WHERE product_id=? AND host=?',(product_id,host)).fetchone():raise ValueError('Unconfigured coverage resource')
+   row = db.execute('SELECT host,payload FROM coverage WHERE product_id=? AND host=?',(product_id,host)).fetchone()
+   if row is None:raise ValueError('Unconfigured coverage resource')
+   current = self._coverage(row)
    if observation_id:
     observed=db.execute('SELECT * FROM observations WHERE id=? AND product_id=? AND host=?',(observation_id,product_id,host)).fetchone()
     if not observed:raise ValueError('Coverage observation missing')
     if observed_at!=observed['observed_at']:raise ValueError('Coverage date differs from source')
     if status=='found' and (product_presence!='observed' or self._observation(observed)['state']!='observed' or self._observation(observed)['raw_amount'] is None):raise ValueError('Found coverage must bind actual source facts')
     if status=='found' and not db.execute('SELECT 1 FROM heads WHERE product_id=? AND current_id=?',(product_id,observation_id)).fetchone():raise ValueError('Found coverage cannot restore historical observation')
-   current=self._decode(db.execute('SELECT payload FROM coverage WHERE product_id=? AND host=?',(product_id,host)).fetchone()[0])
    if current.get('observed_at') and (observed_at is None or observed_at<current['observed_at']):return False
    payload=dict(status=status,observed_at=observed_at,reason=reason,product_presence=product_presence,observation_id=observation_id,diagnostics=safe_diagnostics(diagnostics))
    if deferred_check is not None:payload['deferred_check']=deferred_check
+   if status != 'no_match' and not observation_id:
+    # A result without a completed search or bound observation leaves the
+    # previous empty search as confirmed evidence for this product and host.
+    previous_empty_search = (current['observed_at'] if current['status'] == 'no_match'
+                             else current.get('prior_no_match_at'))
+    if previous_empty_search is not None:
+     payload['prior_no_match_at'] = _stamp(previous_empty_search)
    db.execute('UPDATE coverage SET payload=? WHERE product_id=? AND host=?',(_json(payload),product_id,host));self._revision(db);return True
  def _coverage(self,row):
+  """Decode persisted coverage and validate the prior result on inconclusive rows."""
   payload=self._decode(row['payload'])
   if payload.get('deferred_check') is not None:
    try:safe_deferred_check(payload['deferred_check'],row['host'])
    except ValueError:raise CatalogueStoreError('Catalogue supplier deferral is corrupt') from None
+  if 'prior_no_match_at' in payload:
+   try:
+    prior = _stamp(payload['prior_no_match_at'])
+    observed = _stamp(payload.get('observed_at'))
+    if (payload.get('status') not in ('unknown', 'deferred', 'review', 'error')
+        or payload.get('observation_id') or prior > observed):
+     raise ValueError('Invalid prior empty search')
+   except (OverflowError, ValueError):
+    raise CatalogueStoreError('Catalogue prior empty search is corrupt') from None
   return payload
  def _identity(self,raw,product_id):
   try:
