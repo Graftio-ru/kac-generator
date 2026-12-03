@@ -10,7 +10,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Callable, TYPE_CHECKING
+from typing import Callable, Literal, TYPE_CHECKING
 from concurrent.futures import CancelledError
 
 from .catalogue import ProductIdentity, SourceObservation, ImageEvidence
@@ -508,6 +508,32 @@ def _native_review_or_firm_price(position, snapshot, *, image_store):
     return _conditional_snapshot_price(position,facts) or _owned_firm_card_price(facts,image_store)
 
 
+def _recorded_review_or_firm_price(position, snapshot, *, refresh: RecordedRefresh, image_store):
+    """Confirm the fresh retained card before model extraction, leaving conditional cash for review."""
+    from ..source_quote import verified_owned_text
+    from .catalogue import RecordedRefreshRefused
+    from .product_identity import canonical_card_url
+
+    facts = _validated_snapshot_facts(position, snapshot, image_store)
+    proof = facts['identity_evidence']
+    requested = canonical_card_url(refresh.url)
+    actual = canonical_card_url(facts['url'])
+    if (canonical_card_url(facts['requested_url']) != requested
+            or proof.get('source_url') != requested or proof.get('canonical_url') != actual
+            or proof.get('host') != refresh.host or proof.get('observed_at') != facts['captured_at']):
+        raise CataloguePublicationError('catalogue_source_binding_invalid')
+    if facts['captured_at'] < refresh.attempted_at:
+        raise RecordedRefreshRefused('refresh_stale_observation')
+    source = facts.get('http_source') or facts.get('rendered_source')
+    try:
+        verified_owned_text(facts['text'], source, url=facts['url'], observed_at=facts['captured_at'])
+    except (OSError, KeyError, TypeError, ValueError):
+        raise CataloguePublicationError('catalogue_source_binding_invalid') from None
+    if _conditional_snapshot_price(position, facts) is not None:
+        raise RecordedRefreshRefused('refresh_conditional_price_review')
+    return _owned_firm_card_price(facts, image_store)
+
+
 def _explicit_conditional_price(store, identity, observation_id, position, snapshot, *, image_store):
     """Recheck the spent action and durable owned link, then return conditional evidence only."""
     from .known_capture_intent import require_owned_observation_link
@@ -597,13 +623,15 @@ def _neutral_facts(record, requested_url, root):
         screenshot_context=record.get('screenshot_context',''),context_capture_evidence=record.get('context_capture_evidence') or {},
         context_capture_review_reason=record.get('context_capture_review_reason') or 'native_pre_admission_capture_missing')
 
-_NATIVE_SOURCE_PRICE = ContextVar('catalogue_native_source_price', default=False)
+_NATIVE_SOURCE_PRICE: ContextVar[Literal['ordinary', 'recorded'] | None] = ContextVar(
+    'catalogue_native_source_price', default=None,
+)
 
 
 @contextmanager
-def native_source_price_scope():
-    """Enable owned-price policy for one ordinary scheduled card capture."""
-    token = _NATIVE_SOURCE_PRICE.set(True)
+def native_source_price_scope(*, recorded: bool = False):
+    """Use owned-price extraction for ordinary acquisition or fenced recorded-price work."""
+    token = _NATIVE_SOURCE_PRICE.set('recorded' if recorded else 'ordinary')
     try:
         yield
     finally:
@@ -636,7 +664,15 @@ def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store
     records=[]
     if type(photo_only) is not bool:raise ValueError('Explicit photo publication mode required')
     native_source_price = _NATIVE_SOURCE_PRICE.get()
-    if native_source_price and (photo_only or capture is None or acquisition is None):
+    if native_source_price == 'recorded':
+        from .catalogue import _RECORDED_REFRESH
+        reservation = _RECORDED_REFRESH.get()
+        if (photo_only or capture is None or acquisition is not None
+                or reservation is None or reservation[0] is not store
+                or (reservation[1].product_id, reservation[1].url, reservation[1].operation_id)
+                != (identity.key, url, observation_id)):
+            raise ValueError('Recorded source-price mode needs its exact maintenance reservation')
+    elif native_source_price and (photo_only or capture is None or acquisition is None):
         raise ValueError('Owned source-price mode needs an ordinary acquisition')
     source_review = []
     if photo_only:
@@ -694,7 +730,11 @@ def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store
     else:
         from functools import partial
         options = {}
-        if native_source_price:
+        if native_source_price == 'recorded':
+            options.update(source_price=partial(_recorded_review_or_firm_price, position, refresh=reservation[1],
+                                                image_store=image_store),
+                           on_source_review=source_review.append)
+        elif native_source_price:
             options.update(source_price=partial(_native_review_or_firm_price, position, image_store=image_store),
                            on_source_review=source_review.append)
         elif capture is not None and acquisition is not None and active_intent() is not None:

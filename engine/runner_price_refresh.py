@@ -235,12 +235,41 @@ class _CanaryRun:
         return dict(result, state="skipped", admitted=False, outcome=outcome)
 
 
+def _model_failure_receipt(error: BaseException, job: str) -> dict | None:
+    """Expose only allowlisted diagnostic codes and HTTP metadata from the owning job."""
+    from .llm import LLMUnavailable, ModelOutputInvalid
+    from .search.card_batch import RecordedCardModelUnavailable
+
+    if isinstance(error, RecordedCardModelUnavailable):
+        return {"type": "recorded_card_model_unavailable"}
+    if not isinstance(error, (LLMUnavailable, ModelOutputInvalid)):
+        return None
+    diagnostic = error.diagnostic()
+    kind = diagnostic.get("code")
+    if type(kind) is not str or kind not in {"llm_unavailable", "llm_operation_failed", "llm_insufficient_balance",
+                    "llm_auth_error", "model_output_invalid", "card_extraction_model_invalid"}:
+        return None
+    result = {"type": kind}
+    status = diagnostic.get("http_status")
+    if type(status) is int and 400 <= status <= 599:
+        result["http_status"] = status
+        details = diagnostic.get("cloudru_http_error")
+        if type(details) is dict and details.get("job_id") == job and details.get("http_status") == status:
+            from .cloudru import _ERROR_CODES, _ERROR_TYPES
+
+            for field, permitted in (("provider_code", _ERROR_CODES), ("provider_type", _ERROR_TYPES)):
+                value = details.get(field)
+                if type(value) is str and value in permitted:
+                    result[field] = value
+    return result
+
+
 def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: _PriceRefreshLease,
                     *, canary: _CanaryRun | None):
     """Return native outcomes after cleanup, with a work-only deadline for canary capture."""
     from .llm import LLMRequestGuard
     from .search.card_attachments import collect_current
-    from .search.catalogue_producer import refresh_recorded
+    from .search.catalogue_producer import native_source_price_scope, refresh_recorded
 
     soft_deadline = lease.monotonic_deadline - _CANARY_FINALIZATION_SECONDS if canary else None
 
@@ -280,12 +309,13 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
         try:
             with browser as active_browser, deadline_scope(soft_deadline):
                 try:
-                    prices = refresh_recorded(
-                        store, browser=active_browser, image_store=runner.native._catalogue_image_store(),
-                        capture=capture, confirm_control=confirm_publication,
-                        confirm_locked=lease.confirm_locked_publication,
-                        nominate_canary=canary.nominate if canary is not None else None,
-                    )
+                    with native_source_price_scope(recorded=True):
+                        prices = refresh_recorded(
+                            store, browser=active_browser, image_store=runner.native._catalogue_image_store(),
+                            capture=capture, confirm_control=confirm_publication,
+                            confirm_locked=lease.confirm_locked_publication,
+                            nominate_canary=canary.nominate if canary is not None else None,
+                        )
                 except Exception as error:
                     failure = error
                     # A nested transport can report budget expiry itself. Classify
@@ -365,6 +395,9 @@ def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: 
             snapshot["error_code"] = ("runner_price_refresh_canary_budget"
                                       if isinstance(failure, _CanaryBudgetExpired)
                                       else "runner_price_refresh_stopped")
+            model_failure = _model_failure_receipt(failure, job)
+            if model_failure is not None:
+                snapshot["model_failure"] = model_failure
         ack = lease.action("complete", manifest=[], public_snapshot=snapshot, outcome=status)
         # CONTROL can observe a cancellation between final renewal and complete.
         states = {status, "cancelled"} if status == "done" else {status}

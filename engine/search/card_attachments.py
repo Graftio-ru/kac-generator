@@ -195,7 +195,12 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
                 data,error=extract_batch([snapshot])[snapshot.card_id]
                 if error is not None:raise error
             except ModelOutputInvalid as error:
-                if (owned_amount is None or on_source_review is None
+                from .catalogue_producer import _NATIVE_SOURCE_PRICE
+
+                # Recorded work must preserve the typed failure. Its reservation
+                # cannot persist an ordinary acquisition's raw-price review.
+                if (_NATIVE_SOURCE_PRICE.get() == 'recorded'
+                        or owned_amount is None or on_source_review is None
                         or isinstance(error, CardBatchInputLimit)):
                     raise
                 bounded_timeout(1)

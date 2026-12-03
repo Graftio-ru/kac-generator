@@ -8,12 +8,20 @@ from collections import deque
 import hashlib,json,threading,time,uuid
 import sys
 from .failure_policy import ResearchControlError
-from ..llm import ModelOutputInvalid
+from ..llm import LLMUnavailable, ModelOutputInvalid
 
 class CardBatchInputLimit(ModelOutputInvalid):
  def __init__(self):super().__init__('invalid_schema')
  def diagnostic(self):
   return {**super().diagnostic(),'code':'extract_failed','reason':'Данные карточки превышают ограничение пакета; извлечение не запускалось','batch_input_rejected':True}
+
+
+class RecordedCardModelUnavailable(LLMUnavailable):
+    """The recorded-price execution cannot provide the required strict model route."""
+
+    def __init__(self):
+        """Mark refusal before sending model input, without leaking any configuration detail."""
+        super().__init__('Строгая модель недоступна для обновления сохранённой карточки')
 
 
 _KNOWN_FIELDS={'product_title','matches_requested_product','match_reason','price_unit','listed_price_with_vat','price_with_vat','package_quantity','listed_price_covers_multiple_requested_units','seller_inn','region_status','region_evidence','city','moscow_pickup'}
@@ -86,10 +94,8 @@ def _strict_giga_schema(requests, approved):
     from ..cloudru import gigachat_card_configured
     from ..llm import captured_request_guard
 
-    if not gigachat_card_configured():
-        return None
     guard = captured_request_guard()
-    if guard is None or guard.run_limits is not None:
+    if guard is None or guard.run_limits is not None or not gigachat_card_configured():
         return None
     request, = requests
     fields = request['unresolved_fields']
@@ -101,6 +107,18 @@ def _strict_giga_schema(requests, approved):
             'required':['id','extraction'], 'additionalProperties':False}
     return {'type':'object', 'properties':{'cards':{'type':'array', 'items':item}},
             'required':['cards'], 'additionalProperties':False}
+
+
+def _refuse_recorded_model(requests, approved):
+    """Distinguish a local approval refusal from unavailable strict execution authority."""
+    from ..llm import captured_request_guard
+    from .catalogue import RecordedRefreshRefused
+
+    guard = captured_request_guard()
+    if (len(requests) == 1 and guard is not None and guard.run_limits is None
+            and requests[0]['id'] not in approved):
+        raise RecordedRefreshRefused('refresh_card_model_not_applicable')
+    raise RecordedCardModelUnavailable()
 
 
 def _strict_giga_fields(supplied, request):
@@ -206,14 +224,17 @@ def batch_payload(snapshots):
  return requests,json.dumps({'cards':requests},ensure_ascii=False)
 
 def extract_batch(snapshots):
- """Call the model with exact card IDs and the scoped Giga schema when eligible."""
+ """Use exact card IDs and require the approved strict route for recorded refresh."""
  from ..llm import complete_json,ModelOutputInvalid,MODEL_OPERATION_TIMEOUT_SECONDS
+ from .catalogue_producer import _NATIVE_SOURCE_PRICE
  from .agent import EXTRACT_SYSTEM,_validate_extraction_fields
  requests=[extraction_request(snapshot) for snapshot in snapshots]
  system,approved=_prepare_native_model_cards(requests,EXTRACT_SYSTEM)
  payload=json.dumps({'cards':requests},ensure_ascii=False)
  if len(payload)>60000:raise CardBatchInputLimit()
  strict_schema=_strict_giga_schema(requests,approved)
+ if strict_schema is None and _NATIVE_SOURCE_PRICE.get() == 'recorded':
+  _refuse_recorded_model(requests,approved)
  options={}
  if strict_schema is not None:
   system=_GIGA_CARD_SYSTEM

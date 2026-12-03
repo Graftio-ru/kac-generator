@@ -19,6 +19,7 @@ _LOG = logging.getLogger(__name__)
 _ERROR_BODY_LIMIT = 16 * 1024
 _OFFICIAL_HOST = 'foundation-models.api.cloud.ru'
 _COMPLETIONS_PATH = '/v1/chat/completions'
+# Retain the former fixed label for historical usage events.
 GIGA_CARD_MODEL = 'ai-sage/GigaChat3-10B-A1.8B'
 _ERROR_CODES = frozenset({
     'model_not_found', 'invalid_request', 'invalid_provider_config',
@@ -39,12 +40,41 @@ def _official_completions(url: str) -> bool:
                    f'https://{_OFFICIAL_HOST}:443{_COMPLETIONS_PATH}'}
 
 
-def gigachat_card_configured():
-    """Recognize the explicit card opt-in on an official direct Cloud.ru executor."""
+class CardExtractionModelInvalid(LLMUnavailable):
+    """The configured strict-card identifier is malformed; no request was sent."""
+
+    def __init__(self):
+        """Report a safe configuration error without exposing the configured value."""
+        super().__init__('Некорректный ID модели в CLOUDRU_CARD_EXTRACTION_MODEL')
+
+    def diagnostic(self):
+        """Give the existing service receipt an explicit configuration failure type."""
+        return {**super().diagnostic(), 'code': 'card_extraction_model_invalid',
+                'failure_cause': 'card_extraction_model_invalid'}
+
+
+def configured_card_model_id() -> str | None:
+    """Validate the configured ID, using the existing durable usage label length limit."""
+    model = settings.cloudru_card_extraction_model
+    if model == '':
+        return None
+    if type(model) is not str or len(model) > 128 or not _MODEL_ID.fullmatch(model):
+        raise CardExtractionModelInvalid()
+    return model
+
+
+def active_card_model_id() -> str | None:
+    """Resolve the opt-in only on the official direct Cloud.ru executor route."""
     endpoint = settings.cloudru_base_url.rstrip('/') + '/chat/completions'
-    return (settings.cloudru_card_extraction_model == GIGA_CARD_MODEL
-            and settings.runner_role == 'executor' and settings.llm_provider.lower() == 'cloudru'
-            and _official_completions(endpoint) and not settings.cloudru_proxy_server.strip())
+    if (settings.runner_role != 'executor' or settings.llm_provider.lower() != 'cloudru'
+            or not _official_completions(endpoint) or settings.cloudru_proxy_server.strip()):
+        return None
+    return configured_card_model_id()
+
+
+def gigachat_card_configured() -> bool:
+    """Keep the original route probe available while deriving opt-in from the configured ID."""
+    return active_card_model_id() is not None
 
 
 def _error_fields(response: httpx.Response) -> dict[str, str]:
@@ -202,15 +232,19 @@ def _request(payload,timeout_seconds,*,output_kind='json',compatible_models=None
 @guarded_llm
 def complete_json(prompt, system, smart, max_tokens, images, timeout_seconds,
                   response_schema=None, *, gigachat_card=False):
-    """Use the configured general model or the allowlisted native card-only override."""
+    """Use the general model or the configured ID on the approved strict-card route."""
+    card_model = None
     if gigachat_card:
         from .llm import captured_request_guard
         from .search.catalogue_producer import _NATIVE_SOURCE_PRICE
 
         guard = captured_request_guard()
-        if (images or smart or not response_schema or not gigachat_card_configured()
-                or not _NATIVE_SOURCE_PRICE.get() or guard is None or guard.run_limits is not None):
+        if (images or smart or not response_schema or not _NATIVE_SOURCE_PRICE.get()
+                or guard is None or guard.run_limits is not None):
             raise LLMUnavailable('Условия отправки строгого ответа карточки Cloud.ru изменились')
+        card_model = active_card_model_id()
+        if card_model is None:
+            raise LLMUnavailable('Строгий маршрут карточки Cloud.ru отключён или недопустим')
     system = system or 'Ты помощник сметчика. Отвечай только валидным JSON.'
     if 'json' not in (system + prompt).lower():
         system += ' Ответ верни в формате JSON.'
@@ -222,12 +256,14 @@ def complete_json(prompt, system, smart, max_tokens, images, timeout_seconds,
     model = (settings.cloudru_model_vision if images else
              settings.cloudru_model_smart if smart else settings.cloudru_model_fast)
     compatible = settings.cloudru_vision_fallback_models if images else settings.cloudru_text_fallback_models
-    if gigachat_card:
-        model = GIGA_CARD_MODEL
+    model_kind = 'vision' if images else 'text_smart' if smart else 'text_fast'
+    if card_model is not None:
+        model = card_model
         compatible = None
+        model_kind = None
     # Extraction is a fast JSON task. The live independent text request
     # exceeded 120s without an explicit thinking toggle; disabled completed.
-    fast_deepseek = (not images and not smart
+    fast_deepseek = (card_model is None and not images and not smart
                     and model.casefold() == 'deepseek-ai/deepseek-v4-flash')
     # Qwen's published generation configuration uses sampling. Greedy JSON
     # decoding looped into invented metadata on the live specification pages.
@@ -243,7 +279,7 @@ def complete_json(prompt, system, smart, max_tokens, images, timeout_seconds,
             if response_schema is not None else {'type': 'json_object'}),
         'messages': [{'role': 'system', 'content': system},
                      {'role': 'user', 'content': blocks if images else prompt}],
-    }, timeout_seconds,compatible_models=compatible,model_kind='vision' if images else 'text_smart' if smart else 'text_fast')
+    }, timeout_seconds,compatible_models=compatible,model_kind=model_kind)
     from .cloudru_failover import parsed_metadata
     return parsed_metadata(_parse_model_json(content,provider='cloudru',strict=gigachat_card),content)
 

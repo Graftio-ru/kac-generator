@@ -911,15 +911,22 @@ def _research_store():
 
 
 def _research_policy():
-    """Recognize the fixed card model in telemetry, including on CONTROL with opt-in off."""
-    from .cloudru import GIGA_CARD_MODEL
+    """Recognize configured usage and the historical card model in frozen job policies."""
+    from .cloudru import CardExtractionModelInvalid, GIGA_CARD_MODEL, configured_card_model_id
     from .research_publication import STAGES, PLAIN_LABELS
     def models(*names):
         """List configured model labels in stable order without duplicates."""
         return list(dict.fromkeys(str(getattr(settings, name, '')) for name in names))
     cloudru = models('cloudru_model_fast','cloudru_model_smart','cloudru_model_vision','cloudru_model_ocr')
+    cloudru.append(GIGA_CARD_MODEL)
+    try:
+        card_model = configured_card_model_id()
+    except CardExtractionModelInvalid:
+        card_model = None  # The strict route rejects invalid config; never register its raw value.
+    if card_model is not None:
+        cloudru.append(card_model)
     return {'stages': STAGES, 'labels': PLAIN_LABELS, 'usage': {
-        'cloudru': list(dict.fromkeys([*cloudru, GIGA_CARD_MODEL])),
+        'cloudru': list(dict.fromkeys(cloudru)),
         'deepseek': models('deepseek_model_fast','deepseek_model_smart','deepseek_model_vision'),
         'anthropic': models('model_fast','model_smart')}}
 
@@ -1051,7 +1058,7 @@ def _catalogue_image_store():
 def _catalogue_frontier_runtime(search_route=None):
     """Bind the effective card-only route without changing disabled frontier fingerprints."""
     import hashlib,json
-    from .cloudru import GIGA_CARD_MODEL, gigachat_card_configured
+    from .cloudru import CardExtractionModelInvalid, active_card_model_id
     from .search.supplier_discovery import discovery_intent_key
     fields={'anthropic':('model_fast','model_smart'),
         'deepseek':('deepseek_model_fast','deepseek_model_smart','deepseek_base_url'),
@@ -1065,8 +1072,13 @@ def _catalogue_frontier_runtime(search_route=None):
         strategies=('own_or_serp','serp_only','own_only'),
         provider=settings.llm_provider,models=model_intent,
         cache_owner=str(CACHE_DIR.resolve()))
-    if gigachat_card_configured():
-        runtime['card_extraction_model'] = GIGA_CARD_MODEL
+    try:
+        card_model = active_card_model_id()
+    except CardExtractionModelInvalid:
+        runtime['card_extraction_model_state'] = 'invalid'
+    else:
+        if card_model is not None:
+            runtime['card_extraction_model'] = card_model
     return runtime
 
 

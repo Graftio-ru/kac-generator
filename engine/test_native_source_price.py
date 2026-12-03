@@ -587,7 +587,7 @@ class NativeSourcePriceTests(unittest.TestCase):
         post.assert_called_once()
 
     def test_other_card_routes_keep_original_format(self):
-        """Mixed batches, other models, capped runs and custom routes do not acquire a strict schema."""
+        """Mixed batches, disabled settings, capped runs and custom routes keep their format."""
         from . import cloudru
 
         first = self.snapshot()
@@ -597,7 +597,6 @@ class NativeSourcePriceTests(unittest.TestCase):
             ([first, second], None, {}),
             ([first], llm.LLMRequestGuard(run_limits=caps), {}),
             ([first], None, {'cloudru_card_extraction_model':''}),
-            ([first], None, {'cloudru_card_extraction_model':'invalid-operator-value'}),
             ([first], None, {'runner_role':'control'}),
             ([first], None, {'cloudru_base_url':'https://compat.example/v1'}),
         ):
@@ -621,7 +620,7 @@ class NativeSourcePriceTests(unittest.TestCase):
 
         for request in ({}, {'smart':True}, {'images':['fixture.png']}):
             wires = []
-            for value in ('', cloudru.GIGA_CARD_MODEL):
+            for value in ('', cloudru.GIGA_CARD_MODEL, 'fixture-org/strict-json-v2', 'invalid model'):
                 with (self.giga_card_runtime(cloudru_card_extraction_model=value),
                       patch.object(cloudru,'_deepseek_image_block',return_value={'type':'image_url','image_url':{}}),
                       patch.object(cloudru,'provider_post', return_value=self.giga_completion('{"value":1}')) as post):
@@ -629,6 +628,8 @@ class NativeSourcePriceTests(unittest.TestCase):
                 post.assert_called_once()
                 wires.append(post.call_args.kwargs['json'])
             self.assertEqual(wires[0], wires[1])
+            self.assertEqual(wires[0], wires[2])
+            self.assertEqual(wires[0], wires[3])
             self.assertNotEqual(wires[1]['model'], cloudru.GIGA_CARD_MODEL)
 
     def test_control_knows_usage_with_opt_in_off_and_worker_binds_activated_route(self):
@@ -639,14 +640,71 @@ class NativeSourcePriceTests(unittest.TestCase):
         with self.giga_card_runtime(runner_role='control',cloudru_card_extraction_model=''):
             control_policy = app._research_policy()
             self.assertNotIn('card_extraction_model', app._catalogue_frontier_runtime())
-        with self.giga_card_runtime(cloudru_card_extraction_model='invalid-operator-value'):
-            self.assertNotIn('card_extraction_model', app._catalogue_frontier_runtime())
+        with self.giga_card_runtime(cloudru_card_extraction_model='invalid value'):
+            invalid = app._catalogue_frontier_runtime()
+            self.assertNotIn('card_extraction_model', invalid)
+            self.assertEqual(invalid['card_extraction_model_state'], 'invalid')
+            self.assertNotIn('invalid value', app._research_policy()['usage']['cloudru'])
         with self.giga_card_runtime():
             self.assertEqual(app._catalogue_frontier_runtime()['card_extraction_model'], cloudru.GIGA_CARD_MODEL)
             self.assertEqual(config.settings.cloudru_model_fast, 'deepseek-ai/DeepSeek-V4-Flash')
         event = {'stage':'llm_usage','provider':'cloudru','model':cloudru.GIGA_CARD_MODEL,
                  'input_tokens':15,'output_tokens':7,'cache_hit_tokens':0}
         self.assertEqual(ResearchStore._sanitize(event, control_policy), event)
+
+    def test_configured_alternate_strict_card_is_the_wire_and_usage_model(self):
+        """Recognize the configured ID in the strict request, usage event and frozen policy."""
+        from . import app, cloudru, telemetry
+        from .research_store import ResearchStore
+
+        model = 'fixture-org/strict-json-v2'
+        snapshot = self.snapshot()
+        answer = {'cards': [{'id': snapshot.card_id, 'extraction': {
+            'price_unit': 'шт', 'listed_price_with_vat': 120, 'seller_inn': None,
+        }}]}
+        usage = {'prompt_tokens': 9, 'completion_tokens': 4}
+        response = httpx.Response(200, json={'choices': [
+            {'finish_reason': 'stop', 'message': {'content': json.dumps(answer)}},
+        ], 'usage': usage})
+        with (self.giga_card_runtime(cloudru_card_extraction_model=model),
+              telemetry.capture_metrics() as metrics,
+              patch.object(cloudru, 'provider_post', return_value=response) as post):
+            selected, error = card_batch.extract_batch([snapshot])[snapshot.card_id]
+            policy = app._research_policy()
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs['json']['model'], model)
+        self.assertIs(post.call_args.kwargs['json']['response_format']['json_schema']['strict'], True)
+        self.assertIsNone(error)
+        self.assertEqual(selected['listed_price_with_vat'], 120)
+        self.assertNotIn('price_with_vat', selected)
+        event, = [event for event in metrics.events if event['stage'] == 'llm_usage']
+        self.assertEqual(event['model'], model)
+        self.assertEqual(ResearchStore._sanitize(event, policy), event)
+        self.assertIn('cloudru:'+model, metrics.summary()['llm_usage'])
+        with self.giga_card_runtime(runner_role='control', cloudru_card_extraction_model=model):
+            self.assertEqual(ResearchStore._sanitize(event, app._research_policy()), event)
+            self.assertNotIn('card_extraction_model', app._catalogue_frontier_runtime())
+
+    def test_alternate_card_model_cannot_reuse_old_frontier_authority(self):
+        """Changing only the configured wire ID invalidates a prior frontier grant."""
+        from . import app, cloudru
+        from .search.acquisition_source_intent import IntentInvalid, components, verify
+
+        sources = components(Path(app.__file__).parent)
+        with self.giga_card_runtime(cloudru_card_extraction_model=cloudru.GIGA_CARD_MODEL):
+            original = app._catalogue_frontier_runtime()
+            grant = app._catalogue_source_attestation()
+        frontier = {'route_intent_sha256': grant['legacy_sha256']}
+        self.assertEqual(verify(grant, original, sources, frontier), grant)
+        model = 'fixture-org/strict-json-v2'
+        with self.giga_card_runtime(cloudru_card_extraction_model=model):
+            alternate = app._catalogue_frontier_runtime()
+            alternate_intent = app._catalogue_source_attestation()
+        self.assertEqual(alternate['card_extraction_model'], model)
+        self.assertEqual(alternate, {**original, 'card_extraction_model': model})
+        self.assertNotEqual(grant['runtime_sha256'], alternate_intent['runtime_sha256'])
+        with self.assertRaisesRegex(IntentInvalid, 'acquisition_source_changed'):
+            verify(grant, alternate, sources, frontier)
 
     def test_previous_source_seal_reads_without_authorizing_current_schema(self):
         """Read an older v7 digest, while current execution still requires the added adapter."""
