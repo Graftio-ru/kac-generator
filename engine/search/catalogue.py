@@ -840,8 +840,8 @@ class CatalogueStore:
   if not price_on_request and (observation.state != 'observed' or observation.raw_amount is None):
    raise RecordedRefreshRefused('no_new_owned_facts')
 
- def _read_recorded_refresh(self, db, refresh: RecordedRefresh, *, operation_only: bool = False):
-  """Read the newest scheduled event for the card or for one exact operation."""
+ def _read_recorded_refresh_attempt(self, db, refresh: RecordedRefresh, *, operation_only: bool = False):
+  """Read the newest scheduled attempt for a card or for one exact operation."""
   query = ("SELECT * FROM attempts WHERE product_id=? AND host=? AND url=? "
            "AND json_type(payload,'$.recorded_refresh') IS NOT NULL")
   params = (refresh.product_id, refresh.host, refresh.url)
@@ -849,7 +849,15 @@ class CatalogueStore:
    query += " AND json_extract(payload,'$.recorded_refresh.operation_id')=?"
    params += (refresh.operation_id,)
   row = db.execute(query + ' ORDER BY id DESC LIMIT 1', params).fetchone()
-  return self._stored_attempt(row)['recorded_refresh'] if row is not None else None
+  return self._stored_attempt(row) if row is not None else None
+
+ def read_recorded_refresh_attempt(self, refresh: RecordedRefresh) -> dict | None:
+  """Read durable admission or settlement for the nominated operation and starting head."""
+  with self._connection() as db:
+   attempt = self._read_recorded_refresh_attempt(db, refresh, operation_only=True)
+   if attempt is not None and attempt['recorded_refresh']['current_id'] != refresh.current_id:
+    raise CatalogueConflict('Recorded refresh starting observation differs')
+   return attempt
 
  def _has_pending_card_operation(self, db, refresh: RecordedRefresh) -> bool:
   """Read unresolved ordinary claims for this card without changing their state."""
@@ -877,12 +885,12 @@ class CatalogueStore:
    head = self._recorded_head(db, refresh)
    if head is None or head['current_id'] != refresh.current_id:
     return 'refresh_head_changed'
-   latest = self._read_recorded_refresh(db, refresh)
-   if latest is not None and latest['state'] == 'pending':
+   latest = self._read_recorded_refresh_attempt(db, refresh)
+   if latest is not None and latest['recorded_refresh']['state'] == 'pending':
     return 'refresh_prior_operation_unknown'
    if self._has_pending_card_operation(db, refresh):
     return 'refresh_prior_operation_unknown'
-   if self._read_recorded_refresh(db, refresh, operation_only=True) is not None:
+   if self._read_recorded_refresh_attempt(db, refresh, operation_only=True) is not None:
     return 'refresh_operation_already_recorded'
    self._write_recorded_refresh(db, refresh, state='pending', outcome='unknown',
                                 reason='refresh_capture_pending')
@@ -911,7 +919,8 @@ class CatalogueStore:
  def _settle_recorded_refresh(self, db, refresh: RecordedRefresh, *, outcome: str, reason: str,
                               observation_id: str | None = None, source_url: str | None = None):
   """Settle a matching reservation in the caller's transaction, including any price update."""
-  event = self._read_recorded_refresh(db, refresh, operation_only=True)
+  attempt = self._read_recorded_refresh_attempt(db, refresh, operation_only=True)
+  event = attempt['recorded_refresh'] if attempt is not None else None
   if event is None or event['state'] != 'pending' or event['current_id'] != refresh.current_id:
    raise CatalogueConflict('Recorded refresh claim is unavailable')
   self._write_recorded_refresh(db, refresh, state='settled', outcome=outcome, reason=reason,
@@ -1212,6 +1221,35 @@ class CatalogueStore:
  def all_snapshot(self,*,include_history=False):
   """Managed background inventory; current canonical products in one revision."""
   return self.read_snapshot(None,include_history=include_history)
+ def first_recorded_product(self) -> dict | None:
+  """Read the identity and one validated head in stable primary-key order."""
+  with self._connection() as db:
+   head = db.execute('SELECT * FROM heads ORDER BY product_id,host,url LIMIT 1').fetchone()
+   if head is None:
+    return None
+   product = db.execute('SELECT identity FROM products WHERE id=?',(head['product_id'],)).fetchone()
+   if product is None:
+    raise CatalogueStoreError('Broken catalogue head')
+   rows = db.execute('SELECT * FROM observations WHERE product_id=? AND id IN (?,?)',
+                     (head['product_id'],head['current_id'],head['last_good_id']))
+   observations = {row['id']:self._observation(row) for row in rows}
+   return dict(product_id=head['product_id'], identity=self._identity(product['identity'],head['product_id']),
+               heads=self._snapshot_heads([head],observations))
+
+ def _snapshot_heads(self, head_rows, observations) -> list[dict]:
+  """Resolve and validate current and last-good references from one catalogue read."""
+  heads = []
+  for row in head_rows:
+   current = observations.get(row['current_id'])
+   last_good = observations.get(row['last_good_id'])
+   if current is None or (row['last_good_id'] and last_good is None):
+    raise CatalogueStoreError('Broken catalogue head')
+   for observation in (current,last_good):
+    if observation is not None and (observation['supplier_host'],observation['url']) != (row['host'],row['url']):
+     raise CatalogueStoreError('Catalogue head source binding changed')
+   heads.append(dict(host=row['host'],url=row['url'],current=current,last_good=last_good))
+  return heads
+
  def read_snapshot(self,identities=None,*,include_history=False):
   """One revision of current heads/last-good; full history is explicit audit only."""
   if type(include_history) is not bool:raise ValueError('Invalid history mode')
@@ -1237,9 +1275,7 @@ class CatalogueStore:
      for offset in range(0,len(ids),400):
       chunk=ids[offset:offset+400];marks=','.join('?' for _ in chunk)
       observations.update({r['id']:self._observation(r) for r in db.execute(f'SELECT * FROM observations WHERE product_id=? AND id IN ({marks})',(product_id,*chunk))})
-    if any(r['current_id'] not in observations or r['last_good_id'] and r['last_good_id'] not in observations for r in head_rows):raise CatalogueStoreError('Broken catalogue head')
-    if any(observations[r[k]]['supplier_host']!=r['host'] or observations[r[k]]['url']!=r['url'] for r in head_rows for k in ('current_id','last_good_id')if r[k]):raise CatalogueStoreError('Catalogue head source binding changed')
-    heads=[dict(host=r['host'],url=r['url'],current=observations[r['current_id']],last_good=observations.get(r['last_good_id'])) for r in head_rows]
+    heads=self._snapshot_heads(head_rows,observations)
     allocation=db.execute('SELECT * FROM acquisitions WHERE product_id=?',(product_id,)).fetchone()
     acquisition={k:allocation[k] for k in ('status','error','generation','lease_until')} if allocation else None
     completion=self._completion(db,product_id,allocation)

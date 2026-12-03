@@ -125,7 +125,7 @@ def command(value: object) -> dict:
  Legacy research input is wrapped as version1. Known-card targets are checked
  here before queue persistence; full native positions are validated by the
  executor. ProtocolError means refusal, never an empty/successful command.
- The service price command accepts no caller-supplied native inputs.
+ The service price command accepts only an optional one-card canary marker.
  """
  value=bounded(value)
  if type(value)is not dict:raise ProtocolError('runner_command_invalid')
@@ -144,8 +144,10 @@ def command(value: object) -> dict:
   or type(value['payload']) is not dict
  ):
   raise ProtocolError('runner_command_invalid')
- if value['kind'] == CATALOGUE_PRICE_REFRESH and value['payload']:
-  raise ProtocolError('runner_price_refresh_payload_invalid')
+ if value['kind'] == CATALOGUE_PRICE_REFRESH:
+  payload = value['payload']
+  if payload and (set(payload) != {'canary'} or payload['canary'] is not True):
+   raise ProtocolError('runner_price_refresh_payload_invalid')
  if value['kind'] == 'known_cards':
   known_cards_payload(value['payload'])
  if value['kind'] == 'known_cards_new_capture':

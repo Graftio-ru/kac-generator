@@ -18,7 +18,7 @@ from engine.runner_executor import DirectControl, NativeResearchRunner
 from engine.runner_protocol import ProtocolError, command, digest
 from engine.runner_service import RunnerPolling
 from engine.search.acquisition_source_intent import components
-from engine.search.catalogue import CatalogueStore, RecordedRefresh
+from engine.search.catalogue import CatalogueStore, CatalogueStoreError, ProductIdentity, RecordedRefresh
 from engine.search.session import research_deadline
 from engine.supplier_methods import bind_remote
 
@@ -119,7 +119,7 @@ class PriceRefreshTests(unittest.TestCase):
         self.assertEqual(self.power_mutations(), ["running", "stopped"])
 
     def test_service_authority_is_closed_at_protocol_queue_and_http(self):
-        """Admit only empty internal commands and preserve public route boundaries."""
+        """Refuse caller-supplied native inputs and preserve public route boundaries."""
         self.assertEqual(command(COMMAND), COMMAND)
         for payload in ({"positions": []}, {"path": "/catalogue.sqlite3"}, {"work_seconds": 1},
                         {"proof_job": "a" * 12}, [], None):
@@ -149,6 +149,366 @@ class PriceRefreshTests(unittest.TestCase):
         job = self.queue_refresh()
         self.assertEqual(self.queue_refresh(), job)
         self.assertEqual(self.control.power_demand()["queued"], 1)
+
+    def add_canary_second_head(self):
+        """Publish a second native card of the same product and capture stable head order."""
+        other = self.catalogue.url.replace("id=7", "id=8")
+        with patch.object(self.catalogue, "url", other):
+            self.catalogue.publish(stamp=time.time() - 90)
+        heads = self.cold_catalogue()["heads"]
+        self.assertEqual(len(heads), 2)
+        return sorted(heads, key=lambda head: (head["host"], head["url"]))
+
+    def capture_canary_card(self, browser, position, url, **fields):
+        """Return a real fixture quote bound to the exact selected URL."""
+        with patch.object(self.catalogue, "url", url):
+            return self.capture(browser, position, url, **fields)
+
+    def verify_successor_foreground_and_idle(self):
+        """Run actual catalogue-read research behind the canary, then drive idle shutdown."""
+        foreground = test_estimator_approval375.EstimatorApproval375Tests()
+        foreground.setUp()
+        try:
+            foreground.confirm()
+            job = self.service.enqueue(request={"positions": [foreground.position.model_dump(mode="json")],
+                                               "acquisition_mode": "catalogue_read"})
+            with (
+                patch.object(app, "RESEARCH_JOB_DIR", self.root / "canary-successor-jobs"),
+                patch.object(app, "CACHE_DIR", foreground.cache),
+                patch.object(app, "_browser_factory", side_effect=AssertionError("known read used browser")),
+            ):
+                try:
+                    self.assertEqual(RunnerPolling(self.executor(), enabled=True).tick()["job_id"], job)
+                    self.assertEqual(self.cold_control().public(job)["dispatch_state"], "done")
+                    self.assertEqual(self.cold_control().public(job)["rows"][0]["found"], 3)
+                finally:
+                    app._research_store().close()
+                    bind_remote(None)
+        finally:
+            foreground.doCleanups()
+        self.idle_stop()
+
+    def test_canary_closed_opt_in_and_idempotency(self):
+        """Only the exact optional boolean marker can reach the private queue."""
+        canary = {**COMMAND, "payload": {"canary": True}}
+        self.assertEqual(command(canary), canary)
+        for payload in ({"canary": False}, {"canary": 1}, {"canary": None},
+                        {"canary": True, "url": self.catalogue.url}):
+            with self.subTest(payload=payload), self.assertRaises(ProtocolError):
+                command({**COMMAND, "payload": payload})
+        for actor in ("server-basic:fixture", ACTOR):
+            with self.assertRaisesRegex(DispatchError, "runner_service_command_refused"):
+                self.control.enqueue(canary, KEY, actor)
+        with (
+            patch.object(app, "_remote_control", return_value=True),
+            patch.object(app, "_runner_store", return_value=self.control),
+            TestClient(app.app) as client,
+        ):
+            self.assertEqual(client.post("/research", json=canary,
+                                         headers={"Idempotency-Key": KEY}).status_code, 422)
+        self.assertEqual(self.control.power_demand()["queued"], 0)
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True)
+        self.assertEqual(self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True), job)
+        with self.assertRaisesRegex(DispatchError, "idempotency_conflict"):
+            self.control.enqueue_price_refresh(KEY, work_seconds=180)
+        with self.assertRaises(DispatchError):
+            self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=1)
+
+    def test_canary_refreshes_one_card_then_foreground_runs_and_power_stops(self):
+        """Refresh only the first cold head and finish normally on the shared FIFO."""
+        first, second = self.add_canary_second_head()
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True)
+        self.service.boot()
+        nominations = []
+
+        def capture_nominated(browser, position, url, **fields):
+            """Read the durable nomination and reservation before the adapter delivers a quote."""
+            nominations.append((self.cold_control().public(job),
+                                self.cold_catalogue()["refresh_attempts"][-1]))
+            return self.capture_canary_card(browser, position, url, **fields)
+
+        with patch.object(self.catalogue.store, "all_snapshot",
+                          side_effect=AssertionError("canary read the full catalogue")):
+            self.assertEqual(self.run_refresh(capture=capture_nominated)["job_id"], job)
+        self.assertEqual(self.capture_calls, [first["url"]])
+        self.assertEqual(self.browser_events, ["opened", "closed"])
+        cold = self.cold_catalogue()
+        by_url = {head["url"]: head for head in cold["heads"]}
+        updated = by_url[first["url"]]["current"]
+        self.assertEqual(updated["raw_amount"], 80)
+        self.assertGreater(updated["observed_at"], first["current"]["observed_at"])
+        self.assertNotEqual(updated["observation_id"], first["current"]["observation_id"])
+        self.assertEqual(by_url[second["url"]], second)
+        attempts = [attempt for attempt in cold["refresh_attempts"] if "recorded_refresh" in attempt]
+        self.assertEqual([attempt["recorded_refresh"]["state"] for attempt in attempts],
+                         ["pending", "settled"])
+        self.assertEqual(attempts[-1]["outcome"], "observed")
+        self.assertEqual(attempts[-1]["observation_id"], updated["observation_id"])
+        self.assertFalse(CatalogueStore(self.catalogue.store.path).has_pending_recorded_refresh())
+        state = self.cold_control().public(job)
+        self.assertEqual((state["dispatch_state"], state["recorded_cards"], state["observed_cards"]),
+                         ("done", 1, 1))
+        self.assertEqual(self.cold_runner(job), "acknowledged")
+        result = self.assert_canary_receipt(state, attempts[-1], updated, adapter="returned")
+        (checkpoint, pending), = nominations
+        self.assertEqual(checkpoint["dispatch_state"], "started")
+        self.assertEqual(checkpoint["canary"]["state"], "nominated")
+        self.assertEqual(checkpoint["canary"]["operation_id"], result["operation_id"])
+        self.assertEqual(checkpoint["canary"]["starting_observation_id"], first["current"]["observation_id"])
+        self.assertEqual(pending["recorded_refresh"]["state"], "pending")
+        self.assertEqual(result["operation_id"], pending["recorded_refresh"]["operation_id"])
+        self.verify_successor_foreground_and_idle()
+
+    def assert_canary_receipt(self, state, settled, observation, *, adapter, soft_stop=False):
+        """Join a cold CONTROL receipt to the exact journal event and stored price/date."""
+        result = state["canary"]
+        self.assertEqual(result["state"], "settled")
+        self.assertTrue(result["admitted"])
+        self.assertEqual(result["adapter"], adapter)
+        self.assertEqual(result["soft_stop"], soft_stop)
+        self.assertEqual(result["outcome"], settled["outcome"])
+        self.assertEqual(result["attempt_id"], settled["catalogue_attempt_id"])
+        self.assertEqual(result["operation_id"], settled["recorded_refresh"]["operation_id"])
+        self.assertEqual(result["starting_observation_id"], settled["recorded_refresh"]["current_id"])
+        self.assertNotIn(self.catalogue.url, json.dumps(result))
+        cold = CatalogueStore(self.catalogue.store.path)
+        saved = cold.resolve_observation(result["product_id"], result["observation_id"])["observation"]
+        for field in ("observation_id", "raw_amount", "observed_at"):
+            self.assertEqual(saved[field], observation[field])
+        return result
+
+    def test_canary_soft_cutoff_settles_without_poisoning_shared_dispatch(self):
+        """Expire only the soft work budget while a real fenced publication is pending."""
+        from engine.search import session
+
+        self.add_canary_second_head()
+        before = self.cold_catalogue()
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True)
+        self.service.boot()
+        offset = 0
+
+        def monotonic():
+            """Move RUNNER's budget clock without expiring the CONTROL wall clock."""
+            return time.monotonic() + offset
+
+        def reach_soft_cutoff(browser, position, url, **fields):
+            """Return the quote just after soft expiry, within the grant and hard deadline."""
+            nonlocal offset
+            result = self.capture_canary_card(browser, position, url, **fields)
+            soft_remaining = research_deadline() - time.monotonic()
+            self.assertGreater(soft_remaining, 30)
+            self.assertLessEqual(soft_remaining, 90)
+            # Move only native budget time. The CONTROL lease and its monotonic
+            # safety clock stay real so this cannot accidentally exercise hard loss.
+            offset = soft_remaining + .1
+            return result
+
+        with patch.object(session, "time", Mock(monotonic=monotonic, time=time.time)):
+            self.assertEqual(self.run_refresh(capture=reach_soft_cutoff)["job_id"], job)
+        self.assertEqual(len(self.capture_calls), 1)
+        self.assertEqual(self.browser_events, ["opened", "closed"])
+        cold = self.cold_catalogue()
+        self.assertEqual((cold["heads"], cold["history"]), (before["heads"], before["history"]))
+        pending, settled = cold["refresh_attempts"][len(before["refresh_attempts"]):]
+        self.assertEqual(pending["recorded_refresh"]["state"], "pending")
+        self.assertEqual(settled["recorded_refresh"]["state"], "settled")
+        self.assertEqual(pending["recorded_refresh"]["operation_id"], settled["recorded_refresh"]["operation_id"])
+        self.assertEqual(settled["outcome"], "cancelled")
+        self.assertIsNone(settled["observation_id"])
+        self.assertFalse(CatalogueStore(self.catalogue.store.path).has_pending_recorded_refresh())
+        status = self.cold_control().public(job)
+        self.assertEqual(status["dispatch_state"], "error")
+        self.assertEqual(status["error_code"], "runner_price_refresh_canary_budget")
+        self.assertEqual((status["recorded_cards"], status["observed_cards"]), (1, 0))
+        saved = next(head["current"] for head in before["heads"] if head["url"] == self.capture_calls[0])
+        self.assert_canary_receipt(status, settled, saved, adapter="returned", soft_stop=True)
+        self.assertEqual(self.cold_runner(job), "acknowledged")
+        self.verify_successor_foreground_and_idle()
+
+    def test_canary_insufficient_budget_never_opens_browser_or_reserves_card(self):
+        """A claim with insufficient time for a canary ends cleanly before supplier admission."""
+        before = self.cold_catalogue()
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=110, canary=True)
+        self.service.boot()
+        self.assertEqual(self.run_refresh()["job_id"], job)
+        self.assertEqual(self.capture_calls, [])
+        self.assertEqual(self.browser_events, [])
+        self.assertEqual(self.cold_catalogue(), before)
+        state = self.cold_control().public(job)
+        self.assertEqual((state["dispatch_state"], state["error_code"]),
+                         ("error", "runner_price_refresh_canary_budget"))
+        self.assertEqual(self.cold_runner(job), "acknowledged")
+        self.assertEqual(state["recorded_cards"], 0)
+        self.assertEqual(state["canary"], {"state": "skipped", "admitted": False,
+                                          "adapter": "not_called", "soft_stop": True,
+                                          "outcome": "work_budget"})
+        self.verify_successor_foreground_and_idle()
+
+    def check_canary_rejects_foreign_observation(self, column):
+        """Corrupt one pointer in disposable SQLite with a valid foreign same-source row."""
+        before = self.cold_catalogue()
+        original = before["heads"][0]["current"]
+        foreign = ProductIdentity("model", "OTHER456", "", "Foreign fixture")
+        self.catalogue.store.acquire_unknown(foreign, ["shop.test"], owner="fixture")
+        foreign_id = uuid.uuid4().hex
+        with sqlite3.connect(self.catalogue.store.path) as db:
+            row = db.execute("SELECT payload FROM observations WHERE id=?", (original["observation_id"],)).fetchone()
+            payload = json.loads(row[0])
+            payload.update(observation_id=foreign_id, identity=foreign.payload())
+            payload["image"]["observation_id"] = foreign_id
+            db.execute("INSERT INTO observations SELECT ?,?,host,url,observed_at,?,revision "
+                       "FROM observations WHERE id=?",
+                       (foreign_id, foreign.key, json.dumps(payload), original["observation_id"]))
+            self.assertIn(column, {"current_id", "last_good_id"})
+            db.execute(f"UPDATE heads SET {column}=? WHERE product_id=?", (foreign_id, before["product_id"]))
+            attempts_before = db.execute("SELECT count(*) FROM attempts").fetchone()[0]
+        saved = self.catalogue.store.resolve_observation(foreign.key, foreign_id)
+        self.assertEqual(saved["observation"]["url"], self.catalogue.url)
+        from engine.runner_price_refresh import PriceRefreshExecutionError
+
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True)
+        self.service.boot()
+        with self.assertRaises((CatalogueStoreError, PriceRefreshExecutionError)) as rejection:
+            self.run_refresh(capture=self.capture_canary_card)
+        self.assertEqual(self.capture_calls, [])
+        with sqlite3.connect(self.catalogue.store.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM attempts").fetchone()[0], attempts_before)
+        self.assertIsInstance(rejection.exception, CatalogueStoreError)
+        self.assertFalse(CatalogueStore(self.catalogue.store.path).has_pending_recorded_refresh())
+        self.assertEqual(self.cold_runner(job), "uncertain")
+
+    def test_canary_rejects_foreign_current_from_same_url(self):
+        """Refuse a current pointer from another product before reserving supplier work."""
+        self.check_canary_rejects_foreign_observation("current_id")
+
+    def test_canary_rejects_foreign_last_good_from_same_url(self):
+        """Apply the same product custody check to the saved last-good pointer."""
+        self.check_canary_rejects_foreign_observation("last_good_id")
+
+    def test_canary_checkpoint_ack_unknown_cannot_admit_capture(self):
+        """A lost nomination acknowledgement halts before any native reservation or adapter call."""
+        before = self.cold_catalogue()
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True)
+        self.service.boot()
+        transport = DirectControl(self.control)
+        action = transport.action
+
+        def lose_nomination_reply(job_id, name, token, fence, **fields):
+            """Commit the real nomination and drop only its reply."""
+            response = action(job_id, name, token, fence, **fields)
+            if name == "checkpoint" and "canary" in fields["public_snapshot"]:
+                raise TimeoutError("synthetic checkpoint transport loss")
+            return response
+
+        with patch.object(transport, "action", side_effect=lose_nomination_reply):
+            with self.assertRaises(TimeoutError):
+                self.run_refresh(client=transport)
+        self.assertEqual(self.capture_calls, [])
+        self.assertEqual(self.cold_catalogue(), before)
+        self.assertEqual(self.cold_runner(job), "uncertain")
+        self.service.now[0] += 31
+        state = self.cold_control().public(job)
+        self.assertEqual(state["dispatch_state"], "uncertain")
+        self.assertEqual(state["canary"]["state"], "nominated")
+        self.assertNotIn("admitted", state["canary"])
+        self.assertNotIn("adapter", state["canary"])
+        self.assertEqual(state["canary"]["starting_observation_id"],
+                         before["heads"][0]["current"]["observation_id"])
+        self.idle_stop()
+
+    def test_canary_ordinary_pending_head_receipts_exact_skip(self):
+        """A refused first head is reported; another card is never used as a fallback."""
+        first, _ = self.add_canary_second_head()
+        product = self.cold_catalogue()["product_id"]
+        ordinary = self.catalogue.store.card_operation(product, first["host"], first["url"],
+                                                        operation_id=uuid.uuid4().hex)
+        self.assertTrue(ordinary["allowed"])
+        before = self.cold_catalogue()
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True)
+        self.service.boot()
+        self.assertEqual(self.run_refresh()["job_id"], job)
+        self.assertEqual(self.capture_calls, [])
+        self.assertEqual(self.cold_catalogue(), before)
+        snapshot = self.cold_control().public(job)
+        self.assertEqual(snapshot["dispatch_state"], "done")
+        self.assertEqual(snapshot["recorded_cards"], 0)
+        receipt = snapshot["canary"]
+        self.assertEqual((receipt["state"], receipt["admitted"], receipt["adapter"], receipt["outcome"]),
+                         ("skipped", False, "not_called", "refresh_prior_operation_unknown"))
+        self.assertEqual(receipt["observation_id"], first["current"]["observation_id"])
+        self.assertEqual(receipt["product_id"], product)
+        self.assertNotIn("attempt_id", receipt)
+        self.assertEqual(self.cold_runner(job), "acknowledged")
+        self.verify_successor_foreground_and_idle()
+
+    def test_canary_interrupted_adapter_does_not_claim_a_return(self):
+        """An adapter that raises can settle a stop without claiming a completed return."""
+        from engine.search.session import SearchBudgetExceeded
+
+        before = self.cold_catalogue()
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True)
+        self.service.boot()
+
+        def interrupted(browser, position, url, **fields):
+            """Model an in-call control stop with no provider result."""
+            self.capture_calls.append(url)
+            raise SearchBudgetExceeded("synthetic adapter interruption")
+
+        self.assertEqual(self.run_refresh(capture=interrupted)["job_id"], job)
+        self.assertEqual(self.capture_calls, [self.catalogue.url])
+        after = self.cold_catalogue()
+        self.assertEqual(after["heads"], before["heads"])
+        state = self.cold_control().public(job)
+        self.assertEqual((state["dispatch_state"], state["error_code"]),
+                         ("error", "runner_price_refresh_stopped"))
+        self.assert_canary_receipt(state, after["refresh_attempts"][-1],
+                                   before["heads"][0]["current"], adapter="unconfirmed")
+        self.assertEqual(self.cold_runner(job), "acknowledged")
+        self.idle_stop()
+
+    def test_canary_lost_complete_preserves_uncertain_dispatch(self):
+        """A missing terminal acknowledgement remains uncertain after one real native attempt."""
+        first, _ = self.add_canary_second_head()
+        job = self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True)
+        self.service.boot()
+        transport = DirectControl(self.control)
+        action = transport.action
+
+        def lose_complete(job_id, name, token, fence, **fields):
+            """Drop only the terminal RPC and allow the ordinary drain path to run."""
+            if name == "complete":
+                raise TimeoutError("synthetic terminal transport loss")
+            return action(job_id, name, token, fence, **fields)
+
+        with patch.object(transport, "action", side_effect=lose_complete):
+            with self.assertRaises(TimeoutError):
+                self.run_refresh(client=transport, capture=self.capture_canary_card)
+        self.assertEqual(self.cold_runner(job), "uncertain")
+        self.assertEqual(self.control.enqueue_price_refresh(KEY, work_seconds=180, canary=True), job)
+        self.assertEqual(self.run_refresh()["state"], "idle")
+        self.assertEqual(self.capture_calls, [first["url"]])
+        self.assertEqual(self.browser_events, ["opened", "closed"])
+        self.assertFalse(CatalogueStore(self.catalogue.store.path).has_pending_recorded_refresh())
+        self.service.now[0] += 31
+        state = self.cold_control().public(job)
+        self.assertEqual((state["dispatch_state"], state["error_code"]),
+                         ("uncertain", "runner_execution_uncertain"))
+        self.assertEqual(state["canary"]["state"], "nominated")
+        self.assertNotIn("admitted", state["canary"])
+        self.assertNotIn("adapter", state["canary"])
+        self.assertEqual(state["canary"]["operation_id"],
+                         self.cold_catalogue()["refresh_attempts"][-1]["recorded_refresh"]["operation_id"])
+        self.idle_stop()
+
+    def test_empty_payload_still_refreshes_both_heads(self):
+        """A normal service job still uses the complete recorded frontier."""
+        heads = self.add_canary_second_head()
+        job = self.queue_refresh()
+        self.service.boot()
+        self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], job)
+        self.assertCountEqual(self.capture_calls, [head["url"] for head in heads])
+        self.assertEqual(self.cold_control().public(job)["recorded_cards"], 2)
+        self.idle_stop()
 
     def test_dispatcher_serializes_with_real_foreground_and_idles(self):
         """An active foreground fence excludes refresh, then both real commands finish normally."""

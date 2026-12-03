@@ -45,9 +45,11 @@ class RunnerControl:
  def enqueue(self,value,key,actor,*,work_seconds=1800):
   """Enqueue an ordinary command without access to the reserved service actor or kind."""
   return self._enqueue(value,key,actor,work_seconds=work_seconds,service=False)
- def enqueue_price_refresh(self, key: str, *, work_seconds: int) -> str:
-  """Queue a server-owned refresh with a stable service event key and explicit work limit."""
-  value = {'version': 1, 'kind': CATALOGUE_PRICE_REFRESH, 'payload': {}}
+ def enqueue_price_refresh(self, key: str, *, work_seconds: int, canary: bool = False) -> str:
+  """Queue a private refresh; explicit canary mode nominates only one stored card."""
+  if type(canary) is not bool:raise DispatchError('runner_price_refresh_payload_invalid')
+  payload = {'canary': True} if canary else {}
+  value = {'version': 1, 'kind': CATALOGUE_PRICE_REFRESH, 'payload': payload}
   return self._enqueue(value,key,CATALOGUE_REFRESH_ACTOR,work_seconds=work_seconds,service=True)
  def _enqueue(self,value,key,actor,*,work_seconds,service):
   """Validate authority before inserting immutable input into the shared FIFO."""

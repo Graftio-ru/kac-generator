@@ -828,14 +828,19 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
 
 def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueImageStore, capture=None,
                      confirm_control: Callable[[], None] | None = None,
-                     confirm_locked: Callable[[], None] | None = None):
-    """Recheck recorded prices once; the service runner can fence both sides of SQLite admission."""
+                     confirm_locked: Callable[[], None] | None = None,
+                     nominate_canary: Callable[[RecordedRefresh], None] | None = None):
+    """Refresh all heads or nominate one canary head before attempting its reservation."""
     from ..models import SpecPosition
     from .catalogue import RecordedRefresh
 
     report = []
-    snapshot = store.all_snapshot()
-    for product in snapshot['products'].values():
+    if nominate_canary is not None:
+        selected = store.first_recorded_product()
+        products = (selected,) if selected is not None else ()
+    else:
+        products = store.all_snapshot()['products'].values()
+    for product in products:
         saved = product['identity']
         identity = ProductIdentity(saved['kind'], saved['code'], saved['manufacturer'], saved['descriptor'],
                                    tuple(tuple(value) for value in saved['features']))
@@ -846,6 +851,8 @@ def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueIm
                                     type_mark=saved['code'], unit=reference['sale_unit'], qty=1)
             refresh = RecordedRefresh(product['product_id'], head['host'], head['url'],
                                       current['observation_id'], uuid.uuid4().hex, time.time())
+            if nominate_canary is not None:
+                nominate_canary(refresh)
             result, _ = _refresh_recorded_card(store, identity, position, refresh, browser=browser,
                                                image_store=image_store, capture=capture,
                                                confirm_control=confirm_control, confirm_locked=confirm_locked)

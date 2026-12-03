@@ -154,7 +154,8 @@ class NativeResearchRunner:
   begin/completion outcome stays uncertain and is never automatically repeated.
   DONE for known cards excludes reports and full business readiness.
   Reports include navigation timings from the saved
-  snapshot when present. Service price refresh uses a separate native operation.
+  snapshot when present. Service price refresh uses a separate native operation
+  with the validated all-cards or one-card mode.
   The first heartbeat failure retains the current and previous timing cycles
   as bounded local evidence alongside its existing failure classification.
   """
@@ -171,7 +172,7 @@ class NativeResearchRunner:
    if claim.get('actor')!=CATALOGUE_REFRESH_ACTOR:
     raise RunnerExecutionError('runner_service_command_refused')
    from .runner_price_refresh import execute_price_refresh
-   return execute_price_refresh(self,claim)
+   return execute_price_refresh(self, claim, canary=envelope['payload'].get('canary') is True)
   if envelope['kind'].startswith('candidate_'):return self._execute_approval_command(claim,seal,envelope)
   if envelope['kind'] not in {'research', 'known_cards', 'known_cards_new_capture'}:
    return self._execute_document_command(claim, seal, envelope)
