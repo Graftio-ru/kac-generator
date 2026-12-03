@@ -119,13 +119,30 @@ def public_snapshot(value,job_id,entries=()):
 
 # Closed commands; upload names are display metadata, never server paths.
 INPUT_SUFFIXES={'.pdf','.docx','.xlsx','.xlsm','.xls','.png','.jpg','.jpeg','.tif','.tiff'}
+class PriceRefreshTarget(TypedDict):
+ """Exact current native observation authorized for one private price canary."""
+
+ product_id: str
+ starting_observation_id: str
+
+
+def price_refresh_target(value: object) -> PriceRefreshTarget:
+ """Accept a closed pair of opaque native identifiers without a supplier URL."""
+ if (type(value) is not dict or set(value) != {'product_id', 'starting_observation_id'}
+     or type(value['product_id']) is not str or re.fullmatch('[a-f0-9]{64}', value['product_id']) is None
+     or type(value['starting_observation_id']) is not str
+     or re.fullmatch('[a-f0-9]{32}', value['starting_observation_id']) is None):
+  raise ProtocolError('runner_price_refresh_payload_invalid')
+ return cast(PriceRefreshTarget, value)
+
+
 def command(value: object) -> dict:
  """Validate and return a bounded closed dispatch envelope without side effects.
 
  Legacy research input is wrapped as version1. Known-card targets are checked
  here before queue persistence; full native positions are validated by the
  executor. ProtocolError means refusal, never an empty/successful command.
- The service price command accepts only an optional one-card canary marker.
+ The service price command accepts an optional one-card marker with an opaque target.
  """
  value=bounded(value)
  if type(value)is not dict:raise ProtocolError('runner_command_invalid')
@@ -146,8 +163,11 @@ def command(value: object) -> dict:
   raise ProtocolError('runner_command_invalid')
  if value['kind'] == CATALOGUE_PRICE_REFRESH:
   payload = value['payload']
-  if payload and (set(payload) != {'canary'} or payload['canary'] is not True):
-   raise ProtocolError('runner_price_refresh_payload_invalid')
+  if payload:
+   if set(payload) not in ({'canary'}, {'canary', 'target'}) or payload['canary'] is not True:
+    raise ProtocolError('runner_price_refresh_payload_invalid')
+   if 'target' in payload:
+    price_refresh_target(payload['target'])
  if value['kind'] == 'known_cards':
   known_cards_payload(value['payload'])
  if value['kind'] == 'known_cards_new_capture':

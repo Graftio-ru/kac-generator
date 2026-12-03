@@ -172,7 +172,8 @@ class NativeResearchRunner:
    if claim.get('actor')!=CATALOGUE_REFRESH_ACTOR:
     raise RunnerExecutionError('runner_service_command_refused')
    from .runner_price_refresh import execute_price_refresh
-   return execute_price_refresh(self, claim, canary=envelope['payload'].get('canary') is True)
+   payload = envelope['payload']
+   return execute_price_refresh(self, claim, canary=payload.get('canary') is True, target=payload.get('target'))
   if envelope['kind'].startswith('candidate_'):return self._execute_approval_command(claim,seal,envelope)
   if envelope['kind'] not in {'research', 'known_cards', 'known_cards_new_capture'}:
    return self._execute_document_command(claim, seal, envelope)

@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Literal, TYPE_CHECKING
 
-from .runner_protocol import CATALOGUE_PRICE_REFRESH
+from .runner_protocol import CATALOGUE_PRICE_REFRESH, PriceRefreshTarget
 from .search.failure_policy import ResearchControlError
 from .search.session import SearchBudgetExceeded, bounded_timeout, deadline_scope, research_session
 
@@ -188,9 +188,11 @@ class _PriceRefreshLease:
 class _CanaryRun:
     """Bind one CONTROL nomination to the native attempt without exposing supplier data."""
 
-    def __init__(self, lease: _PriceRefreshLease):
-        """Track the one nominated operation and confirmed adapter return for this run."""
+    def __init__(self, lease: _PriceRefreshLease, target: PriceRefreshTarget | None):
+        """Track the immutable opt-in target and the one nominated operation for this run."""
         self.lease = lease
+        self.target = target.copy() if target is not None else None
+        self.target_not_current = False
         self.refresh: RecordedRefresh | None = None
         self.nomination: dict[str, str] = {}
         self.adapter: Literal["not_called", "unconfirmed", "returned"] = "not_called"
@@ -202,7 +204,13 @@ class _CanaryRun:
         _check_canary_budget()
         nomination = dict(product_id=refresh.product_id, operation_id=refresh.operation_id,
                           starting_observation_id=refresh.current_id)
-        self.lease.checkpoint(nomination=nomination)
+        if self.target is not None:
+            if (refresh.product_id != self.target["product_id"]
+                    or refresh.current_id != self.target["starting_observation_id"]):
+                raise PriceRefreshExecutionError("runner_price_refresh_target_changed")
+            self.lease.checkpoint(nomination=dict(nomination, target=self.target))
+        else:
+            self.lease.checkpoint(nomination=nomination)
         self.refresh = refresh
         self.nomination = nomination
 
@@ -212,6 +220,8 @@ class _CanaryRun:
 
         soft_stop = isinstance(failure, _CanaryBudgetExpired)
         result = dict(self.nomination, adapter=self.adapter, soft_stop=soft_stop)
+        if self.target is not None:
+            result["target"] = self.target
         refresh = self.refresh
         if refresh is not None:
             result["observation_id"] = refresh.current_id
@@ -236,6 +246,8 @@ class _CanaryRun:
         if self.adapter != "not_called" or any(row["outcome"] != "unknown" for row in prices):
             raise PriceRefreshExecutionError("runner_price_refresh_native_outcome_uncertain")
         outcome = "work_budget" if soft_stop else "stopped" if failure is not None else "empty"
+        if self.target_not_current:
+            outcome = "refresh_target_not_current"
         if prices:
             # The producer's admission refusals use stable codes, never supplier diagnostics.
             reason = prices[0]["reason"]
@@ -314,6 +326,13 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
             return [], error
         if not canary and not any(product["heads"] for product in store.all_snapshot()["products"].values()):
             return [], None
+        selected_canary = None
+        if canary is not None and canary.target is not None:
+            selected_canary = store.current_recorded_product(canary.target["product_id"],
+                                                            canary.target["starting_observation_id"])
+            if selected_canary is None:
+                canary.target_not_current = True
+                return [], None
         browser = runner.native._browser_factory()
         prices = []
         failure = None
@@ -327,6 +346,7 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
                             confirm_locked=lease.confirm_locked_publication,
                             nominate_canary=canary.nominate if canary is not None else None,
                             timeout_job_id=lease.job if canary is not None else None,
+                            selected_canary=selected_canary,
                         )
                 except Exception as error:
                     failure = error
@@ -344,13 +364,14 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
         return prices, failure
 
 
-def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: bool) -> dict:
+def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: bool,
+                          target: PriceRefreshTarget | None = None) -> dict:
     """Execute the validated private mode under the original fenced dispatch authority."""
     deadline = claim["deadline"]
     if type(deadline) not in (float, int) or not math.isfinite(deadline) or deadline <= runner.clock():
         raise PriceRefreshExecutionError("runner_price_refresh_deadline_invalid")
     lease = _PriceRefreshLease(runner, claim)
-    canary_run = _CanaryRun(lease) if canary else None
+    canary_run = _CanaryRun(lease, target) if canary else None
     job = lease.job
     with sqlite3.connect(runner.path) as db:
         try:
@@ -364,7 +385,8 @@ def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: 
     try:
         begin = lease.action("begin")
         if (type(begin) is not dict or begin.get("started") is not True
-                or type(begin.get("deadline")) not in (int, float) or begin["deadline"] != deadline):
+                or type(begin.get("deadline")) not in (int, float) or begin["deadline"] != deadline
+                or begin.get("input_sha256") != claim["input_sha256"]):
             raise PriceRefreshExecutionError("runner_price_refresh_begin_unconfirmed")
         runner._state(job, "started")
         lease.checkpoint()

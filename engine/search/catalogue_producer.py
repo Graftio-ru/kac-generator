@@ -882,16 +882,16 @@ def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueIm
                      confirm_control: Callable[[], None] | None = None,
                      confirm_locked: Callable[[], None] | None = None,
                      nominate_canary: Callable[[RecordedRefresh], None] | None = None,
-                     timeout_job_id: str | None = None):
-    """Refresh all heads or nominate one canary head before attempting its reservation."""
+                     timeout_job_id: str | None = None, selected_canary: dict | None = None):
+    """Refresh all heads or nominate one selected canary head before its reservation CAS."""
     from ..models import SpecPosition
     from .catalogue import RecordedRefresh
 
-    if timeout_job_id is not None and nominate_canary is None:
-        raise ValueError('Supplier timeout diagnostics need a nominated canary')
+    if (timeout_job_id is not None or selected_canary is not None) and nominate_canary is None:
+        raise ValueError('Canary inputs need a nomination callback')
     report = []
     if nominate_canary is not None:
-        selected = store.first_recorded_product()
+        selected = selected_canary if selected_canary is not None else store.first_recorded_product()
         products = (selected,) if selected is not None else ()
     else:
         products = store.all_snapshot()['products'].values()

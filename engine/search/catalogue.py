@@ -1253,16 +1253,30 @@ class CatalogueStore:
   """Read the identity and one validated head in stable primary-key order."""
   with self._connection() as db:
    head = db.execute('SELECT * FROM heads ORDER BY product_id,host,url LIMIT 1').fetchone()
-   if head is None:
-    return None
-   product = db.execute('SELECT identity FROM products WHERE id=?',(head['product_id'],)).fetchone()
-   if product is None:
-    raise CatalogueStoreError('Broken catalogue head')
-   rows = db.execute('SELECT * FROM observations WHERE product_id=? AND id IN (?,?)',
-                     (head['product_id'],head['current_id'],head['last_good_id']))
-   observations = {row['id']:self._observation(row) for row in rows}
-   return dict(product_id=head['product_id'], identity=self._identity(product['identity'],head['product_id']),
-               heads=self._snapshot_heads([head],observations))
+   return self._recorded_product_from_head(db, head) if head is not None else None
+
+ def current_recorded_product(self, product_id: str, observation_id: str) -> dict | None:
+  """Resolve only the pinned current head; historical or absent observations select nothing."""
+  _digest(product_id)
+  if type(observation_id) is not str or not re.fullmatch(r'[a-f0-9]{32}', observation_id):
+   raise ValueError('Invalid recorded observation identity')
+  with self._connection() as db:
+   heads = db.execute('SELECT * FROM heads WHERE product_id=? AND current_id=? LIMIT 2',
+                      (product_id, observation_id)).fetchall()
+   if len(heads) > 1:
+    raise CatalogueStoreError('Recorded observation belongs to multiple heads')
+   return self._recorded_product_from_head(db, heads[0]) if heads else None
+
+ def _recorded_product_from_head(self, db, head) -> dict:
+  """Read and validate the selected head and last-good observation in the same snapshot."""
+  product = db.execute('SELECT identity FROM products WHERE id=?',(head['product_id'],)).fetchone()
+  if product is None:
+   raise CatalogueStoreError('Broken catalogue head')
+  rows = db.execute('SELECT * FROM observations WHERE product_id=? AND id IN (?,?)',
+                    (head['product_id'], head['current_id'], head['last_good_id']))
+  observations = {row['id']:self._observation(row) for row in rows}
+  return dict(product_id=head['product_id'], identity=self._identity(product['identity'],head['product_id']),
+              heads=self._snapshot_heads([head],observations))
 
  def _snapshot_heads(self, head_rows, observations) -> list[dict]:
   """Resolve and validate current and last-good references from one catalogue read."""

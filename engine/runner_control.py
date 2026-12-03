@@ -9,7 +9,7 @@ from pathlib import Path
 from .runner_protocol import bounded,canonical,digest,identifier,manifest,public_snapshot,MAX_ARTIFACT,command,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
-from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR
+from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR, PriceRefreshTarget
 class DispatchError(ValueError):pass
 class RunnerControl:
  def __init__(self,root,source_seal,*,clock=time.time,lease_seconds=30):
@@ -45,10 +45,14 @@ class RunnerControl:
  def enqueue(self,value,key,actor,*,work_seconds=1800):
   """Enqueue an ordinary command without access to the reserved service actor or kind."""
   return self._enqueue(value,key,actor,work_seconds=work_seconds,service=False)
- def enqueue_price_refresh(self, key: str, *, work_seconds: int, canary: bool = False) -> str:
-  """Queue a private refresh; explicit canary mode nominates only one stored card."""
-  if type(canary) is not bool:raise DispatchError('runner_price_refresh_payload_invalid')
-  payload = {'canary': True} if canary else {}
+ def enqueue_price_refresh(self, key: str, *, work_seconds: int, canary: bool = False,
+                           target: PriceRefreshTarget | None = None) -> str:
+  """Queue a private refresh with an optional exact current observation in canary mode."""
+  if type(canary) is not bool or (target is not None and not canary):
+   raise DispatchError('runner_price_refresh_payload_invalid')
+  payload: dict[str, object] = {'canary': True} if canary else {}
+  if target is not None:
+   payload['target'] = target
   value = {'version': 1, 'kind': CATALOGUE_PRICE_REFRESH, 'payload': payload}
   return self._enqueue(value,key,CATALOGUE_REFRESH_ACTOR,work_seconds=work_seconds,service=True)
  def _enqueue(self,value,key,actor,*,work_seconds,service):
@@ -97,11 +101,15 @@ class RunnerControl:
    raise DispatchError('runner_fence_lost')
   return row
  def begin(self,job,token,fence):
+  """Extend begin acknowledgement with the persisted input digest for the private refresh lane."""
   with self.tx()as db:
    row=self._owned(db,job,token,fence)
    if row['cancel']:raise DispatchError('runner_cancelled')
    db.execute("UPDATE dispatch SET state='started' WHERE id=?",(job,))
-   return {'started':True,'deadline':row['deadline']}
+   receipt = {'started':True,'deadline':row['deadline']}
+   if row['actor'] == CATALOGUE_REFRESH_ACTOR:
+    receipt['input_sha256'] = row['request_sha']
+   return receipt
  def approval_authority(self,job,token,fence):
   with self.tx()as db:
    row=self._owned(db,job,token,fence)
@@ -299,6 +307,19 @@ class RunnerControl:
     with temp.open('xb')as handle:handle.write(raw);handle.flush();os.fsync(handle.fileno())
     os.replace(temp,path);fd=os.open(folder,os.O_RDONLY);os.fsync(fd);os.close(fd)
    db.execute('INSERT OR IGNORE INTO artifacts VALUES(?,?,?)',(job,entry['name'],canonical(entry).decode()))
+ def _check_price_refresh_target(self, row, snapshot):
+  """Bind the runner's terminal receipt to the private target in the immutable input."""
+  if row['actor'] != CATALOGUE_REFRESH_ACTOR:
+   return
+  target = command(json.loads(row['input']))['payload'].get('target')
+  if target is None:
+   return
+  card = snapshot.get('canary')
+  if (type(card) is not dict or card.get('target') != target
+      or any(field in card and card[field] != expected for field, expected in target.items())
+      or (card.get('admitted') is True and any(field not in card for field in target))):
+   raise DispatchError('runner_price_refresh_target_receipt_mismatch')
+
  def complete(self,job,token,fence,entries,snapshot,outcome):
   """Publish under the live fence and bind scoped interrupted reports to their saved proof."""
   entries=manifest(entries);snap=public_snapshot(snapshot,job,entries)
@@ -306,6 +327,7 @@ class RunnerControl:
   with self.tx()as db:
    row=self._owned(db,job,token,fence)
    if row['state']!='started':raise DispatchError('runner_not_started')
+   self._check_price_refresh_target(row, snap)
    catalogue_report=bool(entries) and snap.get('finalization_reason')==CATALOGUE_ADMISSION_REPORT
    supplier_report=bool(entries) and snap.get('finalization_reason')==SUPPLIER_HOLD_REPORT
    model_reason=model_stop_report_reason(snap) if entries else None
