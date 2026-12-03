@@ -69,15 +69,21 @@ def selected_for_report(offers,position):
     from types import SimpleNamespace
     return final_offers(SimpleNamespace(all_offers=offers,offers=offers,position=position))
 
-def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=None,control=lambda:None,paused=lambda:False,max_attempts=6,attempted=None,on_attempt=lambda urls:None,selected_url=None,browser_factory=None):
-    """At most3 final sources, finite replacement pool; no discovery or old image."""
+def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=None,control=lambda:None,paused=lambda:False,max_attempts=6,attempted=None,on_attempt=lambda urls:None,selected_url=None,browser_factory=None,recorded_refresh=False):
+    """Collect missing selected photos within the ordinary or scheduled publication policy.
+
+    Scheduled photo capture shares the recorded-price claim and commit path.
+    Other callers keep their acquisition lease and ordinary card journal.
+    """
     import time,uuid
     from contextlib import nullcontext
-    from .catalogue import identity_for_position,ProductIdentity
+    from .catalogue import identity_for_position,ProductIdentity,RecordedRefresh
     from .catalogue_projection import project_product,catalogue_scope
-    from .catalogue_producer import capture_and_publish,CataloguePublicationError
+    from .catalogue_producer import capture_and_publish,CataloguePublicationError,_refresh_recorded_card
     from .failure_policy import supplier_card_transport_diagnostic
     from .session import SupplierDeferred
+    if type(recorded_refresh) is not bool or recorded_refresh and (acquisition is not None or browser_factory is not None):
+        raise ValueError('Recorded proof refresh requires its scheduled browser and claim')
     if type(max_attempts) is not int or not 3<=max_attempts<=6:raise ValueError('Invalid selected proof budget')
     if selected_url is not None and (type(selected_url)is not str or len(positions)!=1):raise ValueError('Invalid selected proof target')
     report=[]
@@ -99,31 +105,40 @@ def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=No
             payload=product['identity'];canonical=ProductIdentity(**{**payload,'features':tuple(tuple(v) for v in payload['features'])})
             started=time.time();reason='';observed=None
             operation_id=uuid.uuid4().hex
-            control();admitted=store.card_operation(canonical.key,host,offer.url,operation_id=operation_id,acquisition=acquisition)
-            if not admitted['allowed']:
-                reason='Сохранённый неопределённый исход этой страницы запрещает автоматический повтор снимка'
-                failures.append(dict(url=offer.url,reason=reason))
-                if selected_url is not None:break
-                continue
-            try:
-                # Selected photographs reuse the existing model-free capture mode.
-                # The native producer still owns current-frame financial publication.
+            if recorded_refresh:
+                refresh = RecordedRefresh(canonical.key, host, offer.url, reference, operation_id, started)
                 control()
-                with browser_factory() if browser_factory is not None else nullcontext(browser) as owned_browser:
+                scheduled_attempt, observed = _refresh_recorded_card(
+                    store, canonical, position, refresh, browser=browser, image_store=image_store, photo_only=True,
+                )
+                reason = scheduled_attempt['reason']
+                control()
+            else:
+                control();admitted=store.card_operation(canonical.key,host,offer.url,operation_id=operation_id,acquisition=acquisition)
+                if not admitted['allowed']:
+                    reason='Сохранённый неопределённый исход этой страницы запрещает автоматический повтор снимка'
+                    failures.append(dict(url=offer.url,reason=reason))
+                    if selected_url is not None:break
+                    continue
+                try:
+                    # Selected photographs reuse the existing model-free capture mode.
+                    # The native producer still owns current-frame financial publication.
                     control()
-                    observed=capture_and_publish(store,canonical,position,offer.url,browser=owned_browser,image_store=image_store,photo_only=True,acquisition=acquisition,supplier_host=host,observation_id=operation_id)
-            except SupplierDeferred:
-                reason='Получение дополнительного снимка отложено поставщиком'
-            except CataloguePublicationError:
-                raise # Source/price/unit/identity publication failure is not a photo warning.
-            except Exception as failure:
-                diagnostic=supplier_card_transport_diagnostic(failure,host)
-                if diagnostic is None:raise
-                reason=diagnostic['reason']
-            control()
-            if observed is not None:
-                if observed.observation_id!=operation_id or store.resolve_observation(canonical.key,operation_id)is None:raise CataloguePublicationError('catalogue_operation_id_invalid')
-                store.card_operation(canonical.key,host,offer.url,operation_id=operation_id,acquisition=acquisition,resolve=True,evidence=dict(basis='observation'))
+                    with browser_factory() if browser_factory is not None else nullcontext(browser) as owned_browser:
+                        control()
+                        observed=capture_and_publish(store,canonical,position,offer.url,browser=owned_browser,image_store=image_store,photo_only=True,acquisition=acquisition,supplier_host=host,observation_id=operation_id)
+                except SupplierDeferred:
+                    reason='Получение дополнительного снимка отложено поставщиком'
+                except CataloguePublicationError:
+                    raise # Source/price/unit/identity publication failure is not a photo warning.
+                except Exception as failure:
+                    diagnostic=supplier_card_transport_diagnostic(failure,host)
+                    if diagnostic is None:raise
+                    reason=diagnostic['reason']
+                control()
+                if observed is not None:
+                    if observed.observation_id!=operation_id or store.resolve_observation(canonical.key,operation_id)is None:raise CataloguePublicationError('catalogue_operation_id_invalid')
+                    store.card_operation(canonical.key,host,offer.url,operation_id=operation_id,acquisition=acquisition,resolve=True,evidence=dict(basis='observation'))
             if observed is not None and observed.url not in attempted:
                 attempted.add(observed.url);on_attempt(attempted)
             control();current=store.lookup(identity)
@@ -132,7 +147,8 @@ def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=No
                 ready=any(o.url==(observed.url if observed else offer.url) and proof_ready(o,position) for o in result.all_offers)
             if not ready:
                 text=reason or 'Текущий снимок и допустимая цена выбранного источника не подтверждены'
-                store.record_refresh_attempt(canonical.key,host,offer.url,attempted_at=time.time(),outcome='unknown',reason=PROOF_FAILURE+text,acquisition=acquisition)
+                if not recorded_refresh:
+                    store.record_refresh_attempt(canonical.key,host,offer.url,attempted_at=time.time(),outcome='unknown',reason=PROOF_FAILURE+text,acquisition=acquisition)
                 failures.append(dict(url=offer.url,reason=text))
             if selected_url is not None:break
         control();product=store.lookup(identity)
@@ -143,9 +159,9 @@ def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=No
     return dict(paused=False,positions=report)
 
 def refresh_prices_and_selected_proofs(store,positions,*,browser,image_store):
-    """Explicit daily operation; all prices, current photos only chosen sources."""
+    """Refresh recorded prices and selected photos under the same scheduled claim policy."""
     from .catalogue_producer import refresh_recorded
     from .card_attachments import collect_current
     prices=refresh_recorded(store,browser=browser,image_store=image_store,capture=collect_current)
-    proofs=capture_selected_proofs(store,positions,browser=browser,image_store=image_store)
+    proofs=capture_selected_proofs(store,positions,browser=browser,image_store=image_store,recorded_refresh=True)
     return dict(prices=prices,proofs=proofs)

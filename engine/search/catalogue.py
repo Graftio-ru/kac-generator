@@ -5,6 +5,7 @@ identity, price-role, unit/quantity, seller and region rules to current observat
 """
 from __future__ import annotations
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, asdict
 from enum import Enum
 import hashlib,json,math,re,sqlite3,time,uuid
@@ -314,6 +315,35 @@ class Acquisition:
  allowed:bool
  reason:str
  lease_until:float=0
+
+@dataclass(frozen=True)
+class RecordedRefresh:
+ """One physical refresh of a specific catalogue head, with a durable journal ID."""
+
+ product_id: str
+ host: str
+ url: str
+ current_id: str
+ operation_id: str
+ attempted_at: float
+
+
+class RecordedRefreshRefused(ValueError):
+ """The refresh completed without evidence allowed to replace its starting head."""
+
+
+_RECORDED_REFRESH = ContextVar('catalogue_recorded_refresh', default=None)
+
+
+@contextmanager
+def recorded_refresh_scope(store, refresh: RecordedRefresh):
+ """Bind ordinary native publication to this store and this reserved card operation."""
+ token = _RECORDED_REFRESH.set((store, refresh))
+ try:
+  yield
+ finally:
+  _RECORDED_REFRESH.reset(token)
+
 
 class CatalogueStore:
  def __init__(self,path):
@@ -689,6 +719,8 @@ class CatalogueStore:
   A source-price review stores the raw observation and diagnostic atomically,
   without replacing an existing source head. A conditional base observation
   has neither a denomination nor any automatic purchase proof.
+  Scheduled recorded refresh additionally fences its starting head and settles
+  the refresh journal in the same commit as the accepted observation.
   """
   from .known_capture_intent import require_owned_observation_link
   require_owned_observation_link(self,product_id,observation.observation_id)
@@ -714,11 +746,15 @@ class CatalogueStore:
    review = safe_diagnostics([{**source_review, 'url': payload['url'],
        'observation_id': observation.observation_id, 'observed_at': observation.observed_at,
        'automatic_replay': False}])[0]
+  scope = _RECORDED_REFRESH.get()
+  refresh = scope[1] if scope is not None and scope[0] is self else None
   with self._connection(True) as db:
    self._known(db,product_id)
    if acquisition is not None and not self._admitted(db,acquisition,product_id):return False
    if acquisition is not None and observation.observed_at<db.execute('SELECT created_at FROM products WHERE id=?',(product_id,)).fetchone()[0]:raise ValueError('Acquisition observation predates product admission')
    if not db.execute('SELECT 1 FROM coverage WHERE product_id=? AND host=?',(product_id,observation.supplier_host)).fetchone():raise ValueError('Unconfigured observation resource')
+   if refresh is not None:
+    self._guard_recorded_refresh(db, refresh, product_id, observation, price_on_request)
    old=db.execute('SELECT payload FROM observations WHERE id=?',(observation.observation_id,)).fetchone()
    if old:
     if old[0]!=encoded:raise CatalogueConflict('Immutable observation collision')
@@ -755,12 +791,123 @@ class CatalogueStore:
     coverage=_json(coverage)
     prior=self._decode(db.execute('SELECT payload FROM coverage WHERE product_id=? AND host=?',(product_id,observation.supplier_host)).fetchone()[0])
     if not prior.get('observed_at') or observation.observed_at>=prior['observed_at']:db.execute('UPDATE coverage SET payload=? WHERE product_id=? AND host=?',(coverage,product_id,observation.supplier_host))
+   if refresh is not None:
+    self._settle_recorded_refresh(db, refresh, outcome='observed', reason='',
+                                  observation_id=observation.observation_id, source_url=observation.url)
    return True
- def record_refresh_attempt(self,product_id,host,url,*,attempted_at,outcome,reason='',observation_id=None,acquisition=None):
+
+ def _recorded_head(self, db, refresh: RecordedRefresh):
+  """Read the exact source pointer and its clock under the caller's transaction."""
+  return db.execute(
+      'SELECT h.current_id,o.observed_at FROM heads h JOIN observations o ON h.current_id=o.id '
+      'WHERE h.product_id=? AND h.host=? AND h.url=?',
+      (refresh.product_id, refresh.host, refresh.url),
+  ).fetchone()
+
+ def _guard_recorded_refresh(self, db, refresh: RecordedRefresh, product_id: str,
+                             observation: SourceObservation, price_on_request: bool):
+  """Check source, head CAS and positive price or confirmed quote-only state before writes."""
+  if (product_id, observation.supplier_host, observation.requested_url, observation.observation_id) != (
+      refresh.product_id, refresh.host, refresh.url, refresh.operation_id):
+   raise RecordedRefreshRefused('refresh_identity_unconfirmed')
+  head = self._recorded_head(db, refresh)
+  if head is None or head['current_id'] != refresh.current_id or observation.observed_at <= head['observed_at']:
+   raise RecordedRefreshRefused('refresh_head_changed')
+  if observation.observed_at < refresh.attempted_at:
+   raise RecordedRefreshRefused('refresh_stale_observation')
+  if observation.url != refresh.url and db.execute(
+      'SELECT 1 FROM heads WHERE product_id=? AND host=? AND url=?',
+      (product_id, refresh.host, observation.url),
+  ).fetchone():
+   raise RecordedRefreshRefused('refresh_head_changed')
+  if observation.state == 'identity_conflict':
+   raise RecordedRefreshRefused('refresh_identity_unconfirmed')
+  if observation.availability == 'out_of_stock':
+   raise RecordedRefreshRefused('refresh_out_of_stock')
+  if not price_on_request and (observation.state != 'observed' or observation.raw_amount is None):
+   raise RecordedRefreshRefused('no_new_owned_facts')
+
+ def _read_recorded_refresh(self, db, refresh: RecordedRefresh, *, operation_only: bool = False):
+  """Read the newest scheduled event for the card or for one exact operation."""
+  query = ("SELECT * FROM attempts WHERE product_id=? AND host=? AND url=? "
+           "AND json_type(payload,'$.recorded_refresh') IS NOT NULL")
+  params = (refresh.product_id, refresh.host, refresh.url)
+  if operation_only:
+   query += " AND json_extract(payload,'$.recorded_refresh.operation_id')=?"
+   params += (refresh.operation_id,)
+  row = db.execute(query + ' ORDER BY id DESC LIMIT 1', params).fetchone()
+  return self._stored_attempt(row)['recorded_refresh'] if row is not None else None
+
+ def _has_pending_card_operation(self, db, refresh: RecordedRefresh) -> bool:
+  """Read unresolved ordinary claims for this card without changing their state."""
+  rows = db.execute(
+      "SELECT * FROM attempts WHERE product_id=? AND host=? AND url=? "
+      "AND json_type(payload,'$.card_operation') IS NOT NULL ORDER BY id",
+      (refresh.product_id, refresh.host, refresh.url),
+  )
+  states = {}
+  for row in rows:
+   event = self._stored_attempt(row)['card_operation']
+   states[event['operation_id']] = event['state']
+  return 'pending' in states.values()
+
+ def begin_recorded_refresh(self, refresh: RecordedRefresh):
+  """Fence the scheduled capture and refuse unresolved ordinary or scheduled work."""
+  _digest(refresh.product_id)
+  _host(refresh.host)
+  _url(refresh.url)
+  _stamp(refresh.attempted_at)
+  if any(type(value) is not str or re.fullmatch(r'[a-f0-9]{32}', value) is None
+         for value in (refresh.current_id, refresh.operation_id)):
+   raise ValueError('Invalid recorded refresh identity')
+  with self._connection(True) as db:
+   head = self._recorded_head(db, refresh)
+   if head is None or head['current_id'] != refresh.current_id:
+    return 'refresh_head_changed'
+   latest = self._read_recorded_refresh(db, refresh)
+   if latest is not None and latest['state'] == 'pending':
+    return 'refresh_prior_operation_unknown'
+   if self._has_pending_card_operation(db, refresh):
+    return 'refresh_prior_operation_unknown'
+   if self._read_recorded_refresh(db, refresh, operation_only=True) is not None:
+    return 'refresh_operation_already_recorded'
+   self._write_recorded_refresh(db, refresh, state='pending', outcome='unknown',
+                                reason='refresh_capture_pending')
+  return ''
+
+ def _write_recorded_refresh(self, db, refresh: RecordedRefresh, *, state: str, outcome: str, reason: str,
+                             observation_id: str | None = None, source_url: str | None = None):
+  """Write one scheduled event into the existing attempts journal."""
+  event = dict(version=1, state=state, operation_id=refresh.operation_id, current_id=refresh.current_id)
+  result = dict(outcome=outcome, reason=reason, observation_id=observation_id, source_url=source_url,
+                recorded_refresh=event)
+  revision = self._revision(db)
+  db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',
+             (refresh.product_id, refresh.host, refresh.url, refresh.attempted_at, _json(result), revision))
+
+ def _settle_recorded_refresh(self, db, refresh: RecordedRefresh, *, outcome: str, reason: str,
+                              observation_id: str | None = None, source_url: str | None = None):
+  """Settle a matching reservation in the caller's transaction, including any price update."""
+  event = self._read_recorded_refresh(db, refresh, operation_only=True)
+  if event is None or event['state'] != 'pending' or event['current_id'] != refresh.current_id:
+   raise CatalogueConflict('Recorded refresh claim is unavailable')
+  self._write_recorded_refresh(db, refresh, state='settled', outcome=outcome, reason=reason,
+                               observation_id=observation_id, source_url=source_url)
+
+ def record_refresh_attempt(self,product_id,host,url,*,attempted_at,outcome,reason='',observation_id=None,acquisition=None,
+                            recorded_refresh: RecordedRefresh | None = None):
+  """Journal an ordinary attempt or settle a recorded refresh with a witnessed failure."""
   _host(host);url=_url(url);_stamp(attempted_at);_text(reason,2048,empty=True)
   if outcome not in {'observed','network_error','parse_error','account_error','cancelled','unknown'}:raise ValueError('Invalid refresh outcome')
   if (outcome=='observed')!=(observation_id is not None):raise ValueError('Observed attempt needs actual observation')
   with self._connection(True) as db:
+   if recorded_refresh is not None:
+    if (type(recorded_refresh) is not RecordedRefresh or acquisition is not None or observation_id is not None
+        or (product_id, host, url, attempted_at) != (recorded_refresh.product_id, recorded_refresh.host,
+                                                     recorded_refresh.url, recorded_refresh.attempted_at)):
+     raise ValueError('Recorded refresh failure binding differs')
+    self._settle_recorded_refresh(db, recorded_refresh, outcome=outcome, reason=reason)
+    return
    if acquisition is not None and not self._admitted(db,acquisition,product_id):raise CatalogueConflict('Acquisition ownership lost before proof attempt publication')
    self._known(db,product_id)
    if not db.execute('SELECT 1 FROM coverage WHERE product_id=? AND host=?',(product_id,host)).fetchone() or not (urlsplit(url).hostname.removeprefix('www.')==host or urlsplit(url).hostname.endswith('.'+host)):raise ValueError('Unconfigured refresh resource')
@@ -960,11 +1107,45 @@ class CatalogueStore:
    return canonical
   except (KeyError,TypeError,ValueError,AttributeError) as error:raise CatalogueStoreError('Invalid catalogue observation') from error
  def _stored_attempt(self,row):
+  """Read the existing journal and validate scheduled-refresh event bindings when present."""
   from .catalogue_observation_storage import validate_stored_attempt
   try:
    payload=self._decode(row['payload']);validate_stored_attempt(payload,row)
+   if 'recorded_refresh' in payload:
+    event = payload['recorded_refresh']
+    if (type(event) is not dict or set(event) != {'version','state','operation_id','current_id'}
+        or type(event['version']) is not int or event['version'] != 1
+        or event['state'] not in {'pending','settled'}
+        or any(type(event[key]) is not str or re.fullmatch(r'[a-f0-9]{32}',event[key]) is None
+               for key in ('operation_id','current_id'))):
+     raise ValueError('Invalid scheduled refresh event')
+    if event['state'] == 'pending' and (payload['outcome'] != 'unknown' or payload['observation_id'] is not None
+                                        or payload['source_url'] is not None):
+     raise ValueError('Pending refresh cannot cite an observation')
+    if payload['outcome'] == 'observed':
+     if payload['observation_id'] != event['operation_id']:
+      raise ValueError('Scheduled refresh observation binding differs')
+     _url(payload['source_url'])
+    elif payload['observation_id'] is not None or payload['source_url'] is not None:
+     raise ValueError('Failed scheduled refresh cannot cite an observation')
    return {**dict(host=row['host'],url=row['url'],attempted_at=row['attempted_at'],**payload),'catalogue_attempt_id':row['id'],'catalogue_attempt_revision':row['revision']}
   except (KeyError,TypeError,ValueError,AttributeError)as error:raise CatalogueStoreError('Invalid catalogue attempt journal')from error
+
+ def _refresh_attempts(self, db, product_id: str, *, include_history: bool):
+  """Show one effective scheduled attempt in ordinary reports and both events in audits."""
+  rows = db.execute('SELECT * FROM attempts WHERE product_id=? ORDER BY attempted_at,id', (product_id,))
+  attempts = [self._stored_attempt(row) for row in rows]
+  if include_history:
+   return attempts
+  settled = {
+   (attempt['host'], attempt['url'], event['operation_id'])
+   for attempt in attempts if (event := attempt.get('recorded_refresh')) and event['state'] == 'settled'
+  }
+  return [
+   attempt for attempt in attempts
+   if not (event := attempt.get('recorded_refresh')) or event['state'] != 'pending'
+   or (attempt['host'], attempt['url'], event['operation_id']) not in settled
+  ]
  def resolve_observation(self,product_id,observation_id):
   """Resolve trusted stored facts, not a client-supplied payload, in one revision."""
   with self._connection() as db:
@@ -1039,7 +1220,7 @@ class CatalogueStore:
     allocation=db.execute('SELECT * FROM acquisitions WHERE product_id=?',(product_id,)).fetchone()
     acquisition={k:allocation[k] for k in ('status','error','generation','lease_until')} if allocation else None
     completion=self._completion(db,product_id,allocation)
-    result[key]=dict(product_id=product_id,identity=self._identity(product['identity'],product_id),created_at=product['created_at'],known=True,revision=revision,heads=heads,history=list(observations.values()) if include_history else [],history_included=include_history,coverage={r['host']:self._coverage(r) for r in db.execute('SELECT * FROM coverage WHERE product_id=?',(product_id,))},refresh_attempts=[self._stored_attempt(r) for r in db.execute('SELECT * FROM attempts WHERE product_id=? ORDER BY attempted_at,id',(product_id,))],acquisition=dict(acquisition) if acquisition else None,acquisition_owner=allocation['owner'] if allocation else None,acquisition_completion=completion)
+    result[key]=dict(product_id=product_id,identity=self._identity(product['identity'],product_id),created_at=product['created_at'],known=True,revision=revision,heads=heads,history=list(observations.values()) if include_history else [],history_included=include_history,coverage={r['host']:self._coverage(r) for r in db.execute('SELECT * FROM coverage WHERE product_id=?',(product_id,))},refresh_attempts=self._refresh_attempts(db,product_id,include_history=include_history),acquisition=dict(acquisition) if acquisition else None,acquisition_owner=allocation['owner'] if allocation else None,acquisition_completion=completion)
   return dict(revision=revision,products=result)
 
 

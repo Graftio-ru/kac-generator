@@ -19,7 +19,7 @@ from .failure_policy import ResearchControlError
 if TYPE_CHECKING:
     from ..models import PriceOffer, SpecPosition
     from .card_batch import CardSnapshot
-    from .catalogue import Acquisition, CatalogueStore
+    from .catalogue import Acquisition, CatalogueStore, RecordedRefresh
     from .catalogue_images import CatalogueImageStore
 
 _PUBLICATION_REASONS = {
@@ -717,41 +717,131 @@ def _capture_and_publish_owned(store,identity,position,url,*,browser,image_store
         return publish_facts(store,identity,position,facts,image_store=image_store,acquisition=acquisition,verified_owner=True,observation_id=observation_id)
     return None
 
-def refresh_recorded(store,*,browser,image_store,capture=None):
-    """One stored frontier snapshot; every recorded URL visited once, no search."""
+def _refresh_diagnostic(diagnostics: list[dict], url: str) -> tuple[str, str]:
+    """Use only allowlisted outcomes attached to this exact requested supplier URL."""
+    transport_causes = {
+        'network_timeout', 'network_error', 'http_forbidden', 'http_rate_limited',
+        'http_unavailable', 'bot_protection',
+    }
+    for item in reversed(diagnostics):
+        if item.get('url') != url:
+            continue
+        cause = item.get('failure_cause')
+        if cause in transport_causes:
+            return 'network_error', 'supplier_card_' + cause
+        if item.get('code') in {'captcha', 'bot_protection'}:
+            return 'network_error', 'supplier_card_bot_protection'
+        if item.get('code') in {'article_mismatch', 'product_mismatch', 'product_unconfirmed'}:
+            return 'parse_error', 'refresh_identity_unconfirmed'
+        if item.get('code') == 'out_of_stock':
+            return 'parse_error', 'refresh_out_of_stock'
+    return 'parse_error', 'no_new_owned_facts'
+
+
+def _recorded_control_failure(error: BaseException) -> tuple[str, str]:
+    """Classify a stopped refresh without publishing provider details or exception messages."""
+    from ..llm import LLMAccountError, LLMUnavailable, ModelOutputInvalid
+    from .failure_policy import ResearchInternalFailure
+    from .session import SearchBudgetExceeded
+
+    if isinstance(error, LLMAccountError):
+        return 'account_error', 'llm_account_error'
+    if isinstance(error, LLMUnavailable):
+        return 'unknown', 'llm_provider_unavailable'
+    if isinstance(error, ModelOutputInvalid):
+        return 'parse_error', 'model_output_invalid'
+    if isinstance(error, ResearchInternalFailure):
+        return 'unknown', 'research_internal_error'
+    if isinstance(error, (SearchBudgetExceeded, CancelledError)):
+        return 'cancelled', 'refresh_cancelled_or_budget'
+    return 'unknown', 'research_control_failure'
+
+
+def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, position: SpecPosition,
+                           refresh: RecordedRefresh, *, browser, image_store: CatalogueImageStore,
+                           capture=None, photo_only: bool = False) -> tuple[dict, SourceObservation | None]:
+    """Run one scheduled price or photo capture, returning its safe report and any committed observation."""
+    from . import agent
+    from .catalogue import CatalogueStoreError, RecordedRefreshRefused, recorded_refresh_scope
+    from .failure_policy import supplier_card_transport_diagnostic
+    from .session import bounded_timeout
+
+    bounded_timeout(1)
+    reason = store.begin_recorded_refresh(refresh)
+    if reason:
+        return dict(product_id=refresh.product_id, url=refresh.url, outcome='unknown', reason=reason), None
+
+    # A store error leaves the claim unresolved unless the terminal transaction
+    # committed. Neither case may lead to another capture in this invocation.
+    observation = None
+    with agent.capture_card_diagnostics() as diagnostics:
+        try:
+            with recorded_refresh_scope(store, refresh):
+                observation = capture_and_publish(
+                    store, identity, position, refresh.url, browser=browser, image_store=image_store,
+                    capture=capture, supplier_host=refresh.host, observation_id=refresh.operation_id,
+                    photo_only=photo_only,
+                )
+        except CatalogueStoreError:
+            raise
+        except (ResearchControlError, CancelledError) as error:
+            outcome, reason = _recorded_control_failure(error)
+            store.record_refresh_attempt(
+                refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
+                outcome=outcome, reason=reason, recorded_refresh=refresh,
+            )
+            raise
+        except RecordedRefreshRefused as error:
+            outcome, reason = 'parse_error', str(error)
+            # A native protection or mismatch diagnostic is more specific than
+            # the storage refusal for an otherwise inconclusive neutral frame.
+            if reason == 'no_new_owned_facts':
+                outcome, reason = _refresh_diagnostic(diagnostics, refresh.url)
+        except CataloguePublicationError as error:
+            outcome, reason = _refresh_diagnostic(diagnostics, refresh.url)
+            if reason == 'no_new_owned_facts':
+                outcome, reason = 'parse_error', error.code
+        except Exception as error:
+            transport = supplier_card_transport_diagnostic(error, refresh.host)
+            if transport is not None:
+                outcome, reason = 'network_error', transport['code']
+            else:
+                outcome, reason = _refresh_diagnostic(diagnostics, refresh.url)
+                if reason == 'no_new_owned_facts':
+                    outcome, reason = 'unknown', 'refresh_failed'
+        else:
+            outcome, reason = ('observed', '') if observation else _refresh_diagnostic(diagnostics, refresh.url)
+
+    if observation is None:
+        store.record_refresh_attempt(
+            refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
+            outcome=outcome, reason=reason, recorded_refresh=refresh,
+        )
+    return dict(product_id=refresh.product_id, url=refresh.url, outcome=outcome, reason=reason,
+                image_status=observation.image.status if observation else 'unchanged',
+                image_storage=observation.image.error if observation else '',
+                observation_id=observation.observation_id if observation else None), observation
+
+
+def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueImageStore, capture=None):
+    """Recheck the recorded frontier once, leaving price and date intact on inconclusive results."""
     from ..models import SpecPosition
-    report=[]
-    snapshot=store.all_snapshot()
+    from .catalogue import RecordedRefresh
+
+    report = []
+    snapshot = store.all_snapshot()
     for product in snapshot['products'].values():
-        p=product['identity'];identity=ProductIdentity(p['kind'],p['code'],p['manufacturer'],p['descriptor'],tuple(tuple(v) for v in p['features']))
+        saved = product['identity']
+        identity = ProductIdentity(saved['kind'], saved['code'], saved['manufacturer'], saved['descriptor'],
+                                   tuple(tuple(value) for value in saved['features']))
         for head in product['heads']:
-            current=head['current'];url=head['url'];started=time.time()
-            position=SpecPosition(number=1,name=p['descriptor'] or current['title'],type_mark=p['code'],unit=current['sale_unit'],qty=1)
-            try:
-                observation=capture_and_publish(store,identity,position,url,browser=browser,image_store=image_store,capture=capture,supplier_host=head['host'])
-                outcome='observed' if observation else 'parse_error'
-                store.record_refresh_attempt(product['product_id'],head['host'],url,attempted_at=started,
-                    outcome=outcome,reason='' if observation else 'no_new_owned_facts',
-                    observation_id=observation.observation_id if observation else None)
-                report.append(dict(product_id=product['product_id'],url=url,outcome=outcome,
-                    image_status=observation.image.status if observation else 'unchanged',
-                    image_storage=observation.image.error if observation else '',
-                    observation_id=observation.observation_id if observation else None))
-            except (ResearchControlError, CancelledError) as error:
-                from ..llm import LLMAccountError, LLMUnavailable, ModelOutputInvalid
-                from .failure_policy import ResearchInternalFailure
-                from .session import SearchBudgetExceeded
-                if isinstance(error,LLMAccountError):outcome,reason='account_error','llm_account_error'
-                elif isinstance(error,LLMUnavailable):outcome,reason='unknown','llm_provider_unavailable'
-                elif isinstance(error,ModelOutputInvalid):outcome,reason='parse_error','model_output_invalid'
-                elif isinstance(error,ResearchInternalFailure):outcome,reason='unknown','research_internal_error'
-                elif isinstance(error,(SearchBudgetExceeded,CancelledError)):outcome,reason='cancelled','refresh_cancelled_or_budget'
-                else:outcome,reason='unknown','research_control_failure'
-                store.record_refresh_attempt(product['product_id'],head['host'],url,attempted_at=started,outcome=outcome,reason=reason)
-                raise
-            except Exception as error:
-                from .catalogue import CatalogueStoreError
-                if isinstance(error,CatalogueStoreError):raise
-                store.record_refresh_attempt(product['product_id'],head['host'],url,attempted_at=started,outcome='unknown',reason='refresh_failed_'+type(error).__name__)
-                report.append(dict(product_id=product['product_id'],url=url,outcome='unknown'))
+            current = head['current']
+            reference = head['last_good'] if current['raw_amount'] is None and head['last_good'] else current
+            position = SpecPosition(number=1, name=saved['descriptor'] or current['title'],
+                                    type_mark=saved['code'], unit=reference['sale_unit'], qty=1)
+            refresh = RecordedRefresh(product['product_id'], head['host'], head['url'],
+                                      current['observation_id'], uuid.uuid4().hex, time.time())
+            result, _ = _refresh_recorded_card(store, identity, position, refresh, browser=browser,
+                                               image_store=image_store, capture=capture)
+            report.append(result)
     return report
