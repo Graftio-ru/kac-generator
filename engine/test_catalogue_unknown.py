@@ -19,8 +19,14 @@ class CatalogueUnknownTests(unittest.TestCase):
   # isolated so they cannot contact an operator's real configured account.
   self.stack.enter_context(patch('engine.search.search_route.resolve_initial_route',return_value=(None,None)))
   for context in (patch.object(app,'RESEARCH_JOB_DIR',self.root/'jobs'),patch.object(app,'_catalogue_store',return_value=self.store),patch.object(app,'_browser_factory',browser),patch.object(app,'_catalogue_image_store',return_value=MagicMock()),patch('engine.search.whitelist.whitelist_hosts',return_value=self.hosts[:29]),patch('engine.search.whitelist.fallback_hosts',return_value=self.hosts[29:]),patch.object(app,'_research_row_impl',side_effect=AssertionError('No legacy prices')),patch('engine.search.base_db.lookup',side_effect=AssertionError('No fuzzy cache')),patch('engine.search.candidate_queue.CandidateQueue',side_effect=AssertionError('No archive')),patch('engine.search.source_registry.SourceRegistry',side_effect=AssertionError('No prior mapping'))):self.stack.enter_context(context)
- def job(self,positions,*,search=None,capture=None,cancel=False):
-  key=uuid.uuid4().hex[:12];app.RESEARCH_JOBS[key]=dict(job_id=key,rows=[None]*len(positions),total=len(positions),completed=0,status='pending',configured_hosts=self.hosts,primary_hosts=self.hosts[:29],fallback_hosts=self.hosts[29:],cancel_requested=cancel);app._RESEARCH_INPUTS[key]=positions
+ def job(self,positions,*,search=None,capture=None,cancel=False,acquisition_mode=None):
+  """Run a fixture job synchronously, using runner admission for an explicit mode."""
+  key=uuid.uuid4().hex[:12]
+  if acquisition_mode is None:
+   app.RESEARCH_JOBS[key]=dict(job_id=key,rows=[None]*len(positions),total=len(positions),completed=0,status='pending',configured_hosts=self.hosts,primary_hosts=self.hosts[:29],fallback_hosts=self.hosts[29:],cancel_requested=cancel)
+   app._RESEARCH_INPUTS[key]=positions
+  else:
+   app._start_research_job(positions,acquisition_mode=acquisition_mode,_runner_job_id=key)
   self.addCleanup(app.RESEARCH_JOBS.pop,key,None);self.addCleanup(app._RESEARCH_INPUTS.pop,key,None)
   with patch('engine.search.search_engine.search_on_sites',side_effect=search or self.search),patch('engine.search.catalogue_producer.capture_and_publish',side_effect=capture or self.capture):
    app._save_research_job(key);app._run_research_job(key);public=app._research_store().public(key)
@@ -30,7 +36,10 @@ class CatalogueUnknownTests(unittest.TestCase):
   urls=['https://s0.test/card?variant=one'] if 's0.test' in hosts else []
   metadata={h:dict(origin='response',window='below_limit',observed_at=time.time(),candidate_count=len(urls) if h=='s0.test' else 0,candidate_urls=urls if h=='s0.test' else [],diagnostics=[]) for h in hosts}
   return DiscoveryURLs(urls,origin='response',window='below_limit',host_observations=metadata)
- def capture(self,store,identity,position,url,*,browser,image_store,acquisition,supplier_host,observation_id=None,capture=None):
+ def capture(self,store,identity,position,url,*,browser,image_store,acquisition,supplier_host,observation_id=None,capture=None,photo_only=False):
+  """Publish a synthetic price for collection and decline optional photo-only work."""
+  if photo_only:
+   return None
   self.captures.append((identity.key,position.qty,url));stamp=time.time();oid=observation_id or uuid.uuid4().hex;title='Cable '+identity.code;text=title+'\nАртикул: '+identity.code+'\n150 RUB с НДС\nЦена за 1 м'
   observation=SourceObservation(oid,identity,supplier_host,url,url,stamp,'supplier_rendered',title,identity.code,text,hashlib.sha256(text.encode()).hexdigest(),150,'RUB','included','м',1,None,'','in_stock','observed','Seller','7842224734',ImageEvidence(oid,url,stamp,'missing',error='fixture_image_missing'),'catalogue-native-v1')
   store.append_observation(identity.key,observation,acquisition=acquisition,coverage_status='found');return observation
@@ -43,6 +52,64 @@ class CatalogueUnknownTests(unittest.TestCase):
   dates=[r['candidates'][0]['catalogue_observed_at'] for r in job['rows']];self.assertEqual(dates[0],dates[1]);self.assertTrue(all(r['candidates'][0]['price_with_vat']==150 for r in job['rows']))
   saved=len(self.calls);captured=len(self.captures);self.job([positions[0].model_copy(update={'qty':50})],search=lambda *a,**kw:(_ for _ in ()).throw(AssertionError('Known searched')),capture=lambda *a,**kw:(_ for _ in ()).throw(AssertionError('Known captured')))
   self.assertEqual(len(self.calls),saved);self.assertEqual(len(self.captures),captured)
+
+ def test_estimator_reads_known_partial_and_inflight_in_mixed_job(self):
+  """Route only the unknown identity into provider work, even with duplicate rows."""
+  known = PositionIn(number=1, name='Known cable', type_mark='KNOWN123', unit='м', qty=1)
+  inflight = PositionIn(number=2, name='Other cable', type_mark='ACTIVE456', unit='м', qty=1)
+  unknown = PositionIn(number=3, name='New cable', type_mark='NEW789', unit='м', qty=1)
+  known_id = identity_for_position(known)
+  inflight_id = identity_for_position(inflight)
+  unknown_id = identity_for_position(unknown)
+  known_lease = self.store.acquire_unknown(known_id, self.hosts, owner='previous')
+  known_price = self.capture(
+   self.store, known_id, known.to_result().position, 'https://s0.test/known',
+   browser=None, image_store=None, acquisition=known_lease, supplier_host='s0.test',
+  )
+  self.assertTrue(self.store.finish_acquisition(known_lease))
+  self.store.acquire_unknown(inflight_id, self.hosts, owner='other_job')
+  self.captures.clear()
+  before = {identity.key: self.store.lookup(identity) for identity in (known_id, inflight_id)}
+
+  def search_unknown(query, hosts, **kwargs):
+   """Guard the provider boundary and return the normal synthetic discovery."""
+   self.assertNotRegex(query, r'(?i)KNOWN123|ACTIVE456|Known cable|Other cable')
+   return self.search(query, hosts, **kwargs)
+
+  def capture_unknown(store, identity, position, url, **kwargs):
+   """Guard both price and optional proof capture against known identities."""
+   self.assertEqual(identity, unknown_id)
+   return self.capture(store, identity, position, url, **kwargs)
+
+  positions = [
+   known, inflight, unknown, known.model_copy(update={'number': 4, 'qty': 5}),
+   unknown.model_copy(update={'number': 5, 'qty': 10}),
+  ]
+  request = app.ResearchCreateRequest(positions=positions, acquisition_mode='catalogue_read')
+  with patch.object(app, '_catalogue_product_steps', wraps=app._catalogue_product_steps) as steps, \
+       patch.object(self.store, 'acquire_missing', side_effect=AssertionError('Foreground admitted a known product')):
+   job, public = self.job(request.positions, acquisition_mode=request.acquisition_mode,
+                          search=search_unknown, capture=capture_unknown)
+  self.assertEqual(job['status'], 'done', job.get('error'))
+  self.assertTrue(self.calls)
+  steps.assert_called_once()
+  self.assertEqual(steps.call_args.args[2], unknown_id)
+  self.assertEqual(len(self.captures), 1)
+  product = self.store.lookup(unknown_id)
+  self.assertEqual(product['acquisition']['generation'], 1)
+  self.assertEqual(product['acquisition_owner'], job['job_id'])
+  self.assertEqual(len(product['heads']), 1)
+  self.assertEqual([row['found'] for row in public['rows']], [1, 0, 1, 1, 1])
+  for index, identity in ((0, known_id), (1, inflight_id), (3, known_id)):
+   row = public['rows'][index]
+   self.assertTrue(row['catalogue_read'])
+   self.assertEqual(row['catalogue_product_id'], identity.key)
+   self.assertEqual(row['new_cards_checked'], 0)
+   after = self.store.lookup(identity)
+   self.assertEqual(after['heads'], before[identity.key]['heads'])
+   self.assertEqual(after['acquisition'], before[identity.key]['acquisition'])
+  self.assertEqual(public['rows'][0]['candidates'][0]['catalogue_observed_at'], known_price.observed_at)
+
  def test_all_fresh_source_tails_captured_even_after_first_eligible_quote(self):
   def discovery(q,hosts,**kwargs):
    value=self.search(q,hosts,**kwargs)

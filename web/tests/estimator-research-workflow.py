@@ -60,8 +60,10 @@ class Fixture:
     """Capture writes and simulate realistic parse, inventory, and report replies."""
 
     def __init__(self):
+        """Track the original submission separately from subsequent polling."""
         self.positions = fixture_positions()
         self.requests = []
+        self.research_submissions = []
         self.parse_status = "queued"
         self.research_status = "running"
         self.lost_ack = False
@@ -94,10 +96,11 @@ class Fixture:
                         "producer":"native_table_positions","code":"native_unnumbered_number_text", "original_cell":"number",
                         "scope":"document","severity":"warning","text":"Синтетический штамп вне перечня.","page":1,"table":0,"row":5}]}]}})
         if path == "/research" and method == "POST":
-            assert request.headers.get("idempotency-key")
-            data = request.post_data_json
-            native = NATIVE_REQUEST_SCHEMA.model_validate(data)
-            assert native.acquisition_mode == "missing_data"
+            key = request.headers.get("idempotency-key")
+            assert key
+            native = NATIVE_REQUEST_SCHEMA.model_validate_json(request.post_data)
+            assert native.acquisition_mode == "catalogue_read"
+            self.research_submissions.append((request.post_data, key))
             assert len(native.positions) == 96
             assert [item.number for item in native.positions] == [item["number"] for item in self.positions]
             assert native.positions[22].source_evidence["source_hash"] == SOURCE_HASH
@@ -232,9 +235,20 @@ with sync_playwright() as playwright:
         page.keyboard.press("Escape")
         expect(page.locator("#positionDetailDialog")).to_be_hidden()
         expect(page.get_by_role("button", name="Открыть позицию №11", exact=True)).to_be_focused()
+        acknowledged_key = "estimator-research-last-command"
+        acknowledged = page.evaluate("(key) => JSON.parse(localStorage.getItem(key))", acknowledged_key)
+        assert (acknowledged["body"], acknowledged["key"]) == fixture.research_submissions[0]
+        assert acknowledged["job_id"] == RESEARCH
+        # Simulate the command saved by a browser before the routing update.
+        acknowledged["body"] = acknowledged["body"].replace('"catalogue_read"', '"missing_data"')
+        page.evaluate("([key, value]) => localStorage.setItem(key, value)",
+                      [acknowledged_key, json.dumps(acknowledged)])
+        poll_count = fixture.requests.count(("GET", f"/research/{RESEARCH}"))
         page.reload()
         expect(page.locator("#researchReviewReportBtn")).to_be_enabled()
         expect(page.locator("#sourceDocumentNotes")).to_be_visible()
+        assert fixture.requests.count(("GET", f"/research/{RESEARCH}")) > poll_count
+        assert page.evaluate("(key) => JSON.parse(localStorage.getItem(key))", acknowledged_key) == acknowledged
         assert fixture.requests.count(("POST", "/research")) == 1
         with page.expect_download() as downloaded:
             page.locator("#researchReviewReportBtn").click()
@@ -266,7 +280,7 @@ with sync_playwright() as playwright:
         expect(page.locator("#positionQuery")).to_be_visible()
         expect(page.locator("#positionNext")).to_be_enabled()
         photo(page, "390-nozip")
-    print("PASS 96 rows, parse queue and reload, missing_data schema and one POST, polling, result/partial ZIP, no ZIP, wrapped rows, filter, pagination, keyboard focus")
+    print("PASS 96 rows, catalogue_read schema and one POST, legacy acknowledged GET restore, report, filter, pagination, focus")
     fixture = Fixture()
     fixture.lost_ack = True
     with testing_page(browser, fixture) as page:
@@ -274,13 +288,23 @@ with sync_playwright() as playwright:
         fixture.parse_status = "done"
         page.locator("#startResearchBtn").click()
         expect(page.locator("#searchActivityTitle")).to_have_text("Отправка поиска не подтверждена")
+        pending_key = "estimator-research-pending-submission"
+        pending = page.evaluate("(key) => JSON.parse(localStorage.getItem(key))", pending_key)
+        assert (pending["body"], pending["key"]) == fixture.research_submissions[0]
         page.reload()
         expect(page.locator("#searchActivityTitle")).to_have_text("Отправка поиска не подтверждена")
         expect(page.locator("#startResearchBtn")).to_be_hidden()
+        assert page.evaluate("(key) => JSON.parse(localStorage.getItem(key))", pending_key) == pending
+        pending["body"] = pending["body"].replace('"catalogue_read"', '"missing_data"')
+        page.evaluate("([key, value]) => localStorage.setItem(key, value)", [pending_key, json.dumps(pending)])
+        page.reload()
+        expect(page.locator("#searchActivityTitle")).to_have_text("Отправка поиска не подтверждена")
+        expect(page.locator("#startResearchBtn")).to_be_hidden()
+        assert page.evaluate("(key) => JSON.parse(localStorage.getItem(key))", pending_key) == pending
         assert fixture.requests.count(("POST", "/research")) == 1
         assert fixture.requests.count(("GET", f"/research/{RESEARCH}")) == 0
         photo(page, "unknown")
-    print("PASS unknown ACK preserves original input and never reposts after refresh")
+    print("PASS current and legacy unknown ACK preserve body/key and never repost on reload")
 
     fixture = Fixture()
     fixture.positions[0]["qty"] = 0

@@ -872,7 +872,7 @@ function nativeResearchOffer(offer) {
     estimator_approval_ref: offer.estimator_approval_ref ?? {}, estimator_approval: offer.estimator_approval ?? {} };
 }
 
-/** Start one deliberate acquisition and preserve any uncertain dispatch for manual reconciliation. */
+/** Start catalogue-first research and preserve any uncertain dispatch for reconciliation. */
 async function startRemoteResearch() {
   if (!remoteCommands() || researchLaunchBusy || researchView.jobId || firstResearchBlocker() || !positions.some(researchablePosition)
       || localStorage.getItem("estimator-research-pending-submission")) return;
@@ -882,7 +882,7 @@ async function startRemoteResearch() {
   researchLaunchMessage = "";
   renderSearchActivity();
   try {
-    const body = JSON.stringify({ positions: submittedRows.map(nativeResearchPosition), acquisition_mode: "missing_data" });
+    const body = JSON.stringify({ positions: submittedRows.map(nativeResearchPosition), acquisition_mode: "catalogue_read" });
     const jobId = await acknowledgeResearchLaunch(body);
     if (epoch !== workspaceEpoch) return;
     attachResearch(jobId, submittedRows);
