@@ -11,12 +11,31 @@ from typing import TypedDict, cast
 from urllib.parse import urlsplit
 CATALOGUE_ADMISSION_REPORT='catalogue_admission_snapshot_changed'
 SUPPLIER_HOLD_REPORT='supplier_checks_deferred'
+MODEL_STOP_REPORT='llm_unavailable'
 SUPPLIER_HOLD_REASON='Проверки поставщиков отложены; показаны сохранённые результаты'
 MAX_JSON=16*1024*1024
 MAX_ARTIFACT=64*1024*1024
 MAX_TOTAL=256*1024*1024
 MAX_MEMBERS=128
 class ProtocolError(ValueError):pass
+
+def model_stop_report_reason(snapshot: dict) -> str | None:
+ """Recognize an uncancelled global model stop from its saved typed diagnostic."""
+ stop=snapshot.get('first_stop')
+ if (snapshot.get('status')!='error' or snapshot.get('cancel_requested')
+     or type(stop) is not dict or stop.get('failure_source')!='llm'
+     or stop.get('failure_scope')!='global'):
+  return None
+ code=stop.get('code')
+ status=stop.get('http_status')
+ account_refusal=(type(status) is int and stop.get('failure_cause')==code
+                  and (code=='llm_auth_error' and status in (401,403)
+                       or code=='llm_insufficient_balance' and status==402))
+ if code!=MODEL_STOP_REPORT and not account_refusal:
+  return None
+ reason=stop.get('reason')
+ return reason if isinstance(reason,str) and reason.strip() else 'API модели недоступен'
+
 
 def catalogue_admission_stop_valid(stop: object, job: str) -> bool:
  """Recognize a cleaned, same-job refusal for both revision-guarded attempts."""

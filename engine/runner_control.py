@@ -7,7 +7,7 @@ import hashlib,json,os,re,secrets,sqlite3,time,uuid
 from contextlib import closing,contextmanager
 from pathlib import Path
 from .runner_protocol import bounded,canonical,digest,identifier,manifest,public_snapshot,MAX_ARTIFACT,command,CATALOGUE_ADMISSION_REPORT
-from .runner_protocol import catalogue_admission_stop_valid
+from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
 class DispatchError(ValueError):pass
 class RunnerControl:
@@ -285,9 +285,16 @@ class RunnerControl:
    if row['state']!='started':raise DispatchError('runner_not_started')
    catalogue_report=bool(entries) and snap.get('finalization_reason')==CATALOGUE_ADMISSION_REPORT
    supplier_report=bool(entries) and snap.get('finalization_reason')==SUPPLIER_HOLD_REPORT
+   model_reason=model_stop_report_reason(snap) if entries else None
+   checkpoint=json.loads(row['snapshot']) if entries and row['snapshot'] else {}
+   # The stored stop still governs a manifest if the proposed terminal snapshot drops its markers.
+   model_report=bool(entries) and (
+    snap.get('finalization_reason')==MODEL_STOP_REPORT or model_reason is not None
+    or checkpoint.get('finalization_reason')==MODEL_STOP_REPORT
+    or model_stop_report_reason(checkpoint) is not None
+   )
    if catalogue_report:
     if row['cancel']:raise DispatchError('runner_cancelled')
-    checkpoint=json.loads(row['snapshot']) if row['snapshot'] else {}
     stop=snap.get('catalogue_admission_stop')
     if (outcome!='error' or snap.get('partial') is not True or snap.get('business_complete') is not False
         or not catalogue_admission_stop_valid(stop,job)
@@ -297,18 +304,28 @@ class RunnerControl:
      raise DispatchError('runner_catalogue_report_checkpoint_invalid')
    if supplier_report:
     if row['cancel']:raise DispatchError('runner_cancelled')
-    checkpoint=json.loads(row['snapshot']) if row['snapshot'] else {}
     if (outcome!='error' or not supplier_hold_report_valid(snap,job)
         or snap.get('partial') is not True or snap.get('business_complete') is not False
         or snap!=checkpoint
         or {entry['name'] for entry in entries}!={'supplier-research-summary.xlsx','supplier-research-package.zip'}):
      raise DispatchError('runner_supplier_report_checkpoint_invalid')
+   if model_report:
+    if row['cancel']:raise DispatchError('runner_cancelled')
+    report_types={
+      'supplier-research-summary.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'supplier-research-package.zip':'application/zip',
+    }
+    if (outcome!='error' or command(json.loads(row['input']))['kind']!='research'
+        or model_reason is None or snap.get('finalization_reason')!=MODEL_STOP_REPORT
+        or snap.get('partial') is not True or snap.get('business_complete') is not False
+        or snap!=checkpoint or {entry['name']:entry['content_type'] for entry in entries}!=report_types):
+     raise DispatchError('runner_model_report_checkpoint_invalid')
    for entry in entries:
     registered=db.execute('SELECT payload FROM artifacts WHERE job=? AND name=?',(job,entry['name'])).fetchone()
     if not registered or json.loads(registered[0])!=entry:raise DispatchError('runner_artifact_unregistered')
     path=self.root/'artifacts'/job/entry['sha256']
     if path.is_symlink()or not path.is_file()or path.stat().st_size!=entry['bytes']or hashlib.sha256(path.read_bytes()).hexdigest()!=entry['sha256']:raise DispatchError('runner_artifact_missing')
-   if (catalogue_report or supplier_report) and self.clock()>=min(row['lease'],row['deadline']):
+   if (catalogue_report or supplier_report or model_report) and self.clock()>=min(row['lease'],row['deadline']):
     raise DispatchError('runner_fence_lost')
    if row['cancel']and outcome=='done':outcome='cancelled'
    if outcome in {'done','error','cancelled'}:

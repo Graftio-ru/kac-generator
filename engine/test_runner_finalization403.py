@@ -487,6 +487,245 @@ class RunnerFinalization403Tests(unittest.TestCase):
    finally:
     workbook.close()
 
+ def run_native_model_account_refusal(self, status, *, before_complete=None, lose_ack=False):
+  """Inject a model HTTP reply inside scheduled native acquisition and retain the real stop receipt."""
+  from httpx import Response
+  from . import cloudru
+  from .llm import LLMAccountError
+  from .search import acquisition_scheduler, catalogue_producer, search_engine
+  from .search.catalogue import identity_for_position
+
+  unknown = [self.fixture.position.model_copy(update={
+      'number': self.fixture.position.number + offset,
+      'name': f'Другое изделие {offset}', 'type_mark': f'{mark}{status}',
+  }) for offset, mark in ((1, 'XYZ456'), (2, 'QWE789'))]
+  payload = {'positions': [p.model_dump(mode='json') for p in (self.fixture.position, *unknown)],
+             'acquisition_mode': 'catalogue_read'}
+  job = self.control.enqueue(payload, f'model_account_fixture_{status}', 'server-basic:fixture')
+  claim = self.control.claim('fixture-runner', self.seal)
+  runner = NativeResearchRunner(self.root/'runner', DirectControl(self.control), self.native,
+                                clock=self.control.clock, heartbeat_seconds=10000)
+  schedule = acquisition_scheduler.run_products
+  native_action = runner.client.action
+  first_stop = []
+  completion = []
+
+  def schedule_fixture(products, **kwargs):
+   """Use one real worker so the second product cannot have a card in flight at latch time."""
+   self.assertEqual(tuple(products), tuple(identity_for_position(p).key for p in unknown))
+   return schedule(products, workers=1, **kwargs)
+
+  def refuse_model(*args, **kwargs):
+   """Use the production provider adapter and guard at the scheduled operation boundary."""
+   self.assertFalse(first_stop)
+   snap = self.native._research_store().public(job)
+   self.assertTrue(snap['rows'][0]['candidates'])
+   try:
+    cloudru._request({'model': 'offline-fixture'}, 10, model_kind='text_fast')
+   except LLMAccountError as error:
+    first_stop.append(error.diagnostic())
+    raise
+   self.fail('Model account rejection did not stop the admitted operation')
+
+  def observe_complete(job_id, operation, *args, **kwargs):
+   """Allow terminal fault injection without changing the other live-fence actions."""
+   if operation != 'complete':
+    return native_action(job_id, operation, *args, **kwargs)
+   completion.append(job_id)
+   if before_complete is not None:
+    before_complete(job_id, kwargs)
+   reply = native_action(job_id, operation, *args, **kwargs)
+   if lose_ack:
+    raise TimeoutError('fixture lost terminal reply')
+   return reply
+
+  with patch.object(cloudru.settings, 'cloudru_api_key', 'offline-only'), \
+       patch.object(cloudru, 'provider_post', return_value=Response(status)) as post, \
+       patch.object(acquisition_scheduler, 'run_products', side_effect=schedule_fixture), \
+       patch.object(search_engine, 'search_on_sites', side_effect=refuse_model) as discovery, \
+       patch.object(catalogue_producer, 'capture_and_publish') as capture, \
+       patch.object(runner.client, 'action', side_effect=observe_complete), \
+       patch.object(self.native, '_catalogue_export_snapshot', wraps=self.native._catalogue_export_snapshot) as export:
+   if lose_ack:
+    with self.assertRaises(TimeoutError):
+     runner.execute(claim, self.seal)
+    with self.assertRaisesRegex(RunnerExecutionError, 'runner_execution_already_attempted'):
+     runner.execute(claim, self.seal)
+   else:
+    ack = runner.execute(claim, self.seal)
+    self.assertEqual(ack['state'], 'error')
+  post.assert_called_once()
+  discovery.assert_called_once()
+  capture.assert_not_called()
+  export.assert_not_called()
+  self.assertEqual(completion, [job])
+  self.assertEqual(len(first_stop), 1)
+  cold = RunnerControl(self.root/'control', self.seal, clock=self.control.clock)
+  state = cold.public(job)
+  self.assertEqual(state.get('first_stop'), first_stop[0],
+                   f"Preserved CONTROL stop after publishing {len(state['downloads'])} downloads")
+  self.assertEqual(state['dispatch_state'], 'error')
+  self.assertTrue(state['rows'][0]['candidates'])
+  return job, state, cold
+
+ def test_confirmed_model_account_refusals_publish_both_frozen_reports(self):
+  """Carry the original account cause and saved supplier price through both CONTROL downloads."""
+  from openpyxl import load_workbook
+  for status, code in ((401,'llm_auth_error'),(402,'llm_insufficient_balance'),(403,'llm_auth_error')):
+   with self.subTest(status=status):
+    job, state, cold = self.run_native_model_account_refusal(status)
+    self.assertEqual(state['first_stop']['code'], code)
+    self.assertEqual(state['first_stop']['http_status'], status)
+    self.assertTrue(state.get('partial'))
+    self.assertFalse(state['business_complete'])
+    self.assertEqual(state['finalization_reason'], 'llm_unavailable')
+    files = {entry['name']: cold.artifact(job, entry['sha256'])[0].read_bytes()
+             for entry in state['downloads']}
+    self.assertEqual(set(files), {'supplier-research-summary.xlsx','supplier-research-package.zip'})
+    with ZipFile(BytesIO(files['supplier-research-package.zip'])) as package:
+     self.assertIsNone(package.testzip())
+     packed = package.read('supplier-research-summary.xlsx')
+    self.assertEqual(packed, files['supplier-research-summary.xlsx'])
+    with BytesIO(packed) as source:
+     book = load_workbook(source, read_only=True)
+     try:
+      self.assertEqual(book['Состояние сбора']['A2'].value, 'Сбор прерван')
+      self.assertEqual(book['Состояние сбора']['B2'].value, state['first_stop']['reason'])
+      self.assertTrue(any(row[11:13] == ('уп',100) and 'https://one.test/card' in row
+                          for row in list(book['Предложения'].values)[1:]))
+     finally:
+      book.close()
+
+ def test_confirmed_model_account_report_lost_terminal_ack_is_not_replayed(self):
+  """After a committed terminal response is lost, read the reports cold without calling complete again."""
+  _, state, _ = self.run_native_model_account_refusal(402, lose_ack=True)
+  self.assertEqual(state['first_stop']['code'], 'llm_insufficient_balance')
+  self.assertEqual(len(state['downloads']), 2)
+
+ def test_model_account_report_final_completion_rejects_late_cancel(self):
+  """Cancellation after the runner's final renewal still prevents CONTROL from publishing."""
+  from .runner_control import DispatchError
+  jobs = []
+
+  def cancel_after_renew(job_id, fields):
+   """Cancel between the acknowledged renewal and the final transaction."""
+   jobs.append(job_id)
+   self.assertEqual(len(fields['manifest']), 2)
+   self.control.cancel(job_id)
+
+  with self.assertRaisesRegex(DispatchError, 'runner_cancelled'):
+   self.run_native_model_account_refusal(402, before_complete=cancel_after_renew)
+  job, = jobs
+  state = self.control.public(job)
+  self.assertTrue(state['cancel_requested'])
+  self.assertEqual(state['first_stop']['code'], 'llm_insufficient_balance')
+  self.assertEqual(state['downloads'], [])
+
+ def test_model_account_report_final_completion_rejects_changed_snapshot(self):
+  """Reject different terminal rows even when both artifacts are already registered."""
+  from .runner_control import DispatchError
+  jobs = []
+
+  def change_terminal_snapshot(job_id, fields):
+   """Alter the proposed payload while retaining the original frozen checkpoint."""
+   jobs.append(job_id)
+   self.assertEqual(len(fields['manifest']), 2)
+   snapshot = fields['public_snapshot']
+   fields['public_snapshot'] = dict(snapshot, rows=[None, *snapshot['rows'][1:]])
+
+  with self.assertRaisesRegex(DispatchError, 'runner_model_report_checkpoint_invalid'):
+   self.run_native_model_account_refusal(401, before_complete=change_terminal_snapshot)
+  job, = jobs
+  state = self.control.public(job)
+  self.assertTrue(state['rows'][0]['candidates'])
+  self.assertEqual(state['downloads'], [])
+
+ def test_model_account_report_final_completion_requires_both_artifacts(self):
+  """A registered workbook alone cannot publish an account-stop report."""
+  from .runner_control import DispatchError
+  jobs = []
+
+  def omit_package(job_id, fields):
+   """Submit one registered artifact under the real report marker and checkpoint."""
+   jobs.append(job_id)
+   workbook, package = fields['manifest']
+   self.assertEqual(package['name'], 'supplier-research-package.zip')
+   fields['manifest'] = [workbook]
+
+  with self.assertRaisesRegex(DispatchError, 'runner_model_report_checkpoint_invalid'):
+   self.run_native_model_account_refusal(403, before_complete=omit_package)
+  job, = jobs
+  self.assertEqual(self.control.public(job)['downloads'], [])
+
+ def assert_stripped_model_report_denied(self, *, late_cancel=False, omit_package=False):
+  """Protect the acknowledged model checkpoint from a terminal payload without either marker."""
+  from .runner_control import DispatchError
+  frozen = []
+
+  def strip_stop_fields(job_id, fields):
+   """Tamper with the candidate after final renew and capture the actual CONTROL checkpoint."""
+   if late_cancel:
+    self.control.cancel(job_id)
+   checkpoint = self.control.public(job_id)
+   self.assertEqual(checkpoint['dispatch_state'], 'started')
+   self.assertEqual(checkpoint['first_stop']['code'], 'llm_insufficient_balance')
+   self.assertEqual(checkpoint['finalization_reason'], 'llm_unavailable')
+   self.assertTrue(checkpoint['rows'][0]['candidates'])
+   self.assertEqual(checkpoint['downloads'], [])
+   self.assertEqual(len(fields['manifest']), 2)
+   frozen.append((job_id, checkpoint))
+   proposed = dict(fields['public_snapshot'])
+   del proposed['first_stop']
+   del proposed['finalization_reason']
+   fields['public_snapshot'] = proposed
+   if omit_package:
+    workbook, package = fields['manifest']
+    self.assertEqual(package['name'], 'supplier-research-package.zip')
+    fields['manifest'] = [workbook]
+
+  failure = 'runner_cancelled' if late_cancel else 'runner_model_report_checkpoint_invalid'
+  with self.assertRaisesRegex(DispatchError, failure):
+   self.run_native_model_account_refusal(402, before_complete=strip_stop_fields)
+  (job, checkpoint), = frozen
+  cold = RunnerControl(self.root/'control', self.seal, clock=self.control.clock)
+  self.assertEqual(cold.public(job), checkpoint)
+
+ def test_stripped_model_report_cannot_publish_or_overwrite_frozen_checkpoint(self):
+  """Removing both stop fields does not escape CONTROL checkpoint validation."""
+  self.assert_stripped_model_report_denied()
+
+ def test_stripped_model_report_cannot_publish_after_late_cancel(self):
+  """A cancellation after renewal still blocks a stripped terminal report."""
+  self.assert_stripped_model_report_denied(late_cancel=True)
+
+ def test_stripped_model_report_cannot_publish_workbook_alone(self):
+  """Removing ZIP as well as both stop fields cannot produce a one-file report."""
+  self.assert_stripped_model_report_denied(omit_package=True)
+
+ def test_non_global_failures_and_inconsistent_account_codes_cannot_authorize_model_report(self):
+  """Operation/provider refusals and contradictory HTTP evidence cannot enter model finalization."""
+  from .llm import provider_http_failure
+  from .runner_protocol import model_stop_report_reason
+  from .search.catalogue_xmlriver import XMLRiverDiscoveryUnavailable
+
+  insufficient_balance = provider_http_failure(402, 'Fixture').diagnostic()
+  account_refusal = provider_http_failure(403, 'Fixture').diagnostic()
+  cases = (
+      provider_http_failure(408, 'Fixture').diagnostic(),
+      provider_http_failure(503, 'Fixture').diagnostic(),
+      XMLRiverDiscoveryUnavailable('account_access', 403).diagnostic(),
+      dict(insufficient_balance, http_status=403),
+      dict(account_refusal, http_status=True),
+      dict(account_refusal, failure_scope='operation'),
+      dict(account_refusal, failure_source='search_api'),
+  )
+  for stop in cases:
+   with self.subTest(stop=stop):
+    self.assertIsNone(model_stop_report_reason(dict(status='error', first_stop=stop)))
+  self.assertIsNone(model_stop_report_reason(dict(status='error', first_stop=account_refusal,
+                                                 cancel_requested=True)))
+  self.assertIsNone(model_stop_report_reason(dict(status='uncertain', first_stop=account_refusal)))
+
  def test_model_stop_at_timer_reserve_keeps_first_stop_and_frozen_report(self):
   """A model failure persisted first wins over the work timer's later reserve latch."""
   from .search.session import bounded_timeout, SearchBudgetExceeded

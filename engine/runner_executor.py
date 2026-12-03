@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from urllib.error import URLError
 from urllib.request import Request,urlopen
 from .runner_protocol import canonical,digest,manifest,command,ProtocolError,MAX_JSON,MAX_ARTIFACT,MAX_TOTAL,CATALOGUE_ADMISSION_REPORT
-from .runner_protocol import catalogue_admission_stop_valid
+from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REASON, SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
 from .runner_saved_reports import saved_candidates as _saved_catalogue_candidates
 class RunnerExecutionError(ValueError):pass
@@ -25,16 +25,6 @@ RESEARCH_MIN_WORK_SECONDS=30
 _CONTROL_FAILURE_STAGES=frozenset({'heartbeat_rpc','snapshot_read','checkpoint_rpc','terminal_ownership','terminal_ack'})
 _CONTROL_ERROR_TYPES=frozenset({'RunnerExecutionError','DispatchError','ProtocolError','StoreError','Invalid','Conflict','CatalogueStoreError','CatalogueConflict','ResearchControlError','ResearchProgressError','SearchBudgetExceeded','MethodControlError','MethodUnavailable','HTTPError','URLError','JSONDecodeError','UnicodeDecodeError','ValueError','TypeError','KeyError','OSError','TimeoutError','ConnectionError','ConnectionResetError','BrokenPipeError','SSLError','SSLCertVerificationError','ReadTimeout','ConnectTimeout','ConnectError','ReadError','WriteError','RemoteProtocolError','PoolTimeout','RuntimeError'})
 _RUNNER_ERROR_CODES=frozenset({'runner_lease_lost','runner_native_unsettled','runner_finalization_budget_insufficient','runner_cancelled','runner_result_unacknowledged','runner_control_not_drained','runner_terminal_ownership_invalid'})
-
-def _model_interruption(snapshot):
- """Return the saved diagnostic for a model failure eligible for offline reporting."""
- stop = snapshot.get('first_stop')
- if (snapshot['status'] == 'error' and not snapshot.get('cancel_requested')
-     and isinstance(stop, dict) and stop.get('code') == 'llm_unavailable'
-     and stop.get('failure_source') == 'llm' and stop.get('failure_scope') == 'global'):
-  reason = stop.get('reason')
-  return reason if isinstance(reason, str) and reason.strip() else 'API модели недоступен'
- return None
 
 def _catalogue_admission_report(snapshot, positions, job):
  """Require both no-write refusals, confirmed cleanup, and the original uncancelled input row."""
@@ -428,7 +418,7 @@ class NativeResearchRunner:
     return ack
    native_terminal = snapshot
    catalogue_report = not known_cards and _catalogue_admission_report(snapshot,positions,job)
-   model_stop_reason = None if known_cards else _model_interruption(snapshot)
+   model_stop_reason = None if known_cards else model_stop_report_reason(snapshot)
    model_report = model_stop_reason is not None
    time_reserved = reserve_stop.is_set()
    deadline_report = time_reserved and not known_cards
@@ -453,7 +443,7 @@ class NativeResearchRunner:
    if snapshot['status']=='done'and check():raise RunnerExecutionError('runner_cancelled')
    outcome=snapshot['status']
    if model_report:
-    snapshot = dict(snapshot, partial=True, finalization_reason='llm_unavailable', business_complete=False)
+    snapshot = dict(snapshot, partial=True, finalization_reason=MODEL_STOP_REPORT, business_complete=False)
    elif catalogue_report:
     snapshot=dict(snapshot,partial=True,finalization_reason=CATALOGUE_ADMISSION_REPORT,business_complete=False)
    elif time_reserved:
