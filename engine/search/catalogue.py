@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit
 from typing import Callable
 
+from .committed_acquisition import acknowledged_append
+
 VERSION=1
 class _PrimarySourceAbsent(Enum):
  VALUE='absent'
@@ -712,6 +714,7 @@ class CatalogueStore:
    old=db.execute('SELECT product_id FROM aliases WHERE alias=?',(alias.key,)).fetchone()
    if old and old[0]!=target.key:raise CatalogueConflict('Ambiguous alias')
    db.execute('INSERT OR REPLACE INTO aliases VALUES(?,?,?)',(alias.key,target.key,_json(dict(identity=a,observed_identity=o,source_url=source_url,observed_at=observed_at,source_title=source_title))));self._revision(db)
+ @acknowledged_append
  def append_observation(self,product_id,observation,*,acquisition=None,coverage_status=None,price_on_request=False,source_review=None):
   """Append an immutable owned observation after native identity/financial-source checks.
 

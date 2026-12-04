@@ -1562,7 +1562,7 @@ def _recheck_catalogue_missing(position, store, identity, product, revision, hos
 
 
 def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
-    """Run native acquisition and close a drained supplier hold only for its one-shot runner."""
+    """Drain native work, preserve proven own pre-stop commits, then finalize the one-shot runner."""
     global _ACTIVE_RESEARCH_ID
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from .search.catalogue import Acquisition, CatalogueStoreError, identity_for_position
@@ -1592,6 +1592,8 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
     groups={};admissions={};initial_frontiers={}
     guard = LLMRequestGuard(run_limits=(_JOB_REQUEST_LIMITS.get() or {}).get('limits'),
                             diagnostic_job_id=job_id)
+    from .search.committed_acquisition import CommittedAcquisition
+    committed = CommittedAcquisition(guard,job_id)
     health = PersistentSupplierHealth(hosts=hosts)
     job.update(awaiting_provider=False,awaiting_provider_reason='',awaiting_provider_code='',catalogue_awaiting_products=[],awaiting_supplier=False,awaiting_supplier_reason='',awaiting_supplier_retry_at=None,awaiting_slice=False,awaiting_slice_reason='')
     if resumed is None and job.get('_runner_owned_research') is True:
@@ -1714,7 +1716,7 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
                     job_id, store, identity_for_position(positions[groups[key][0]]), groups[key],
                     admission, guard, health, parent_deadline, lease_keeper,
                     resumed[key][1] if resumed and key in resumed else initial_frontiers.get(key),
-                    slice_until, attribution=attribution, capture_archive=capture_archive,
+                    slice_until, attribution=attribution, capture_archive=capture_archive, commit_receipts=committed if job.get('_runner_owned_research') is True else None,
                 )
                 for key, admission in admissions.items()
             }
@@ -1727,7 +1729,7 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
                         identity_for_position(positions[groups[key][0]]), groups[key], admission,
                         guard, health, parent_deadline, lease_keeper,
                         resumed[key][1] if resumed and key in resumed else initial_frontiers.get(key),
-                        slice_until, attribution=attribution, capture_archive=capture_archive,
+                        slice_until, attribution=attribution, capture_archive=capture_archive, commit_receipts=committed if job.get('_runner_owned_research') is True else None,
                     ): key
                     for key, admission in admissions.items()
                 }
@@ -1791,6 +1793,28 @@ def _run_catalogue_unknown_job_with_documents(job_id, store, *, resumed=None):
         job.update(status='cancelled' if job.get('cancel_requested') else 'error',error=stop['reason'],error_code=stop['code'],first_stop=stop)
         _save_research_job(job_id,force=True)
     finally:
+        # The scheduler has joined its workers before this native finalization.
+        # Only acknowledged same-job commits preceding the shared model latch
+        # may enter canonical rows; runner frozen-report export never rereads here.
+        from .runner_protocol import model_stop_report_reason
+        if (committed.receipts and job.get('_runner_owned_research') is True
+                and model_stop_report_reason(job) is not None and not job.get('cancel_requested')
+                and (parent_deadline is None or time.monotonic()<parent_deadline)
+                and (check_runner_stop is None or not check_runner_stop())):
+            try:
+                saved=_research_store().public(job_id,include_events=False)['rows']
+                def transfer_stopped():
+                    """Recheck native cancellation, original budget and runner ownership after projection."""
+                    return (bool(job.get('cancel_requested'))
+                            or parent_deadline is not None and time.monotonic()>=parent_deadline
+                            or check_runner_stop is not None and check_runner_stop())
+                def publish_committed(index,row):
+                    """Persist the bounded native projection before changing the in-memory row."""
+                    return _publish_catalogue_row(job_id,index,row,terminal=False)
+                committed.publish(store,positions,saved,_catalogue_known_row,hosts,
+                                  job=job,publish=publish_committed,stopped=transfer_stopped)
+            except Exception:
+                committed.refused('publication_unconfirmed')  # Keep original typed stop and prior in-memory rows.
         if admission_stop is not None:
             job['catalogue_admission_stop'] = dict(admission_stop, cleanup_confirmed=False)
         if job.get('status') in {'error','cancelled'}:job.update(awaiting_provider=False,awaiting_supplier=False,awaiting_slice=False)
@@ -1989,7 +2013,7 @@ def _catalogue_discovery_diagnostic_fields(saved,value):
 
 def _catalogue_product_steps(job_id, store, identity, indices, admission, guard, health,
                              parent_deadline=None, lease_keeper=None, frontier=None,
-                             slice_until=None, *, attribution=None, capture_archive=None):
+                             slice_until=None, *, attribution=None, capture_archive=None, commit_receipts=None):
     """Yield bounded operations and record an acknowledged supplier-only park for this runner."""
     from collections import deque
     from .search.acquisition_scheduler import Operation,SelectCard,OperationParked,advance_substage
@@ -2049,7 +2073,7 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                             if not admitted['allowed']:
                                 raise RetainedCardUncertain()
                             reserved = True
-                        with owned_trace_scope(diagnostic_binding), _browser_factory() as owned_browser, observer:
+                        with owned_trace_scope(diagnostic_binding), _browser_factory() as owned_browser, observer, (commit_receipts.capture(store,admission,card_operation) if commit_receipts is not None else nullcontext()):
                             result = function(owned_browser)
                 except BaseException:
                     if reserved and definitely_presend(metrics.events):
