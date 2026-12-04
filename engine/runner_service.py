@@ -6,8 +6,9 @@ keeps its native catalogue/cache on a persistent OTHER-host disk. Published
 control results remain independent. No shared SQLite, forced stop or native
 started-job replay is implemented here.
 """
-import argparse,json,math,signal,sqlite3,threading,time,uuid
+import argparse,json,math,re,signal,sqlite3,threading,time,uuid
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 from pydantic import Field,SecretStr
@@ -181,14 +182,60 @@ def runner_service(settings):
  return RunnerPolling(NativeResearchRunner(OUTPUT_DIR/'runner_dispatch',client,native),enabled=True)
 
 
+def enqueue_refresh_occurrence(scheduled_at: str, work_seconds: int, *, source_root: Path | None = None) -> str:
+ """Submit a UTC schedule occurrence to the installed CONTROL queue exactly once per key.
+
+ The timestamp belongs to the scheduler and must stay the same on redelivery.
+ An existing dispatch is returned by CONTROL even after completion or restart.
+ """
+ if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z', scheduled_at):
+  raise ServiceRefused('service_refresh_occurrence_invalid')
+ try:
+  datetime.strptime(scheduled_at,'%Y-%m-%dT%H:%MZ')
+ except ValueError:
+  raise ServiceRefused('service_refresh_occurrence_invalid') from None
+ if type(work_seconds) is not int or not 1<=work_seconds<=1800:
+  raise ServiceRefused('service_refresh_budget_invalid')
+ from .runner_control import DispatchError,RunnerControl
+ from .runner_protocol import digest
+ from .search.acquisition_source_intent import components
+ engine=Path(source_root or Path(__file__).parent).resolve()
+ queue=engine/'data/output/runner_control'
+ if not (queue/'dispatch.sqlite3').is_file():
+  raise ServiceRefused('service_refresh_control_queue_missing')
+ key='scheduled-price-refresh-'+scheduled_at.replace(':','')
+ try:
+  control=RunnerControl(queue,digest(components(engine)))
+  return control.enqueue_price_refresh(key,work_seconds=work_seconds)
+ except (OSError,sqlite3.Error,DispatchError):
+  raise ServiceRefused('service_refresh_enqueue_unconfirmed') from None
+
+
 def main(argv=None):
- parser=argparse.ArgumentParser(description='Opt-in control power supervisor or persistent native runner polling')
- parser.add_argument('role',choices=('control','runner'));args=parser.parse_args(argv)
+ """Run an explicit service role or emit a one-shot CONTROL enqueue receipt."""
+ parser=argparse.ArgumentParser(description='Run a service role or submit one scheduled price refresh to CONTROL')
+ roles=parser.add_subparsers(dest='role',required=True)
+ roles.add_parser('control')
+ roles.add_parser('runner')
+ refresh=roles.add_parser('enqueue-price-refresh')
+ refresh.add_argument('--scheduled-at',required=True,metavar='YYYY-MM-DDTHH:MMZ')
+ refresh.add_argument('--work-seconds',required=True,type=int,metavar='1..1800')
+ args=parser.parse_args(argv)
+ if args.role=='enqueue-price-refresh':
+  try:
+   job_id=enqueue_refresh_occurrence(args.scheduled_at,args.work_seconds)
+  except ServiceRefused as exc:
+   refresh.exit(1,f'{exc}\n')
+  receipt={'job_id':job_id}
+  print(json.dumps(receipt))
+  return receipt
  settings=ServiceSettings()  # env_file=None; explicit CLI only.
  if not settings.enabled:return {'state':'disabled'}
  service=control_service(settings)if args.role=='control'else runner_service(settings)
  stop=threading.Event();previous={}
- def finish(signum,frame):stop.set()
+ def finish(signum,frame):
+  """Prevent a new poll after the current tick returns."""
+  stop.set()
  for signum in(signal.SIGINT,signal.SIGTERM):previous[signum]=signal.signal(signum,finish)
  try:return service_loop(service,stop,poll_seconds=settings.poll_seconds)
  finally:

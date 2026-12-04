@@ -4,9 +4,12 @@ The complete scenario uses the current native saved-catalogue calculation on
 own synthetic seller/image data. No fake boolean power grant or job result.
 """
 import hashlib,json,sqlite3,tempfile,threading,time,unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 from .runner_service import ServiceSettings,ServiceJournal,PowerSupervisor,RunnerPolling,service_loop,control_service,runner_service
+from . import runner_service as service_module
 from .runner_control import RunnerControl,DispatchError
 from .runner_cloud import RunnerCloud,PowerState
 from .runner_cloud_http import CloudHTTPProvider
@@ -39,6 +42,42 @@ class Service383Tests(unittest.TestCase):
   self.supervisor.tick();self.assertEqual(self.http.state,'running');self.assertEqual(self.control.power_demand()['lifecycle']['phase'],'STARTING')
   self.supervisor.tick();self.assertEqual(self.control.power_demand()['lifecycle']['phase'],'RUNNING')
  def puts(self):return [c for c in self.http.calls if c[0]=='PUT']
+ def test_schedule_command_reuses_occurrence_across_control_instances(self):
+  """Use the CLI and real SQLite without loading the power settings or starting the VM."""
+  queue=self.root/'data/output/runner_control'
+  seal=self.source_seal()
+  RunnerControl(queue,seal)
+  with (
+   patch.object(service_module,'__file__',str(self.root/'runner_service.py')),
+   patch('engine.search.acquisition_source_intent.components',return_value=self._installed_components()),
+   patch.object(service_module,'ServiceSettings',side_effect=AssertionError('power settings loaded')),
+   redirect_stdout(StringIO()) as output,
+  ):
+   command=['enqueue-price-refresh','--work-seconds','120','--scheduled-at']
+   first=service_module.main([*command,'2026-12-04T07:00Z'])
+   self.assertEqual(service_module.main([*command,'2026-12-04T07:00Z']),first)
+   second=service_module.main([*command,'2026-12-04T07:01Z'])
+  self.assertNotEqual(first,second)
+  self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],[first,first,second])
+  with RunnerControl(queue,seal).tx() as db:
+   rows=db.execute('SELECT id,state,actor,outcome,source_seal FROM dispatch ORDER BY rowid').fetchall()
+   self.assertEqual([tuple(row) for row in rows],[(receipt['job_id'],'queued','service:catalogue-price-refresh','120',seal) for receipt in (first,second)])
+ def _installed_components(self):
+  """Use the checked-out runtime seal for the temporary CONTROL database."""
+  from .search.acquisition_source_intent import components
+  return components(Path(__file__).parent)
+ def test_schedule_refuses_bad_input_and_uninitialized_control(self):
+  """Refuse noncanonical time, invalid budget and missing queue without creating files."""
+  for timestamp,budget,code in (
+   ('2026-02-29T07:00Z',120,'service_refresh_occurrence_invalid'),
+   ('2026-12-04T10:00+03:00',120,'service_refresh_occurrence_invalid'),
+   ('2026-12-04T07:00Z',0,'service_refresh_budget_invalid'),
+   ('2026-12-04T07:00Z',120,'service_refresh_control_queue_missing'),
+  ):
+   with self.subTest(timestamp=timestamp,budget=budget):
+    with self.assertRaisesRegex(service_module.ServiceRefused,code):
+     service_module.enqueue_refresh_occurrence(timestamp,budget,source_root=self.root)
+  self.assertEqual(list(self.root.iterdir()),[])
  def test_pure_default_off_no_native_settings_credentials_or_files(self):
   self.assertIsNone(ServiceSettings.model_config.get('env_file'))
   settings=ServiceSettings.model_construct(iam_secret='synthetic-not-used')
