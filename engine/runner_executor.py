@@ -155,7 +155,7 @@ class NativeResearchRunner:
   DONE for known cards excludes reports and full business readiness.
   Reports include navigation timings from the saved
   snapshot when present. Service price refresh uses a separate native operation
-  with the validated all-cards or one-card mode.
+  with validated manual, scheduled, or one-card authority.
   The first heartbeat failure retains the current and previous timing cycles
   as bounded local evidence alongside its existing failure classification.
   """
@@ -174,7 +174,8 @@ class NativeResearchRunner:
    from .runner_price_refresh import execute_price_refresh
    payload = envelope['payload']
    return execute_price_refresh(self, claim, canary=payload.get('canary') is True, target=payload.get('target'),
-                                network_diagnostic=payload.get('network_diagnostic') is True)
+                                network_diagnostic=payload.get('network_diagnostic') is True,
+                                scheduled=payload.get('scheduled') is True)
   if envelope['kind'].startswith('candidate_'):return self._execute_approval_command(claim,seal,envelope)
   if envelope['kind'] not in {'research', 'known_cards', 'known_cards_new_capture'}:
    return self._execute_document_command(claim, seal, envelope)

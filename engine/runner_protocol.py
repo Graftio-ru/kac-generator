@@ -97,12 +97,38 @@ def manifest(value):
  if total>MAX_TOTAL:raise ProtocolError('runner_artifacts_too_large')
  return bounded(value)
 
+def has_refresh_progress(snapshot: object) -> bool:
+ """Detect fields reserved for terminal scheduled-refresh publication."""
+ return type(snapshot) is dict and (
+     'refresh_progress' in snapshot or snapshot.get('error_code')=='runner_price_refresh_work_budget')
+
+
+def _validate_refresh_progress(snapshot: dict) -> None:
+ """Require a count-only scheduled receipt with consistent settled totals."""
+ progress = snapshot['refresh_progress']
+ counts = {'planned','checked','changed','unchanged','comparison_unknown','skipped','interrupted','not_reached'}
+ observed, recorded = snapshot.get('observed_cards'), snapshot.get('recorded_cards')
+ if (type(progress) is not dict or set(progress)!=counts
+     or any(type(value) is not int or value < 0 for value in progress.values())
+     or type(observed) is not int or type(recorded) is not int
+     or progress['planned']!=sum(progress[key] for key in ('checked','skipped','interrupted','not_reached'))
+     or recorded!=progress['checked']+progress['skipped']
+     or observed!=sum(progress[key] for key in ('changed','unchanged','comparison_unknown'))
+     or observed>progress['checked']):
+  raise ProtocolError('runner_refresh_progress_invalid')
+
+
 def public_snapshot(value,job_id,entries=()):
+ """Validate job-bound result data and resolve only previously registered artifacts."""
  value=bounded(value)
  if type(value)is not dict or value.get('job_id')!=job_id:raise ProtocolError('runner_snapshot_invalid')
+ if has_refresh_progress(value):
+  if 'refresh_progress' not in value:raise ProtocolError('runner_refresh_progress_invalid')
+  _validate_refresh_progress(value)
  # Client-facing cache locators can ONLY resolve registered immutable bytes.
  by_name={e['name']:e for e in entries}
  def walk(item):
+  """Replace client-facing cache paths with registered immutable artifact URLs."""
   if isinstance(item,dict):
    for key,child in list(item.items()):
     if key in {'screenshot_path','screenshot_url','context_capture_path','context_capture_url','screenshot_product','screenshot_context','screenshot_requisites'}and isinstance(child,str):
@@ -142,7 +168,7 @@ def command(value: object) -> dict:
  Legacy research input is wrapped as version1. Known-card targets are checked
  here before queue persistence; full native positions are validated by the
  executor. ProtocolError means refusal, never an empty/successful command.
- The service price command accepts an optional one-card marker with an opaque target.
+ The service price command accepts an exclusive scheduled or one-card mode.
  """
  value=bounded(value)
  if type(value)is not dict:raise ProtocolError('runner_command_invalid')
@@ -163,7 +189,10 @@ def command(value: object) -> dict:
   raise ProtocolError('runner_command_invalid')
  if value['kind'] == CATALOGUE_PRICE_REFRESH:
   payload = value['payload']
-  if payload:
+  if set(payload)=={'scheduled'}:
+   if payload['scheduled'] is not True:
+    raise ProtocolError('runner_price_refresh_payload_invalid')
+  elif payload:
    if set(payload) not in ({'canary'}, {'canary', 'target'}, {'canary', 'target', 'network_diagnostic'}) or payload['canary'] is not True:
     raise ProtocolError('runner_price_refresh_payload_invalid')
    if 'target' in payload:

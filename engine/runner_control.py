@@ -5,12 +5,31 @@ proof that paid work stopped. Queue and publication use separate control data.
 """
 import hashlib,json,os,re,secrets,sqlite3,time,uuid
 from contextlib import closing,contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from .runner_protocol import bounded,canonical,digest,identifier,manifest,public_snapshot,MAX_ARTIFACT,command,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
-from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR, PriceRefreshTarget
+from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR, PriceRefreshTarget, has_refresh_progress
 class DispatchError(ValueError):pass
+
+SCHEDULED_REFRESH_PREFIX = 'scheduled-price-refresh-'
+SCHEDULED_HANDOFF_SECONDS = 300
+
+
+def scheduled_refresh_minute(scheduled_at: str, work_seconds: int) -> float:
+ """Validate the scheduler input and return an exact UTC-minute epoch."""
+ if type(scheduled_at) is not str or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z', scheduled_at):
+  raise DispatchError('service_refresh_occurrence_invalid')
+ try:
+  occurrence = datetime.strptime(scheduled_at,'%Y-%m-%dT%H:%MZ').replace(tzinfo=timezone.utc).timestamp()
+ except ValueError:
+  raise DispatchError('service_refresh_occurrence_invalid') from None
+ if type(work_seconds) is not int or not 1<=work_seconds<=1800:
+  raise DispatchError('service_refresh_budget_invalid')
+ return occurrence
+
+
 class RunnerControl:
  def __init__(self,root,source_seal,*,clock=time.time,lease_seconds=30):
   """Open the control store and initialize its SQLite schema transactionally.
@@ -26,6 +45,8 @@ class RunnerControl:
    db.execute("INSERT OR IGNORE INTO lifecycle VALUES(1,'','READY','','',0,'')")
    db.execute('CREATE TABLE IF NOT EXISTS runner_drained_work(job TEXT PRIMARY KEY,fence INTEGER NOT NULL)')
    db.execute('CREATE TABLE IF NOT EXISTS runner_renewals(job TEXT PRIMARY KEY,fence INTEGER NOT NULL,sequence INTEGER NOT NULL)')
+   db.execute("""CREATE TABLE IF NOT EXISTS scheduled_refresh_skips(
+                 request_key TEXT PRIMARY KEY, reason TEXT NOT NULL CHECK(reason IN ('busy','stale')))""")
    db.execute("CREATE TABLE IF NOT EXISTS runner_lease_reports(job TEXT PRIMARY KEY,fence INTEGER NOT NULL,sequence INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('ready','unavailable')))")
    db.execute("""CREATE TABLE IF NOT EXISTS runner_capture_sources(
        object_key TEXT PRIMARY KEY, job TEXT NOT NULL, operation TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -39,9 +60,14 @@ class RunnerControl:
   try:db.execute('BEGIN IMMEDIATE');yield db;db.commit()
   except BaseException:db.rollback();raise
   finally:db.close()
- def _expire(self,db):
+ def _expire(self,db,*,now=None):
+  """Hold uncertain execution and close expired never-claimed scheduled work."""
   # Claimed-but-not-started is held too: conservative no automatic reissue.
-  db.execute("UPDATE dispatch SET state='uncertain',outcome='runner_lease_lost' WHERE state IN ('claimed','started') AND (lease<=? OR deadline<=?)",(self.clock(),self.clock()))
+  now = self.clock() if now is None else now
+  db.execute("UPDATE dispatch SET state='uncertain',outcome='runner_lease_lost' WHERE state IN ('claimed','started') AND (lease<=? OR deadline<=?)",(now,now))
+  db.execute("""UPDATE dispatch SET state='cancelled',cancel=1,outcome='scheduled_refresh_handoff_expired',
+                snapshot=json_object('job_id',id,'status','cancelled','error_code','scheduled_refresh_handoff_expired')
+                WHERE state='queued' AND actor=? AND deadline<=?""",(CATALOGUE_REFRESH_ACTOR,now))
  def enqueue(self,value,key,actor,*,work_seconds=1800):
   """Enqueue an ordinary command without access to the reserved service actor or kind."""
   return self._enqueue(value,key,actor,work_seconds=work_seconds,service=False)
@@ -59,8 +85,47 @@ class RunnerControl:
    payload['network_diagnostic'] = True
   value = {'version': 1, 'kind': CATALOGUE_PRICE_REFRESH, 'payload': payload}
   return self._enqueue(value,key,CATALOGUE_REFRESH_ACTOR,work_seconds=work_seconds,service=True)
+
+ def enqueue_scheduled_refresh(self, scheduled_at: str, *, work_seconds: int) -> dict:
+  """Decide one UTC occurrence under the queue lock and return its stable admission receipt.
+
+  Busy and stale slots are recorded terminally. An unseen future slot is refused
+  without reserving it. Queue expiry runs from the scheduled minute, while the
+  accepted work budget still starts at claim.
+  """
+  occurrence = scheduled_refresh_minute(scheduled_at,work_seconds)
+  key = SCHEDULED_REFRESH_PREFIX + scheduled_at.replace(':','')
+  value = {'version':1,'kind':CATALOGUE_PRICE_REFRESH,'payload':{'scheduled':True}}
+  sha = digest(value)
+  with self.tx() as db:
+   old = db.execute('SELECT id,actor,request_sha FROM dispatch WHERE request_key=?',(key,)).fetchone()
+   if old:
+    legacy_sha = digest(dict(value,payload={}))
+    if old['request_sha'] not in {sha,legacy_sha} or old['actor']!=CATALOGUE_REFRESH_ACTOR:
+     raise DispatchError('idempotency_conflict')
+    return {'job_id':old['id']}
+   skipped = db.execute('SELECT reason FROM scheduled_refresh_skips WHERE request_key=?',(key,)).fetchone()
+   if skipped:
+    return {'status':'skipped','reason':skipped['reason']}
+   now = self.clock()
+   if now < occurrence:
+    raise DispatchError('service_refresh_occurrence_in_future')
+   if now >= occurrence+60:
+    db.execute("INSERT INTO scheduled_refresh_skips VALUES (?,'stale')",(key,))
+    return {'status':'skipped','reason':'stale'}
+   self._expire(db,now=now)
+   phase = db.execute('SELECT phase FROM lifecycle').fetchone()[0]
+   active = db.execute("SELECT 1 FROM dispatch WHERE state IN ('queued','claimed','started','uncertain') LIMIT 1").fetchone()
+   if active or phase not in {'READY','RUNNING','STOPPED'}:
+    db.execute("INSERT INTO scheduled_refresh_skips VALUES (?,'busy')",(key,))
+    return {'status':'skipped','reason':'busy'}
+   job = uuid.uuid4().hex[:12]
+   db.execute("""INSERT INTO dispatch(id,request_key,request_sha,input,actor,state,deadline,outcome,source_seal)
+                 VALUES(?,?,?,?,?,'queued',?,?,?)""",
+              (job,key,sha,canonical(value).decode(),CATALOGUE_REFRESH_ACTOR,occurrence+SCHEDULED_HANDOFF_SECONDS,str(work_seconds),self.seal))
+   return {'job_id':job}
  def _enqueue(self,value,key,actor,*,work_seconds,service):
-  """Validate authority before inserting immutable input into the shared FIFO."""
+  """Validate ordinary/manual admission and preserve prior idempotency receipts."""
   value=bounded(value);envelope=command(value)
   price_refresh = envelope['kind'] == CATALOGUE_PRICE_REFRESH
   service_actor = actor == CATALOGUE_REFRESH_ACTOR
@@ -74,25 +139,35 @@ class RunnerControl:
    if old:
     if old['request_sha']!=sha or old['actor']!=actor:raise DispatchError('idempotency_conflict')
     return old['id']
+   if key.startswith(SCHEDULED_REFRESH_PREFIX):
+    raise DispatchError('scheduled_refresh_key_reserved')
    job=uuid.uuid4().hex[:12]
    # Work deadline begins at claim, so stopped runner does not consume work time.
    db.execute("INSERT INTO dispatch(id,request_key,request_sha,input,actor,state,outcome,source_seal)VALUES(?,?,?,?,?,'queued',?,?)",(job,key,sha,canonical(value).decode(),actor,str(work_seconds),self.seal))
    return job
  def claim(self,runner_id,source_seal):
+  """Claim ordinary FIFO work first, then a still-current scheduled refresh."""
   if source_seal!=self.seal:raise DispatchError('runner_source_mismatch')
   if type(runner_id)is not str or not re.fullmatch('[A-Za-z0-9_-]{1,64}',runner_id):raise DispatchError('runner_identity_invalid')
   with self.tx()as db:
    self._expire(db);phase=db.execute('SELECT phase FROM lifecycle').fetchone()[0]
    if phase!='RUNNING'or db.execute("SELECT 1 FROM dispatch WHERE state IN ('claimed','started','uncertain')").fetchone():return None
-   row=db.execute("SELECT * FROM dispatch WHERE state='queued' ORDER BY rowid LIMIT 1").fetchone()
+   # Only newer scheduled rows carry a handoff deadline while still queued.
+   row=db.execute("""SELECT * FROM dispatch WHERE state='queued'
+                    ORDER BY CASE WHEN actor=? AND deadline IS NOT NULL THEN 1 ELSE 0 END,rowid
+                    LIMIT 1""",(CATALOGUE_REFRESH_ACTOR,)).fetchone()
    if not row:return None
+   now = self.clock()
+   if row['actor']==CATALOGUE_REFRESH_ACTOR and row['deadline'] is not None and row['deadline']<=now:
+    self._expire(db,now=now)
+    return None
    if row['source_seal']!=self.seal:
     # Never-started old source is a definite refusal, not an unknown execution.
     # Preserve immutable input/actor/seal and all ownership fields; do not adopt it.
     snapshot={'job_id':row['id'],'status':'error','error_code':'runner_queued_source_changed','error':'Задание не запускалось: версия расчёта изменилась. Создайте новое задание.','outputs':[],'source_refused_before_claim':True,'requested_work_seconds':int(row['outcome'])}
     db.execute("UPDATE dispatch SET state='error',snapshot=?,manifest='[]',outcome='runner_queued_source_changed' WHERE id=? AND state='queued'",(canonical(snapshot).decode(),row['id']))
     return None  # One bounded refusal per tick; the next current job remains queued.
-   token=secrets.token_hex(32);fence=row['fence']+1;deadline=self.clock()+int(row['outcome']);lease=min(deadline,self.clock()+self.lease_seconds)
+   token=secrets.token_hex(32);fence=row['fence']+1;deadline=now+int(row['outcome']);lease=min(deadline,now+self.lease_seconds)
    db.execute("UPDATE dispatch SET state='claimed',runner=?,token=?,fence=?,lease=?,deadline=?,outcome=NULL WHERE id=?",(runner_id,token,fence,lease,deadline,row['id']))
    return dict(job_id=row['id'],lease_token=token,fence=fence,input_sha256=row['request_sha'],request=json.loads(row['input']),deadline=deadline,source_seal=self.seal,actor=row['actor'])
  def _owned(self,db,job,token,fence,*,compact=False):
@@ -148,7 +223,8 @@ class RunnerControl:
    r,e=self._approval_recovery(db,job,token)
    return dict(command_id=job,kind=e['kind'],payload_sha256=digest(e['payload']),actor=r['actor'],source_seal=r['source_seal'],input_sha256=r['request_sha'])
  def approval_recovery_complete(self,job,token,snapshot,receipt_sha):
-  """Republish only approval evidence; this lane cannot carry a canary network diagnostic."""
+  """Republish approval evidence without accepting terminal price-refresh fields."""
+  if has_refresh_progress(snapshot):raise DispatchError('runner_refresh_progress_terminal_only')
   if type(snapshot) is dict and ('network_diagnostic' in snapshot or type(snapshot.get('canary')) is dict and 'network_diagnostic' in snapshot['canary']):
    raise DispatchError('runner_network_diagnostic_terminal_only')
   if type(receipt_sha)is not str or not re.fullmatch('[a-f0-9]{64}',receipt_sha)or type(snapshot)is not dict or snapshot.get('status')!='done':raise DispatchError('runner_receipt_recovery_invalid')
@@ -210,8 +286,9 @@ class RunnerControl:
    db.execute('UPDATE dispatch SET lease=? WHERE id=?',(min(row['deadline'],self.clock()+self.lease_seconds),job))
    return {'cancel_requested':bool(row['cancel']),'deadline':row['deadline'],'owned':True}
  def checkpoint(self,job,token,fence,sequence,snapshot,*,renew_lease=True):
-  """Commit an ordered snapshot; only legacy callers renew ownership from this lane."""
+  """Commit ordered nonterminal data; only legacy callers renew here."""
   if type(renew_lease)is not bool:raise DispatchError('runner_checkpoint_mode_invalid')
+  if has_refresh_progress(snapshot):raise DispatchError('runner_refresh_progress_terminal_only')
   if type(snapshot) is dict and ('network_diagnostic' in snapshot or type(snapshot.get('canary')) is dict and 'network_diagnostic' in snapshot['canary']):
    raise DispatchError('runner_network_diagnostic_terminal_only')
   raw=canonical(public_snapshot(snapshot,job)).decode()
@@ -317,11 +394,18 @@ class RunnerControl:
     os.replace(temp,path);fd=os.open(folder,os.O_RDONLY);os.fsync(fd);os.close(fd)
    db.execute('INSERT OR IGNORE INTO artifacts VALUES(?,?,?)',(job,entry['name'],canonical(entry).decode()))
  def _check_price_refresh_target(self, row, snapshot, outcome):
-  """Bind the runner's terminal receipt to the private target in the immutable input."""
+  """Bind scheduled counts or a canary receipt to the immutable dispatch input."""
   diagnostic = snapshot.get('network_diagnostic')
   if type(snapshot.get('canary')) is dict and 'network_diagnostic' in snapshot['canary']:
    raise DispatchError('runner_network_diagnostic_invalid')
   payload = command(json.loads(row['input']))['payload']
+  if has_refresh_progress(snapshot) and (
+      row['actor']!=CATALOGUE_REFRESH_ACTOR or payload.get('scheduled') is not True
+      or outcome not in {'done','error','cancelled'} or snapshot.get('status')!=outcome
+      or snapshot.get('command')!=CATALOGUE_PRICE_REFRESH
+      or snapshot.get('error_code')=='runner_price_refresh_work_budget' and (
+          outcome!='error' or snapshot.get('partial') is not True)):
+   raise DispatchError('runner_refresh_progress_unbound')
   if diagnostic is not None:
    from .browser_network_diagnostic import validate_diagnostic
    try:
@@ -404,7 +488,10 @@ class RunnerControl:
     if path.is_symlink()or not path.is_file()or path.stat().st_size!=entry['bytes']or hashlib.sha256(path.read_bytes()).hexdigest()!=entry['sha256']:raise DispatchError('runner_artifact_missing')
    if (catalogue_report or supplier_report or model_report) and self.clock()>=min(row['lease'],row['deadline']):
     raise DispatchError('runner_fence_lost')
-   if row['cancel']and outcome=='done':outcome='cancelled'
+   if row['cancel'] and (outcome=='done' or snap.get('error_code')=='runner_price_refresh_work_budget'):
+    outcome='cancelled'
+    if snap.get('error_code')=='runner_price_refresh_work_budget':
+     snap.pop('error_code')
    if outcome in {'done','error','cancelled'}:
     snap['native_snapshot_status']=snap.get('status');snap['status']=outcome
    db.execute('UPDATE dispatch SET state=?,snapshot=?,manifest=?,outcome=? WHERE id=?',(outcome,canonical(snap).decode(),canonical(entries).decode(),outcome,job))

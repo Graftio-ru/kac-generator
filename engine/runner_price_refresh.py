@@ -22,6 +22,7 @@ _PUBLICATION_CONFIRM_SECONDS = 1.0
 # Leave time for native settlement and close, heartbeat join, renewal and complete.
 # The reserve does not change the CONTROL deadline or promise transport acknowledgement.
 _CANARY_FINALIZATION_SECONDS = 90
+_SCHEDULED_FINALIZATION_SECONDS = 90
 # The existing native supplier capture has a 30-second budget.
 _CANARY_MIN_CAPTURE_SECONDS = 30
 
@@ -32,6 +33,20 @@ class PriceRefreshExecutionError(ValueError):
 
 class _CanaryBudgetExpired(SearchBudgetExceeded):
     """Known work-budget stop within a still-fenced execution."""
+
+
+class _ScheduledBudgetExpired(SearchBudgetExceeded):
+    """Scheduled work expired while the hard CONTROL deadline remains in force."""
+
+
+def _check_scheduled_budget() -> None:
+    """Recognize the scheduled work cutoff without relabeling cancellation or model failure."""
+    try:
+        bounded_timeout(0)
+    except SearchBudgetExceeded as error:
+        if getattr(error, "_budget_observation", {}).get("cause") == "deadline_expired":
+            raise _ScheduledBudgetExpired("Recorded price refresh work budget ended") from error
+        raise
 
 
 def _check_canary_budget(*, minimum: float = 0) -> None:
@@ -290,31 +305,42 @@ def _model_failure_receipt(error: BaseException, job: str) -> dict | None:
 
 
 def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: _PriceRefreshLease,
-                    *, canary: _CanaryRun | None):
-    """Return native outcomes after cleanup, with a work-only deadline for canary capture."""
+                    *, canary: _CanaryRun | None, scheduled: bool):
+    """Return native outcomes and any scheduled progress after confirmed browser cleanup."""
     from .llm import LLMRequestGuard
     from .search.card_attachments import collect_current
-    from .search.catalogue_producer import native_source_price_scope, refresh_recorded
+    from .search.catalogue_producer import ScheduledRefreshPass, native_source_price_scope, refresh_recorded
 
-    soft_deadline = lease.monotonic_deadline - _CANARY_FINALIZATION_SECONDS if canary else None
+    soft_deadline = None
+    scheduled_pass = None
+    if canary:
+        soft_deadline = lease.monotonic_deadline - _CANARY_FINALIZATION_SECONDS
+    elif scheduled:
+        soft_deadline = lease.monotonic_deadline - _SCHEDULED_FINALIZATION_SECONDS
 
     def capture(browser, position, url, **fields):
-        """Check exact ownership and sufficient canary budget at the supplier boundary."""
+        """Check exact ownership and applicable work cutoff before supplier work."""
         if canary:
             _check_canary_budget(minimum=_CANARY_MIN_CAPTURE_SECONDS)
+        elif scheduled:
+            _check_scheduled_budget()
         lease.confirm_operation()
         if canary:
             _check_canary_budget(minimum=_CANARY_MIN_CAPTURE_SECONDS)
             canary.adapter = "unconfirmed"
+        elif scheduled:
+            _check_scheduled_budget()
         quote = collect_current(browser, position, url, **fields)
         if canary:
             canary.adapter = "returned"
         return quote
 
     def confirm_publication():
-        """Stop late canary evidence before a publication round trip or SQLite write."""
+        """Stop late bounded evidence before publication or its CONTROL round trip."""
         if canary:
             _check_canary_budget()
+        elif scheduled:
+            _check_scheduled_budget()
         lease.confirm_operation()
 
     with research_session(deadline=lease.monotonic_deadline, cancelled=lease.stopped,
@@ -324,17 +350,23 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
             if canary:
                 with deadline_scope(soft_deadline):
                     _check_canary_budget(minimum=_CANARY_MIN_CAPTURE_SECONDS)
+            elif scheduled:
+                scheduled_pass = ScheduledRefreshPass(tuple(store.all_snapshot()["products"].values()))
+                if not any(product["heads"] for product in scheduled_pass.products):
+                    return [], None, scheduled_pass
+                with deadline_scope(soft_deadline):
+                    _check_scheduled_budget()
         except SearchBudgetExceeded as error:
-            return [], error
-        if not canary and not any(product["heads"] for product in store.all_snapshot()["products"].values()):
-            return [], None
+            return [], error, scheduled_pass
+        if not canary and not scheduled and not any(product["heads"] for product in store.all_snapshot()["products"].values()):
+            return [], None, None
         selected_canary = None
         if canary is not None and canary.target is not None:
             selected_canary = store.current_recorded_product(canary.target["product_id"],
                                                             canary.target["starting_observation_id"])
             if selected_canary is None:
                 canary.target_not_current = True
-                return [], None
+                return [], None, None
         browser = runner.native._browser_factory()
         if canary is not None and canary.network_diagnostic is not None:
             browser.network_diagnostic = canary.network_diagnostic
@@ -351,6 +383,7 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
                             nominate_canary=canary.nominate if canary is not None else None,
                             timeout_job_id=lease.job if canary is not None else None,
                             selected_canary=selected_canary,
+                            scheduled_pass=scheduled_pass,
                         )
                 except Exception as error:
                     failure = error
@@ -360,18 +393,24 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
                             and not isinstance(error, _CanaryBudgetExpired)
                             and getattr(error, "_budget_observation", {}).get("cause") == "deadline_expired"):
                         _check_canary_budget()
+                    if (scheduled and isinstance(error, SearchBudgetExceeded)
+                            and not isinstance(error, _ScheduledBudgetExpired)
+                            and getattr(error, "_budget_observation", {}).get("cause") == "deadline_expired"):
+                        _check_scheduled_budget()
         except ResearchControlError as error:
             # Browser exit runs after restoring the hard scope; still require confirmed closure.
-            failure = error if isinstance(error, _CanaryBudgetExpired) else failure or error
+            failure = error if isinstance(error, (_CanaryBudgetExpired, _ScheduledBudgetExpired)) else failure or error
         if browser.shutdown_confirmed is not True:
             raise PriceRefreshExecutionError("runner_price_refresh_browser_not_drained")
-        return prices, failure
+        return prices, failure, scheduled_pass
 
 
 def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: bool,
-                          target: PriceRefreshTarget | None = None, network_diagnostic: bool = False) -> dict:
+                          target: PriceRefreshTarget | None = None, network_diagnostic: bool = False,
+                          scheduled: bool = False) -> dict:
     """Execute the validated private mode under the original fenced dispatch authority."""
-    if type(network_diagnostic) is not bool or (network_diagnostic and (not canary or target is None)):
+    if (type(scheduled) is not bool or (scheduled and (canary or target is not None))
+            or type(network_diagnostic) is not bool or (network_diagnostic and (not canary or target is None))):
         raise PriceRefreshExecutionError("runner_price_refresh_payload_invalid")
     deadline = claim["deadline"]
     if type(deadline) not in (float, int) or not math.isfinite(deadline) or deadline <= runner.clock():
@@ -404,7 +443,7 @@ def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: 
             if store.has_pending_recorded_refresh():
                 # This executor cannot attest to an older or out-of-queue reservation.
                 raise PriceRefreshExecutionError("runner_price_refresh_prior_work_uncertain")
-            prices, failure = _refresh_prices(runner, store, lease, canary=canary_run)
+            prices, failure, scheduled_pass = _refresh_prices(runner, store, lease, canary=canary_run, scheduled=scheduled)
             native_drained = True
             if store.has_pending_recorded_refresh():
                 raise PriceRefreshExecutionError("runner_price_refresh_native_outcome_uncertain")
@@ -427,6 +466,11 @@ def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: 
         snapshot = dict(job_id=job, command=CATALOGUE_PRICE_REFRESH, status=status,
                         recorded_cards=len(prices), observed_cards=observed,
                         partial=failure is not None or observed != len(prices))
+        if scheduled_pass is not None:
+            recorded = scheduled_pass.checked + scheduled_pass.skipped
+            snapshot.update(refresh_progress=scheduled_pass.receipt(), recorded_cards=recorded,
+                            observed_cards=scheduled_pass.observed,
+                            partial=failure is not None or scheduled_pass.observed != recorded)
         if receipt is not None:
             snapshot["canary"] = receipt
             snapshot["recorded_cards"] = int(receipt["admitted"])
@@ -437,15 +481,18 @@ def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: 
             if diagnostic is not None:
                 snapshot['network_diagnostic'] = diagnostic
         if failure is not None and status == "error":
-            snapshot["error_code"] = ("runner_price_refresh_canary_budget"
-                                      if isinstance(failure, _CanaryBudgetExpired)
-                                      else "runner_price_refresh_stopped")
+            if isinstance(failure, _CanaryBudgetExpired):
+                snapshot["error_code"] = "runner_price_refresh_canary_budget"
+            elif isinstance(failure, _ScheduledBudgetExpired):
+                snapshot["error_code"] = "runner_price_refresh_work_budget"
+            else:
+                snapshot["error_code"] = "runner_price_refresh_stopped"
             model_failure = _model_failure_receipt(failure, job)
             if model_failure is not None:
                 snapshot["model_failure"] = model_failure
         ack = lease.action("complete", manifest=[], public_snapshot=snapshot, outcome=status)
         # CONTROL can observe a cancellation between final renewal and complete.
-        states = {status, "cancelled"} if status == "done" else {status}
+        states = {status, "cancelled"} if status == "done" or isinstance(failure, _ScheduledBudgetExpired) else {status}
         if (type(ack) is not dict or ack.get("acknowledged") is not True
                 or not isinstance(ack.get("state"), str) or ack["state"] not in states):
             raise PriceRefreshExecutionError("runner_result_unacknowledged")

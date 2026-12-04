@@ -9,6 +9,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, TYPE_CHECKING
 from concurrent.futures import CancelledError
@@ -797,13 +798,78 @@ def _recorded_control_failure(error: BaseException) -> tuple[str, str]:
     return 'unknown', 'research_control_failure'
 
 
+@dataclass
+class ScheduledRefreshPass:
+    """Track only counts for a frozen native source pass and its settled work."""
+
+    products: tuple[dict, ...]
+    checked: int = 0
+    observed: int = 0
+    changed: int = 0
+    unchanged: int = 0
+    comparison_unknown: int = 0
+    skipped: int = 0
+    interrupted: int = 0
+
+    def settle(self, observation: SourceObservation | None, current: dict, coverage: dict) -> None:
+        """Count normal settlement and compare acknowledged source terms with the starting head."""
+        self.checked += 1
+        if observation is None:
+            return
+        self.observed += 1
+        comparison = _compare_refresh_price(observation, current, coverage)
+        if comparison is None:
+            self.comparison_unknown += 1
+        elif comparison:
+            self.changed += 1
+        else:
+            self.unchanged += 1
+
+    def receipt(self) -> dict[str, int]:
+        """Return aggregate categories without supplier data or historical inference."""
+        planned = sum(len(product['heads']) for product in self.products)
+        return dict(planned=planned, checked=self.checked, changed=self.changed, unchanged=self.unchanged,
+                    comparison_unknown=self.comparison_unknown, skipped=self.skipped, interrupted=self.interrupted,
+                    not_reached=planned-self.checked-self.skipped-self.interrupted)
+
+
+def _compare_refresh_price(observation: SourceObservation, current: dict, coverage: dict) -> bool | None:
+    """Compare native raw quotes or proved quote-only transitions, with no price conversion."""
+    from ..source_quote import _sale_unit, bound_price_on_request_url
+    from .product_identity import canonical_card_url
+
+    old_amount, amount = current['raw_amount'], observation.raw_amount
+    if old_amount is None:
+        bound_url = bound_price_on_request_url(coverage)
+        if (not bound_url or bound_url != canonical_card_url(current['url'])
+                or coverage.get('observation_id') != current['observation_id']):
+            return None
+        return amount is not None
+    if amount is None:
+        # A recorded refresh can replace a priced head with an unpriced head
+        # only after the native CAS confirms the exact quote-only change.
+        return True
+    old_unit, unit = _sale_unit(current['sale_unit']), _sale_unit(observation.sale_unit)
+    if (current['currency'] == 'unknown' or observation.currency == 'unknown'
+            or old_unit in {'', 'unknown', 'неизвестно'} or unit in {'', 'unknown', 'неизвестно'}):
+        return None
+    if (old_amount, current['currency'], old_unit) != (amount, observation.currency, unit):
+        return True
+    for field in ('lot_quantity', 'package_quantity'):
+        old, new = current.get(field), getattr(observation, field)
+        if old != new:
+            return True if old is not None and new is not None else None
+    return False
+
+
 def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, position: SpecPosition,
                            refresh: RecordedRefresh, *, browser, image_store: CatalogueImageStore,
                            capture=None, photo_only: bool = False,
                            confirm_control: Callable[[], None] | None = None,
                            confirm_locked: Callable[[], None] | None = None,
-                           timeout_job_id: str | None = None) -> tuple[dict, SourceObservation | None]:
-    """Run one scheduled price or photo capture, returning its safe report and any committed observation."""
+                           timeout_job_id: str | None = None,
+                           scheduled_pass: ScheduledRefreshPass | None = None) -> tuple[dict, SourceObservation | None]:
+    """Return one native outcome and count refusal/interruption at its confirmed boundary."""
     from . import agent
     from .catalogue import CatalogueStoreError, RecordedRefreshRefused, recorded_refresh_scope
     from .failure_policy import (
@@ -816,6 +882,8 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
     bounded_timeout(1)
     reason = store.begin_recorded_refresh(refresh)
     if reason:
+        if scheduled_pass is not None:
+            scheduled_pass.skipped += 1
         return dict(product_id=refresh.product_id, url=refresh.url, outcome='unknown', reason=reason), None
 
     # A store error leaves the claim unresolved unless the terminal transaction
@@ -841,6 +909,8 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
                 refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
                 outcome=outcome, reason=reason, recorded_refresh=refresh,
             )
+            if scheduled_pass is not None:
+                scheduled_pass.interrupted += 1
             raise
         except RecordedRefreshRefused as error:
             outcome, reason = 'parse_error', str(error)
@@ -882,15 +952,20 @@ def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueIm
                      confirm_control: Callable[[], None] | None = None,
                      confirm_locked: Callable[[], None] | None = None,
                      nominate_canary: Callable[[RecordedRefresh], None] | None = None,
-                     timeout_job_id: str | None = None, selected_canary: dict | None = None):
-    """Refresh all heads or nominate one selected canary head before its reservation CAS."""
+                     timeout_job_id: str | None = None, selected_canary: dict | None = None,
+                     scheduled_pass: ScheduledRefreshPass | None = None):
+    """Refresh one source pass, retaining completed scheduled settlements across interruption."""
     from ..models import SpecPosition
     from .catalogue import RecordedRefresh
 
     if (timeout_job_id is not None or selected_canary is not None) and nominate_canary is None:
         raise ValueError('Canary inputs need a nomination callback')
+    if scheduled_pass is not None and nominate_canary is not None:
+        raise ValueError('Scheduled and canary passes are mutually exclusive')
     report = []
-    if nominate_canary is not None:
+    if scheduled_pass is not None:
+        products = scheduled_pass.products
+    elif nominate_canary is not None:
         selected = selected_canary if selected_canary is not None else store.first_recorded_product()
         products = (selected,) if selected is not None else ()
     else:
@@ -908,9 +983,17 @@ def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueIm
                                       current['observation_id'], uuid.uuid4().hex, time.time())
             if nominate_canary is not None:
                 nominate_canary(refresh)
-            result, _ = _refresh_recorded_card(store, identity, position, refresh, browser=browser,
-                                               image_store=image_store, capture=capture,
-                                               confirm_control=confirm_control, confirm_locked=confirm_locked,
-                                               timeout_job_id=timeout_job_id)
-            report.append(result)
+            skipped_before = scheduled_pass.skipped if scheduled_pass is not None else 0
+            result, observation = _refresh_recorded_card(
+                store, identity, position, refresh, browser=browser, image_store=image_store, capture=capture,
+                confirm_control=confirm_control, confirm_locked=confirm_locked,
+                timeout_job_id=timeout_job_id, scheduled_pass=scheduled_pass,
+            )
+            # Only the admission branch increments skipped. The same native
+            # reason can also describe a settled post-reservation refusal.
+            if scheduled_pass is not None and scheduled_pass.skipped == skipped_before:
+                coverage = dict(product['coverage'].get(head['host'], {}), host=head['host'])
+                scheduled_pass.settle(observation, current, coverage)
+            if scheduled_pass is None:
+                report.append(result)
     return report

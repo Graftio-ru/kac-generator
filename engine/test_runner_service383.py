@@ -4,7 +4,9 @@ The complete scenario uses the current native saved-catalogue calculation on
 own synthetic seller/image data. No fake boolean power grant or job result.
 """
 import hashlib,json,sqlite3,tempfile,threading,time,unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +20,8 @@ from .runner_protocol import digest
 from .test_runner_cloud_http382 import FakeHTTP,VM,PROJECT,ZONE,CONTROL
 
 REQUEST={'positions':[{'number':1,'name':'Fixture','type_mark':'ABC123','qty':1,'unit':'шт'}],'acquisition_mode':'catalogue_read'}
+SCHEDULED_MINUTE='2026-12-04T07:00Z'
+SCHEDULED_EPOCH=datetime(2026,12,4,7,tzinfo=timezone.utc).timestamp()
 class Stop:
  def __init__(self):self.stopped=False;self.waits=[]
  def is_set(self):return self.stopped
@@ -42,26 +46,39 @@ class Service383Tests(unittest.TestCase):
   self.supervisor.tick();self.assertEqual(self.http.state,'running');self.assertEqual(self.control.power_demand()['lifecycle']['phase'],'STARTING')
   self.supervisor.tick();self.assertEqual(self.control.power_demand()['lifecycle']['phase'],'RUNNING')
  def puts(self):return [c for c in self.http.calls if c[0]=='PUT']
+ def schedule_clock(self):
+  """Read the UTC instant shared by otherwise independent fixture stores."""
+  return self.now[0]
+
  def test_schedule_command_reuses_occurrence_across_control_instances(self):
-  """Use the CLI and real SQLite without loading the power settings or starting the VM."""
+  """Use the CLI and real SQLite to preserve first budget, skip and retry receipts."""
   queue=self.root/'data/output/runner_control'
   seal=self.source_seal()
+  self.now[0]=SCHEDULED_EPOCH
   RunnerControl(queue,seal)
+
+  def cold_control(path, source_seal):
+   """Build real CONTROL instances for each invocation of the CLI."""
+   return RunnerControl(path,source_seal,clock=self.schedule_clock)
+
   with (
    patch.object(service_module,'__file__',str(self.root/'runner_service.py')),
    patch('engine.search.acquisition_source_intent.components',return_value=self._installed_components()),
+   patch('engine.runner_control.RunnerControl',side_effect=cold_control),
    patch.object(service_module,'ServiceSettings',side_effect=AssertionError('power settings loaded')),
    redirect_stdout(StringIO()) as output,
   ):
-   command=['enqueue-price-refresh','--work-seconds','120','--scheduled-at']
-   first=service_module.main([*command,'2026-12-04T07:00Z'])
-   self.assertEqual(service_module.main([*command,'2026-12-04T07:00Z']),first)
-   second=service_module.main([*command,'2026-12-04T07:01Z'])
-  self.assertNotEqual(first,second)
-  self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],[first,first,second])
+   command=['enqueue-price-refresh','--scheduled-at']
+   first=service_module.main([*command,SCHEDULED_MINUTE,'--work-seconds','120'])
+   self.now[0]+=60
+   retry=service_module.main([*command,SCHEDULED_MINUTE,'--work-seconds','240'])
+   second=service_module.main([*command,'2026-12-04T07:01Z','--work-seconds','120'])
+  self.assertEqual(retry,first)
+  self.assertEqual(second,{'status':'skipped','reason':'busy'})
+  self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],[first,retry,second])
   with RunnerControl(queue,seal).tx() as db:
    rows=db.execute('SELECT id,state,actor,outcome,source_seal FROM dispatch ORDER BY rowid').fetchall()
-   self.assertEqual([tuple(row) for row in rows],[(receipt['job_id'],'queued','service:catalogue-price-refresh','120',seal) for receipt in (first,second)])
+   self.assertEqual([tuple(row) for row in rows],[(first['job_id'],'queued','service:catalogue-price-refresh','120',seal)])
  def _installed_components(self):
   """Use the checked-out runtime seal for the temporary CONTROL database."""
   from .search.acquisition_source_intent import components
@@ -78,6 +95,124 @@ class Service383Tests(unittest.TestCase):
     with self.assertRaisesRegex(service_module.ServiceRefused,code):
      service_module.enqueue_refresh_occurrence(timestamp,budget,source_root=self.root)
   self.assertEqual(list(self.root.iterdir()),[])
+
+ def test_schedule_temporal_admission_and_durable_busy_skip(self):
+  """Reject future/stale slots and retain a busy skip without a dispatch row."""
+  self.setup_power()
+  now=self.now
+  store=self.control
+  now[0]=SCHEDULED_EPOCH-1
+  with self.assertRaisesRegex(DispatchError,'service_refresh_occurrence_in_future'):
+   store.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120)
+  self.assertEqual(store.power_demand()['queued'],0)
+  now[0]=SCHEDULED_EPOCH
+  waiting=self.enqueue()
+  skip=store.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120)
+  store.cancel(waiting)
+  cold=RunnerControl(store.root,store.seal,clock=self.schedule_clock)
+  self.assertEqual(skip,{'status':'skipped','reason':'busy'})
+  self.assertEqual(cold.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120),skip)
+  now[0]+=60
+  self.assertEqual(cold.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120),skip)
+  self.assertEqual(cold.enqueue_scheduled_refresh('2026-12-04T06:59Z',work_seconds=120),
+                   {'status':'skipped','reason':'stale'})
+  now[0]=SCHEDULED_EPOCH-60
+  restarted=RunnerControl(store.root,store.seal,clock=self.schedule_clock)
+  self.assertEqual(restarted.enqueue_scheduled_refresh('2026-12-04T06:59Z',work_seconds=120),
+                   {'status':'skipped','reason':'stale'})
+  with cold.tx() as db:
+   self.assertEqual(db.execute('SELECT count(*) FROM dispatch').fetchone()[0],1)
+   self.assertEqual(db.execute('SELECT count(*) FROM scheduled_refresh_skips').fetchone()[0],2)
+  self.assertEqual(cold.power_demand()['queued'],0)
+
+ def test_schedule_serializes_same_minute_and_distinct_active_slots(self):
+  """Concurrent CONTROL callers share one occurrence and cannot build active backlog."""
+  self.setup_power()
+  self.now[0]=SCHEDULED_EPOCH
+  store=self.control
+
+  def enqueue(_):
+   """Use an independent CONTROL instance against the same locked queue."""
+   cold=RunnerControl(store.root,store.seal,clock=self.schedule_clock)
+   return cold.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120)
+
+  with ThreadPoolExecutor(max_workers=4) as pool:
+   receipts=list(pool.map(enqueue,range(8)))
+  self.assertEqual(len({receipt['job_id'] for receipt in receipts}),1)
+  self.now[0]+=60
+  self.assertEqual(store.enqueue_scheduled_refresh('2026-12-04T07:01Z',work_seconds=120),
+                   {'status':'skipped','reason':'busy'})
+  self.assertEqual(store.power_demand()['queued'],1)
+
+ def test_estimate_arriving_after_schedule_claims_first_and_manual_fifo_remains(self):
+  """Demote only newly scheduled refreshes, preserving manual/canary ordering."""
+  self.setup_power()
+  self.now[0]=SCHEDULED_EPOCH
+  store=self.control
+  scheduled=store.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120)['job_id']
+  estimate=self.enqueue()
+  manual=store.enqueue_price_refresh('manual_refresh_fifo_0001',work_seconds=120,canary=True)
+  self.boot()
+  claim=store.claim('fixture',store.seal)
+  self.assertEqual(claim['job_id'],estimate)
+  self.assertEqual(store.public(scheduled)['dispatch_state'],'queued')
+  self.assertEqual(store.public(manual)['dispatch_state'],'queued')
+  store.begin(estimate,claim['lease_token'],claim['fence'])
+  store.complete(estimate,claim['lease_token'],claim['fence'],[],{'job_id':estimate,'status':'done'},'done')
+  self.assertEqual(store.claim('fixture',store.seal)['job_id'],manual)
+
+ def test_legacy_scheduled_key_without_handoff_keeps_fifo(self):
+  """Read the pre-upgrade key and keep its existing position among ordinary jobs."""
+  self.setup_power()
+  now=self.now
+  now[0]=SCHEDULED_EPOCH+360
+  store=self.control
+  legacy=store.enqueue_price_refresh('manual_legacy_fixture_0001',work_seconds=120)
+  with store.tx() as db:
+   db.execute('UPDATE dispatch SET request_key=? WHERE id=?',
+              ('scheduled-price-refresh-2026-12-04T0700Z',legacy))
+  self.assertEqual(store.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120),{'job_id':legacy})
+  self.enqueue()
+  self.boot()
+  self.assertEqual(store.claim('fixture',store.seal)['job_id'],legacy)
+
+ def test_schedule_skips_when_native_execution_or_power_transition_exists(self):
+  """Do not introduce work ahead of an active owner or incomplete power action."""
+  cases=(('RUNNING','claimed'),('RUNNING','started'),('RUNNING','uncertain'),('STARTING',None),('STOPPING',None))
+  for index,(phase,state) in enumerate(cases):
+   with self.subTest(phase=phase,state=state):
+    queue=self.root/str(index)
+    self.now[0]=SCHEDULED_EPOCH
+    store=RunnerControl(queue,self.source_seal(),clock=self.schedule_clock)
+    job=store.enqueue(REQUEST,'existing_estimate_0001','server-basic:fixture') if state else None
+    with store.tx() as db:
+     db.execute('UPDATE lifecycle SET phase=? WHERE singleton=1',(phase,))
+     if job:
+      db.execute('UPDATE dispatch SET state=? WHERE id=?',(state,job))
+    self.assertEqual(store.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120),
+                     {'status':'skipped','reason':'busy'})
+
+ def test_schedule_handoff_expires_before_power_demand_or_claim(self):
+  """Close a delayed scheduled handoff with no native claim or cloud PUT."""
+  self.setup_power()
+  now=self.now
+  now[0]=SCHEDULED_EPOCH
+  store=self.control
+  first=store.enqueue_scheduled_refresh(SCHEDULED_MINUTE,work_seconds=120)['job_id']
+  now[0]+=300
+  self.assertEqual(store.power_demand()['queued'],0)
+  self.assertEqual(self.supervisor.tick()['mutation_requested'],False)
+  self.assertEqual(self.puts(),[])
+  self.assertEqual(store.public(first)['error_code'],'scheduled_refresh_handoff_expired')
+
+  now[0]=SCHEDULED_EPOCH+360
+  next_minute='2026-12-04T07:06Z'
+  second=store.enqueue_scheduled_refresh(next_minute,work_seconds=120)['job_id']
+  with store.tx() as db:
+   db.execute("UPDATE lifecycle SET phase='RUNNING' WHERE singleton=1")
+  with patch.object(store,'clock',side_effect=[SCHEDULED_EPOCH+659,SCHEDULED_EPOCH+660]):
+   self.assertIsNone(store.claim('fixture',store.seal))
+  self.assertEqual(store.public(second)['dispatch_state'],'cancelled')
  def test_pure_default_off_no_native_settings_credentials_or_files(self):
   self.assertIsNone(ServiceSettings.model_config.get('env_file'))
   settings=ServiceSettings.model_construct(iam_secret='synthetic-not-used')

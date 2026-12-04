@@ -6,9 +6,8 @@ keeps its native catalogue/cache on a persistent OTHER-host disk. Published
 control results remain independent. No shared SQLite, forced stop or native
 started-job replay is implemented here.
 """
-import argparse,json,math,re,signal,sqlite3,threading,time,uuid
+import argparse,json,math,signal,sqlite3,threading,time,uuid
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Literal
 from pydantic import Field,SecretStr
@@ -182,32 +181,29 @@ def runner_service(settings):
  return RunnerPolling(NativeResearchRunner(OUTPUT_DIR/'runner_dispatch',client,native),enabled=True)
 
 
-def enqueue_refresh_occurrence(scheduled_at: str, work_seconds: int, *, source_root: Path | None = None) -> str:
- """Submit a UTC schedule occurrence to the installed CONTROL queue exactly once per key.
+def enqueue_refresh_occurrence(scheduled_at: str, work_seconds: int, *, source_root: Path | None = None) -> dict:
+ """Return CONTROL's durable admission receipt for a UTC schedule occurrence.
 
- The timestamp belongs to the scheduler and must stay the same on redelivery.
- An existing dispatch is returned by CONTROL even after completion or restart.
+ The scheduler must preserve the original timestamp on redelivery. A closed
+ skip carries its reason, while an accepted occurrence keeps the same job ID.
  """
- if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z', scheduled_at):
-  raise ServiceRefused('service_refresh_occurrence_invalid')
- try:
-  datetime.strptime(scheduled_at,'%Y-%m-%dT%H:%MZ')
- except ValueError:
-  raise ServiceRefused('service_refresh_occurrence_invalid') from None
- if type(work_seconds) is not int or not 1<=work_seconds<=1800:
-  raise ServiceRefused('service_refresh_budget_invalid')
- from .runner_control import DispatchError,RunnerControl
+ from .runner_control import DispatchError,RunnerControl,scheduled_refresh_minute
  from .runner_protocol import digest
  from .search.acquisition_source_intent import components
- engine=Path(source_root or Path(__file__).parent).resolve()
- queue=engine/'data/output/runner_control'
- if not (queue/'dispatch.sqlite3').is_file():
-  raise ServiceRefused('service_refresh_control_queue_missing')
- key='scheduled-price-refresh-'+scheduled_at.replace(':','')
  try:
+  scheduled_refresh_minute(scheduled_at,work_seconds)
+  engine=Path(source_root or Path(__file__).parent).resolve()
+  queue=engine/'data/output/runner_control'
+  if not (queue/'dispatch.sqlite3').is_file():
+   raise ServiceRefused('service_refresh_control_queue_missing')
   control=RunnerControl(queue,digest(components(engine)))
-  return control.enqueue_price_refresh(key,work_seconds=work_seconds)
- except (OSError,sqlite3.Error,DispatchError):
+  return control.enqueue_scheduled_refresh(scheduled_at,work_seconds=work_seconds)
+ except DispatchError as error:
+  if error.args[0] in {'service_refresh_occurrence_invalid','service_refresh_occurrence_in_future',
+                       'service_refresh_budget_invalid'}:
+   raise ServiceRefused(error.args[0]) from None
+  raise ServiceRefused('service_refresh_enqueue_unconfirmed') from None
+ except (OSError,sqlite3.Error):
   raise ServiceRefused('service_refresh_enqueue_unconfirmed') from None
 
 
@@ -223,10 +219,9 @@ def main(argv=None):
  args=parser.parse_args(argv)
  if args.role=='enqueue-price-refresh':
   try:
-   job_id=enqueue_refresh_occurrence(args.scheduled_at,args.work_seconds)
+   receipt=enqueue_refresh_occurrence(args.scheduled_at,args.work_seconds)
   except ServiceRefused as exc:
    refresh.exit(1,f'{exc}\n')
-  receipt={'job_id':job_id}
   print(json.dumps(receipt))
   return receipt
  settings=ServiceSettings()  # env_file=None; explicit CLI only.
