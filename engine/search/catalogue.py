@@ -4,6 +4,7 @@ This store is provenance, not financial approval. Projection must apply the norm
 identity, price-role, unit/quantity, seller and region rules to current observations.
 """
 from __future__ import annotations
+from bisect import bisect_right
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, asdict
@@ -11,7 +12,7 @@ from enum import Enum
 import hashlib,json,math,re,sqlite3,time,uuid
 from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit
-from typing import Callable
+from typing import Callable, Iterable, Iterator
 
 from .committed_acquisition import acknowledged_append
 
@@ -335,22 +336,68 @@ class RecordedRefreshRefused(ValueError):
  """The refresh completed without evidence allowed to replace its starting head."""
 
 
-_RECORDED_REFRESH = ContextVar('catalogue_recorded_refresh', default=None)
+RefreshCardKey = tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class ScheduledRefreshCursor:
+ """A scheduled position backed by the named native settlement."""
+
+ key: RefreshCardKey
+ job_id: str
+ operation_id: str
+ revision: int
+
+
+@dataclass
+class ScheduledRefreshAttempt:
+ """In-process proof and hard fence for one exact scheduled reservation."""
+
+ refresh: RecordedRefresh
+ job_id: str
+ confirm_hard: Callable[[], None]
+ confirm_locked: Callable[[], None]
+ check_hard: Callable[[], None]
+ entered_adapter: bool = False
+ soft_cutoff: bool = False
+ settlement_revision: int | None = None
+
+
+_RECORDED_REFRESH: ContextVar[
+ tuple[CatalogueStore, RecordedRefresh, Callable[[], None] | None, Callable[[], None] | None,
+       ScheduledRefreshAttempt | None] | None
+] = ContextVar('catalogue_recorded_refresh', default=None)
 
 
 @contextmanager
-def recorded_refresh_scope(store, refresh: RecordedRefresh, *, confirm_control: Callable[[], None] | None = None,
-                           confirm_locked: Callable[[], None] | None = None):
+def recorded_refresh_scope(store: CatalogueStore, refresh: RecordedRefresh, *,
+                           confirm_control: Callable[[], None] | None = None,
+                           confirm_locked: Callable[[], None] | None = None,
+                           scheduled: ScheduledRefreshAttempt | None = None) -> Iterator[None]:
  """Bind native publication to the reserved card and any owning dispatch fence."""
- token = _RECORDED_REFRESH.set((store, refresh, confirm_control, confirm_locked))
+ if scheduled is not None and (scheduled.refresh != refresh or confirm_control is None
+                               or confirm_locked is None):
+  raise ValueError('Scheduled refresh requires its exact reservation and publication fence')
+ token = _RECORDED_REFRESH.set((store, refresh, confirm_control, confirm_locked, scheduled))
  try:
   yield
  finally:
   _RECORDED_REFRESH.reset(token)
 
 
+def enter_scheduled_refresh_adapter(store: CatalogueStore, job_id: str, url: str) -> None:
+ """Witness the upcoming adapter call after the runner's final admission checks."""
+ scope = _RECORDED_REFRESH.get()
+ attempt = scope[4] if scope is not None and scope[0] is store else None
+ if (attempt is None or attempt.entered_adapter or attempt.job_id != job_id
+     or attempt.refresh.url != url):
+  raise CatalogueConflict('Scheduled adapter entry does not match the reservation')
+ attempt.entered_adapter = True
+
+
 class CatalogueStore:
  def __init__(self,path):
+  """Open the v1 catalogue and ensure the additive scheduled cursor table exists."""
   self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
   try:
    with self._connection(True) as db:
@@ -373,6 +420,10 @@ class CatalogueStore:
       if statement.strip():db.execute(statement)
     meta=db.execute('SELECT version,revision FROM meta WHERE id=1').fetchone()
     if not meta or meta['version']!=VERSION or type(meta['revision']) is not int or meta['revision']<0:raise CatalogueStoreError('Unsupported or invalid catalogue metadata')
+    db.execute('''CREATE TABLE IF NOT EXISTS scheduled_refresh_cursor(
+     id INTEGER PRIMARY KEY CHECK(id=1), product_id TEXT NOT NULL, host TEXT NOT NULL,
+     url TEXT NOT NULL, job_id TEXT NOT NULL, operation_id TEXT NOT NULL, revision INTEGER NOT NULL
+    )''')
   except sqlite3.Error as error:raise CatalogueStoreError('Catalogue store unavailable or corrupt') from error
  @contextmanager
  def _connection(self,write=False):
@@ -755,6 +806,7 @@ class CatalogueStore:
   refresh = scope[1] if scope is not None and scope[0] is self else None
   confirm_control = scope[2] if refresh is not None else None
   confirm_locked = scope[3] if refresh is not None else None
+  scheduled = scope[4] if refresh is not None else None
   if confirm_control is not None:
    from .session import bounded_timeout
    confirm_control()  # Confirm remote ownership before taking the local write lock.
@@ -807,7 +859,8 @@ class CatalogueStore:
     if not prior.get('observed_at') or observation.observed_at>=prior['observed_at']:db.execute('UPDATE coverage SET payload=? WHERE product_id=? AND host=?',(coverage,product_id,observation.supplier_host))
    if refresh is not None:
     self._settle_recorded_refresh(db, refresh, outcome='observed', reason='',
-                                  observation_id=observation.observation_id, source_url=observation.url)
+                                  observation_id=observation.observation_id, source_url=observation.url,
+                                  scheduled=scheduled if scheduled is not None and scheduled.entered_adapter else None)
    if confirm_control is not None:
     bounded_timeout(0)  # A locally observed stop rolls back the entire native transaction.
    return True
@@ -862,6 +915,46 @@ class CatalogueStore:
     raise CatalogueConflict('Recorded refresh starting observation differs')
    return attempt
 
+ def _read_scheduled_refresh_cursor(self, db: sqlite3.Connection) -> ScheduledRefreshCursor | None:
+  """Decode the singleton and verify its exact native settlement in this snapshot."""
+  row = db.execute('SELECT * FROM scheduled_refresh_cursor WHERE id=1').fetchone()
+  if row is None:
+   return None
+  product_id, host, url = row['product_id'], row['host'], row['url']
+  job_id, operation_id, revision = row['job_id'], row['operation_id'], row['revision']
+  try:
+   _digest(product_id)
+   _host(host)
+   if (_url(url) != url or not re.fullmatch(r'[a-f0-9]{12}', job_id)
+       or not re.fullmatch(r'[a-f0-9]{32}', operation_id)
+       or type(revision) is not int or revision <= 0):
+    raise ValueError('Invalid scheduled refresh cursor')
+  except (TypeError, ValueError) as error:
+   raise CatalogueStoreError('Invalid scheduled refresh cursor') from error
+  stored = db.execute(
+      'SELECT * FROM attempts WHERE product_id=? AND host=? AND url=? AND revision=?',
+      (product_id, host, url, revision),
+  ).fetchone()
+  event = self._stored_attempt(stored).get('recorded_refresh') if stored is not None else None
+  if not event or event['state'] != 'settled' or event['operation_id'] != operation_id:
+   raise CatalogueStoreError('Scheduled refresh cursor settlement missing')
+  return ScheduledRefreshCursor((product_id, host, url), job_id, operation_id, revision)
+
+ def confirm_scheduled_refresh_settlement(self, attempt: ScheduledRefreshAttempt) -> bool:
+  """Reconcile a lost write acknowledgement by the original IDs without writing or replaying."""
+  refresh = attempt.refresh
+  with self._connection() as db:
+   saved = self._read_recorded_refresh_attempt(db, refresh, operation_only=True)
+   if (saved is None or saved['recorded_refresh']['state'] != 'settled'
+       or saved['recorded_refresh']['current_id'] != refresh.current_id):
+    return False
+   if attempt.settlement_revision is None:
+    return True  # A non-advancing v1 settlement needs no cursor proof.
+   expected = ScheduledRefreshCursor((refresh.product_id, refresh.host, refresh.url), attempt.job_id,
+                                     refresh.operation_id, attempt.settlement_revision)
+   return (saved['catalogue_attempt_revision'] == expected.revision
+           and self._read_scheduled_refresh_cursor(db) == expected)
+
  def _has_pending_card_operation(self, db, refresh: RecordedRefresh) -> bool:
   """Read unresolved ordinary claims for this card without changing their state."""
   rows = db.execute(
@@ -909,10 +1002,10 @@ class CatalogueStore:
     states[row['product_id'], row['host'], row['url'], event['operation_id']] = event['state']
   return 'pending' in states.values()
 
- def _write_recorded_refresh(self, db, refresh: RecordedRefresh, *, state: str, outcome: str, reason: str,
+ def _write_recorded_refresh(self, db: sqlite3.Connection, refresh: RecordedRefresh, *, state: str, outcome: str, reason: str,
                              observation_id: str | None = None, source_url: str | None = None,
-                             supplier_timeout: dict | None = None, capture_failure: dict | None = None):
-  """Write one scheduled event into the existing attempts journal."""
+                             supplier_timeout: dict | None = None, capture_failure: dict | None = None) -> int:
+  """Write one v1 event and return its native revision in the caller's transaction."""
   event = dict(version=1, state=state, operation_id=refresh.operation_id, current_id=refresh.current_id)
   result = dict(outcome=outcome, reason=reason, observation_id=observation_id, source_url=source_url,
                 recorded_refresh=event)
@@ -930,35 +1023,59 @@ class CatalogueStore:
   revision = self._revision(db)
   db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',
              (refresh.product_id, refresh.host, refresh.url, refresh.attempted_at, _json(result), revision))
+  return revision
 
- def _settle_recorded_refresh(self, db, refresh: RecordedRefresh, *, outcome: str, reason: str,
+ def _settle_recorded_refresh(self, db: sqlite3.Connection, refresh: RecordedRefresh, *, outcome: str, reason: str,
                               observation_id: str | None = None, source_url: str | None = None,
-                              supplier_timeout: dict | None = None, capture_failure: dict | None = None):
-  """Settle a matching reservation in the caller's transaction, including any price update."""
+                              supplier_timeout: dict | None = None, capture_failure: dict | None = None,
+                              scheduled: ScheduledRefreshAttempt | None = None) -> None:
+  """Settle the exact reservation and optionally advance its fenced scheduled position."""
   attempt = self._read_recorded_refresh_attempt(db, refresh, operation_only=True)
   event = attempt['recorded_refresh'] if attempt is not None else None
   if event is None or event['state'] != 'pending' or event['current_id'] != refresh.current_id:
    raise CatalogueConflict('Recorded refresh claim is unavailable')
-  self._write_recorded_refresh(db, refresh, state='settled', outcome=outcome, reason=reason,
-                               observation_id=observation_id, source_url=source_url,
-                               supplier_timeout=supplier_timeout, capture_failure=capture_failure)
+  revision = self._write_recorded_refresh(db, refresh, state='settled', outcome=outcome, reason=reason,
+                                          observation_id=observation_id, source_url=source_url,
+                                          supplier_timeout=supplier_timeout, capture_failure=capture_failure)
+  if scheduled is not None:
+   if (scheduled.refresh != refresh or not scheduled.entered_adapter
+       or not re.fullmatch(r'[a-f0-9]{12}', scheduled.job_id) or _url(refresh.url) != refresh.url
+       or (outcome != 'cancelled' if scheduled.soft_cutoff else
+           outcome not in {'observed', 'network_error', 'parse_error'})):
+    raise CatalogueConflict('Scheduled refresh settlement does not match the adapter entry')
+   db.execute('''INSERT INTO scheduled_refresh_cursor
+       (id,product_id,host,url,job_id,operation_id,revision) VALUES(1,?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET product_id=excluded.product_id,host=excluded.host,
+       url=excluded.url,job_id=excluded.job_id,operation_id=excluded.operation_id,
+       revision=excluded.revision''',
+       (refresh.product_id, refresh.host, refresh.url, scheduled.job_id, refresh.operation_id, revision))
+   scheduled.settlement_revision = revision
+   scheduled.check_hard()
 
  def record_refresh_attempt(self,product_id,host,url,*,attempted_at,outcome,reason='',observation_id=None,acquisition=None,
-                            recorded_refresh: RecordedRefresh | None = None, supplier_timeout: dict | None = None, capture_failure: dict | None = None):
-  """Journal an ordinary attempt or settle a recorded refresh with a witnessed failure."""
+                            recorded_refresh: RecordedRefresh | None = None, supplier_timeout: dict | None = None, capture_failure: dict | None = None,
+                            scheduled: ScheduledRefreshAttempt | None = None):
+  """Journal a witnessed result, with fresh hard authority for scheduled progress only."""
   _host(host);url=_url(url);_stamp(attempted_at);_text(reason,2048,empty=True)
   if outcome not in {'observed','network_error','parse_error','account_error','cancelled','unknown'}:raise ValueError('Invalid refresh outcome')
   if (outcome=='observed')!=(observation_id is not None):raise ValueError('Observed attempt needs actual observation')
   if (supplier_timeout is not None or capture_failure is not None) and recorded_refresh is None:
    raise ValueError('Failure detail requires a recorded refresh')
+  if scheduled is not None:
+   if scheduled.refresh != recorded_refresh or not scheduled.entered_adapter:
+    raise ValueError('Scheduled progress requires the admitted operation')
+   scheduled.confirm_hard()
   with self._connection(True) as db:
+   if scheduled is not None:
+    scheduled.confirm_locked()
    if recorded_refresh is not None:
     if (type(recorded_refresh) is not RecordedRefresh or acquisition is not None or observation_id is not None
         or (product_id, host, url, attempted_at) != (recorded_refresh.product_id, recorded_refresh.host,
                                                      recorded_refresh.url, recorded_refresh.attempted_at)):
      raise ValueError('Recorded refresh failure binding differs')
     self._settle_recorded_refresh(db, recorded_refresh, outcome=outcome, reason=reason,
-                                  supplier_timeout=supplier_timeout, capture_failure=capture_failure)
+                                  supplier_timeout=supplier_timeout, capture_failure=capture_failure,
+                                  scheduled=scheduled)
     return
    if acquisition is not None and not self._admitted(db,acquisition,product_id):raise CatalogueConflict('Acquisition ownership lost before proof attempt publication')
    self._known(db,product_id)
@@ -1295,37 +1412,66 @@ class CatalogueStore:
    heads.append(dict(host=row['host'],url=row['url'],current=current,last_good=last_good))
   return heads
 
- def read_snapshot(self,identities=None,*,include_history=False):
+ def read_snapshot(self, identities: Iterable[ProductIdentity] | None = None, *, include_history: bool = False) -> dict:
   """One revision of current heads/last-good; full history is explicit audit only."""
   if type(include_history) is not bool:raise ValueError('Invalid history mode')
-  result={}
   with self._connection() as db:
-   revision=db.execute('SELECT revision FROM meta WHERE id=1').fetchone()[0]
-   inventory=identities is None
-   if identities is None:identities=[ProductIdentity(**self._identity(r['identity'],r['id'])) for r in db.execute('SELECT id,identity FROM products ORDER BY id')]
-   for identity in identities:
-    key=identity.key
-    candidates=([db.execute('SELECT * FROM products WHERE id=?',(key,)).fetchone()] if inventory else self._identity_candidates(db,identity))
-    if len(candidates)>1:
-     result[key]=self._ambiguous_identity(db,identity,candidates,revision);continue
-    product=candidates[0] if candidates else None
-    if product is None:result[key]=None;continue
-    product_id=product['id']
-    head_rows=list(db.execute('SELECT * FROM heads WHERE product_id=?',(product_id,)))
-    if include_history:
-     observations={r['id']:self._observation(r) for r in db.execute('SELECT * FROM observations WHERE product_id=? ORDER BY revision',(product_id,))}
-    else:
-     ids=sorted({r[field] for r in head_rows for field in ('current_id','last_good_id') if r[field]})
-     observations={}
-     for offset in range(0,len(ids),400):
-      chunk=ids[offset:offset+400];marks=','.join('?' for _ in chunk)
-      observations.update({r['id']:self._observation(r) for r in db.execute(f'SELECT * FROM observations WHERE product_id=? AND id IN ({marks})',(product_id,*chunk))})
-    heads=self._snapshot_heads(head_rows,observations)
-    allocation=db.execute('SELECT * FROM acquisitions WHERE product_id=?',(product_id,)).fetchone()
-    acquisition={k:allocation[k] for k in ('status','error','generation','lease_until')} if allocation else None
-    completion=self._completion(db,product_id,allocation)
-    result[key]=dict(product_id=product_id,identity=self._identity(product['identity'],product_id),created_at=product['created_at'],known=True,revision=revision,heads=heads,history=list(observations.values()) if include_history else [],history_included=include_history,coverage={r['host']:self._coverage(r) for r in db.execute('SELECT * FROM coverage WHERE product_id=?',(product_id,))},refresh_attempts=self._refresh_attempts(db,product_id,include_history=include_history),acquisition=dict(acquisition) if acquisition else None,acquisition_owner=allocation['owner'] if allocation else None,acquisition_completion=completion)
+   return self._read_snapshot(db,identities,include_history=include_history)
+
+ def _read_snapshot(self, db: sqlite3.Connection, identities: Iterable[ProductIdentity] | None,
+                    *, include_history: bool) -> dict:
+  """Assemble catalogue data inside the snapshot already opened by the caller."""
+  result={}
+  revision=db.execute('SELECT revision FROM meta WHERE id=1').fetchone()[0]
+  inventory=identities is None
+  if identities is None:identities=[ProductIdentity(**self._identity(r['identity'],r['id'])) for r in db.execute('SELECT id,identity FROM products ORDER BY id')]
+  for identity in identities:
+   key=identity.key
+   candidates=([db.execute('SELECT * FROM products WHERE id=?',(key,)).fetchone()] if inventory else self._identity_candidates(db,identity))
+   if len(candidates)>1:
+    result[key]=self._ambiguous_identity(db,identity,candidates,revision);continue
+   product=candidates[0] if candidates else None
+   if product is None:result[key]=None;continue
+   product_id=product['id']
+   head_rows=list(db.execute('SELECT * FROM heads WHERE product_id=?',(product_id,)))
+   if include_history:
+    observations={r['id']:self._observation(r) for r in db.execute('SELECT * FROM observations WHERE product_id=? ORDER BY revision',(product_id,))}
+   else:
+    ids=sorted({r[field] for r in head_rows for field in ('current_id','last_good_id') if r[field]})
+    observations={}
+    for offset in range(0,len(ids),400):
+     chunk=ids[offset:offset+400];marks=','.join('?' for _ in chunk)
+     observations.update({r['id']:self._observation(r) for r in db.execute(f'SELECT * FROM observations WHERE product_id=? AND id IN ({marks})',(product_id,*chunk))})
+   heads=self._snapshot_heads(head_rows,observations)
+   allocation=db.execute('SELECT * FROM acquisitions WHERE product_id=?',(product_id,)).fetchone()
+   acquisition={k:allocation[k] for k in ('status','error','generation','lease_until')} if allocation else None
+   completion=self._completion(db,product_id,allocation)
+   result[key]=dict(
+       product_id=product_id, identity=self._identity(product['identity'],product_id),
+       created_at=product['created_at'], known=True, revision=revision, heads=heads,
+       history=list(observations.values()) if include_history else [], history_included=include_history,
+       coverage={row['host']:self._coverage(row) for row in
+                 db.execute('SELECT * FROM coverage WHERE product_id=?',(product_id,))},
+       refresh_attempts=self._refresh_attempts(db,product_id,include_history=include_history),
+       acquisition=dict(acquisition) if acquisition else None,
+       acquisition_owner=allocation['owner'] if allocation else None, acquisition_completion=completion,
+   )
   return dict(revision=revision,products=result)
+
+ def scheduled_refresh_cards(self) -> tuple[tuple[dict, dict], ...]:
+  """Freeze cursor and heads together and start after the cursor, even when its head disappeared."""
+  with self._connection() as db:
+   cursor = self._read_scheduled_refresh_cursor(db)
+   products = self._read_snapshot(db, None, include_history=False)['products']
+
+  def key(card: tuple[dict, dict]) -> RefreshCardKey:
+   """Use the next request's native head URL, independent of price dates or redirect history."""
+   product, head = card
+   return product['product_id'], head['host'], head['url']
+
+  cards = sorted(((product, head) for product in products.values() for head in product['heads']), key=key)
+  start = bisect_right(cards, cursor.key, key=key) if cursor is not None else 0
+  return tuple(cards[start:] + cards[:start])
 
 
 def require_catalogue_completion(snapshot,positions,known,*,configured_hosts,primary_hosts,components_sha256,runtime_sha256):

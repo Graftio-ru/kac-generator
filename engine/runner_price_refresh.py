@@ -49,6 +49,22 @@ def _check_scheduled_budget() -> None:
         raise
 
 
+def _is_scheduled_budget_expiration(error: BaseException) -> bool:
+    """Distinguish an enclosing scheduled cutoff from nested timeouts and hard stops."""
+    if not isinstance(error, _ScheduledBudgetExpired) and (
+        not isinstance(error, SearchBudgetExceeded)
+        or getattr(error, "_budget_observation", {}).get("cause") != "deadline_expired"
+    ):
+        return False
+    try:
+        _check_scheduled_budget()
+    except _ScheduledBudgetExpired:
+        return True
+    except ResearchControlError:
+        return False
+    return False
+
+
 def _check_canary_budget(*, minimum: float = 0) -> None:
     """Refuse exhausted work budget without misclassifying cancellation or ownership loss."""
     try:
@@ -153,6 +169,10 @@ class _PriceRefreshLease:
                 self.renew()
             except Exception:
                 raise SearchBudgetExceeded("Recorded price refresh ownership is no longer confirmed") from None
+        self.require_live()
+
+    def require_live(self) -> None:
+        """Check the latched hard fence without renewing or consulting the soft clock."""
         if self.stopped():
             raise SearchBudgetExceeded("Recorded price refresh stopped")
 
@@ -306,11 +326,13 @@ def _model_failure_receipt(error: BaseException, job: str) -> dict | None:
 
 def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: _PriceRefreshLease,
                     *, canary: _CanaryRun | None, scheduled: bool):
-    """Return native outcomes and any scheduled progress after confirmed browser cleanup."""
+    """Run one frozen scheduled or ordinary pass and require confirmed browser cleanup."""
     from .llm import LLMRequestGuard
     from .search.card_attachments import collect_current
+    from .search.catalogue import enter_scheduled_refresh_adapter
     from .search.catalogue_producer import ScheduledRefreshPass, native_source_price_scope, refresh_recorded
 
+    model_guard = LLMRequestGuard(diagnostic_job_id=lease.job)
     soft_deadline = None
     scheduled_pass = None
     if canary:
@@ -319,7 +341,7 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
         soft_deadline = lease.monotonic_deadline - _SCHEDULED_FINALIZATION_SECONDS
 
     def capture(browser, position, url, **fields):
-        """Check exact ownership and applicable work cutoff before supplier work."""
+        """Check authority and witness scheduled entry directly at the supplier adapter."""
         if canary:
             _check_canary_budget(minimum=_CANARY_MIN_CAPTURE_SECONDS)
         elif scheduled:
@@ -330,12 +352,13 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
             canary.adapter = "unconfirmed"
         elif scheduled:
             _check_scheduled_budget()
+            enter_scheduled_refresh_adapter(store, lease.job, url)
         quote = collect_current(browser, position, url, **fields)
         if canary:
             canary.adapter = "returned"
         return quote
 
-    def confirm_publication():
+    def confirm_publication() -> None:
         """Stop late bounded evidence before publication or its CONTROL round trip."""
         if canary:
             _check_canary_budget()
@@ -343,16 +366,24 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
             _check_scheduled_budget()
         lease.confirm_operation()
 
+    def check_hard_settlement() -> None:
+        """Refuse cursor progress after a global model stop, cancellation, or hard fence loss."""
+        model_guard.check()
+        lease.require_live()
+
     with research_session(deadline=lease.monotonic_deadline, cancelled=lease.stopped,
-                          llm_guard=LLMRequestGuard(diagnostic_job_id=lease.job)):
+                          llm_guard=model_guard):
         try:
             lease.confirm_operation()
             if canary:
                 with deadline_scope(soft_deadline):
                     _check_canary_budget(minimum=_CANARY_MIN_CAPTURE_SECONDS)
             elif scheduled:
-                scheduled_pass = ScheduledRefreshPass(tuple(store.all_snapshot()["products"].values()))
-                if not any(product["heads"] for product in scheduled_pass.products):
+                scheduled_pass = ScheduledRefreshPass(
+                    store.scheduled_refresh_cards(), lease.job, lease.confirm_operation,
+                    check_hard_settlement, _is_scheduled_budget_expiration,
+                )
+                if not scheduled_pass.cards:
                     return [], None, scheduled_pass
                 with deadline_scope(soft_deadline):
                     _check_scheduled_budget()

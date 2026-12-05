@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Literal, TYPE_CHECKING
 from concurrent.futures import CancelledError
 
-from .catalogue import ProductIdentity, SourceObservation, ImageEvidence
+from .catalogue import ProductIdentity, SourceObservation, ImageEvidence, ScheduledRefreshAttempt
 from .failure_policy import ResearchControlError
 
 if TYPE_CHECKING:
@@ -800,9 +800,13 @@ def _recorded_control_failure(error: BaseException) -> tuple[str, str]:
 
 @dataclass
 class ScheduledRefreshPass:
-    """Track only counts for a frozen native source pass and its settled work."""
+    """Track a frozen scheduled pass and hard authority for its per-card settlements."""
 
-    products: tuple[dict, ...]
+    cards: tuple[tuple[dict, dict], ...]
+    job_id: str
+    confirm_hard: Callable[[], None]
+    check_hard: Callable[[], None]
+    soft_cutoff: Callable[[BaseException], bool]
     checked: int = 0
     observed: int = 0
     changed: int = 0
@@ -827,7 +831,7 @@ class ScheduledRefreshPass:
 
     def receipt(self) -> dict[str, int]:
         """Return aggregate categories without supplier data or historical inference."""
-        planned = sum(len(product['heads']) for product in self.products)
+        planned = len(self.cards)
         return dict(planned=planned, checked=self.checked, changed=self.changed, unchanged=self.unchanged,
                     comparison_unknown=self.comparison_unknown, skipped=self.skipped, interrupted=self.interrupted,
                     not_reached=planned-self.checked-self.skipped-self.interrupted)
@@ -862,14 +866,41 @@ def _compare_refresh_price(observation: SourceObservation, current: dict, covera
     return False
 
 
+def _settle_refresh_without_price(
+    store: CatalogueStore, refresh: RecordedRefresh, outcome: str, reason: str, *,
+    scheduled: ScheduledRefreshAttempt | None, supplier_timeout: dict | None = None,
+    capture_failure: dict | None = None,
+) -> None:
+    """Finish the native attempt, falling back only on a proved stop before cursor commit."""
+    try:
+        store.record_refresh_attempt(
+            refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
+            outcome=outcome, reason=reason, recorded_refresh=refresh, supplier_timeout=supplier_timeout,
+            capture_failure=capture_failure, scheduled=scheduled,
+        )
+    except ResearchControlError as stop:
+        if scheduled is None:
+            raise
+        # A failed hard check exits before BEGIN or rolls back the transaction.
+        # Close its v1 reservation without writing a position or publishing a price.
+        scheduled.settlement_revision = None
+        stopped_outcome, stopped_reason = _recorded_control_failure(stop)
+        store.record_refresh_attempt(
+            refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
+            outcome=stopped_outcome, reason=stopped_reason, recorded_refresh=refresh,
+        )
+        raise
+
+
 def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, position: SpecPosition,
                            refresh: RecordedRefresh, *, browser, image_store: CatalogueImageStore,
                            capture=None, photo_only: bool = False,
                            confirm_control: Callable[[], None] | None = None,
                            confirm_locked: Callable[[], None] | None = None,
                            timeout_job_id: str | None = None,
-                           scheduled_pass: ScheduledRefreshPass | None = None) -> tuple[dict, SourceObservation | None]:
-    """Return one native outcome and count refusal/interruption at its confirmed boundary."""
+                           scheduled_pass: ScheduledRefreshPass | None = None,
+                           scheduled: ScheduledRefreshAttempt | None = None) -> tuple[dict, SourceObservation | None]:
+    """Run one reservation and classify scheduled interruption before native settlement."""
     from . import agent
     from .catalogue import CatalogueStoreError, RecordedRefreshRefused, recorded_refresh_scope
     from .failure_policy import (
@@ -895,7 +926,7 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
           agent.capture_card_diagnostics() as diagnostics):
         try:
             with recorded_refresh_scope(store, refresh, confirm_control=confirm_control,
-                                        confirm_locked=confirm_locked):
+                                        confirm_locked=confirm_locked, scheduled=scheduled):
                 observation = capture_and_publish(
                     store, identity, position, refresh.url, browser=browser, image_store=image_store,
                     capture=capture, supplier_host=refresh.host, observation_id=refresh.operation_id,
@@ -905,12 +936,15 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
             raise
         except (ResearchControlError, CancelledError) as error:
             outcome, reason = _recorded_control_failure(error)
-            store.record_refresh_attempt(
-                refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
-                outcome=outcome, reason=reason, recorded_refresh=refresh,
-            )
-            if scheduled_pass is not None:
+            progress = None
+            if scheduled_pass is not None and scheduled is not None:
                 scheduled_pass.interrupted += 1
+                # The earlier price transaction may have rolled back after writing both rows.
+                scheduled.settlement_revision = None
+                if scheduled.entered_adapter and scheduled_pass.soft_cutoff(error):
+                    scheduled.soft_cutoff = True
+                    progress = scheduled
+            _settle_refresh_without_price(store, refresh, outcome, reason, scheduled=progress)
             raise
         except RecordedRefreshRefused as error:
             outcome, reason = 'parse_error', str(error)
@@ -937,11 +971,17 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
             outcome, reason = ('observed', '') if observation else _refresh_diagnostic(diagnostics, refresh.url)
 
     if observation is None:
-        store.record_refresh_attempt(
-            refresh.product_id, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
-            outcome=outcome, reason=reason, recorded_refresh=refresh, supplier_timeout=supplier_timeout,
-            capture_failure=capture_failure,
-        )
+        progress = (scheduled if scheduled is not None and scheduled.entered_adapter
+                    and outcome in {'parse_error', 'network_error'} else None)
+        try:
+            _settle_refresh_without_price(
+                store, refresh, outcome, reason, scheduled=progress,
+                supplier_timeout=supplier_timeout, capture_failure=capture_failure,
+            )
+        except ResearchControlError:
+            if scheduled_pass is not None:
+                scheduled_pass.interrupted += 1
+            raise
     return dict(product_id=refresh.product_id, url=refresh.url, outcome=outcome, reason=reason,
                 image_status=observation.image.status if observation else 'unchanged',
                 image_storage=observation.image.error if observation else '',
@@ -956,44 +996,55 @@ def refresh_recorded(store: CatalogueStore, *, browser, image_store: CatalogueIm
                      scheduled_pass: ScheduledRefreshPass | None = None):
     """Refresh one source pass, retaining completed scheduled settlements across interruption."""
     from ..models import SpecPosition
-    from .catalogue import RecordedRefresh
+    from .catalogue import CatalogueStoreError, RecordedRefresh
 
     if (timeout_job_id is not None or selected_canary is not None) and nominate_canary is None:
         raise ValueError('Canary inputs need a nomination callback')
     if scheduled_pass is not None and nominate_canary is not None:
         raise ValueError('Scheduled and canary passes are mutually exclusive')
+    if scheduled_pass is not None and (confirm_control is None or confirm_locked is None):
+        raise ValueError('Scheduled pass requires its publication fence')
     report = []
-    if scheduled_pass is not None:
-        products = scheduled_pass.products
-    elif nominate_canary is not None:
+    if nominate_canary is not None:
         selected = selected_canary if selected_canary is not None else store.first_recorded_product()
         products = (selected,) if selected is not None else ()
-    else:
+    elif scheduled_pass is None:
         products = store.all_snapshot()['products'].values()
-    for product in products:
+    else:
+        products = ()
+    cards = (scheduled_pass.cards if scheduled_pass is not None else
+             ((product, head) for product in products for head in product['heads']))
+    for product, head in cards:
         saved = product['identity']
         identity = ProductIdentity(saved['kind'], saved['code'], saved['manufacturer'], saved['descriptor'],
                                    tuple(tuple(value) for value in saved['features']))
-        for head in product['heads']:
-            current = head['current']
-            reference = head['last_good'] if current['raw_amount'] is None and head['last_good'] else current
-            position = SpecPosition(number=1, name=saved['descriptor'] or current['title'],
-                                    type_mark=saved['code'], unit=reference['sale_unit'], qty=1)
-            refresh = RecordedRefresh(product['product_id'], head['host'], head['url'],
-                                      current['observation_id'], uuid.uuid4().hex, time.time())
-            if nominate_canary is not None:
-                nominate_canary(refresh)
-            skipped_before = scheduled_pass.skipped if scheduled_pass is not None else 0
+        current = head['current']
+        reference = head['last_good'] if current['raw_amount'] is None and head['last_good'] else current
+        position = SpecPosition(number=1, name=saved['descriptor'] or current['title'],
+                                type_mark=saved['code'], unit=reference['sale_unit'], qty=1)
+        refresh = RecordedRefresh(product['product_id'], head['host'], head['url'],
+                                  current['observation_id'], uuid.uuid4().hex, time.time())
+        if nominate_canary is not None:
+            nominate_canary(refresh)
+        skipped_before = scheduled_pass.skipped if scheduled_pass is not None else 0
+        scheduled = None
+        if scheduled_pass is not None and confirm_locked is not None:
+            scheduled = ScheduledRefreshAttempt(refresh, scheduled_pass.job_id, scheduled_pass.confirm_hard,
+                                                confirm_locked, scheduled_pass.check_hard)
+        try:
             result, observation = _refresh_recorded_card(
                 store, identity, position, refresh, browser=browser, image_store=image_store, capture=capture,
                 confirm_control=confirm_control, confirm_locked=confirm_locked,
-                timeout_job_id=timeout_job_id, scheduled_pass=scheduled_pass,
+                timeout_job_id=timeout_job_id, scheduled_pass=scheduled_pass, scheduled=scheduled,
             )
-            # Only the admission branch increments skipped. The same native
-            # reason can also describe a settled post-reservation refusal.
-            if scheduled_pass is not None and scheduled_pass.skipped == skipped_before:
-                coverage = dict(product['coverage'].get(head['host'], {}), host=head['host'])
-                scheduled_pass.settle(observation, current, coverage)
-            if scheduled_pass is None:
-                report.append(result)
+        except CatalogueStoreError:
+            if scheduled is not None and store.confirm_scheduled_refresh_settlement(scheduled):
+                raise CatalogueStoreError('Scheduled refresh settled but its write acknowledgement was lost') from None
+            raise
+        # A post-reservation refusal can carry the same reason as an admission skip.
+        if scheduled_pass is not None and scheduled_pass.skipped == skipped_before:
+            coverage = dict(product['coverage'].get(head['host'], {}), host=head['host'])
+            scheduled_pass.settle(observation, current, coverage)
+        if scheduled_pass is None:
+            report.append(result)
     return report
