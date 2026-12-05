@@ -379,9 +379,11 @@ def _refresh_prices(runner: NativeResearchRunner, store: CatalogueStore, lease: 
                 with deadline_scope(soft_deadline):
                     _check_canary_budget(minimum=_CANARY_MIN_CAPTURE_SECONDS)
             elif scheduled:
+                selection = store.scheduled_refresh_selection()
                 scheduled_pass = ScheduledRefreshPass(
-                    store.scheduled_refresh_cards(), lease.job, lease.confirm_operation,
+                    selection.cards, lease.job, lease.confirm_operation,
                     check_hard_settlement, _is_scheduled_budget_expiration,
+                    retry_deferred=selection.retry_deferred,
                 )
                 if not scheduled_pass.cards:
                     return [], None, scheduled_pass
@@ -501,7 +503,8 @@ def execute_price_refresh(runner: NativeResearchRunner, claim: dict, *, canary: 
             recorded = scheduled_pass.checked + scheduled_pass.skipped
             snapshot.update(refresh_progress=scheduled_pass.receipt(), recorded_cards=recorded,
                             observed_cards=scheduled_pass.observed,
-                            partial=failure is not None or scheduled_pass.observed != recorded)
+                            partial=(failure is not None or scheduled_pass.observed != recorded
+                                     or scheduled_pass.retry_deferred > 0))
         if receipt is not None:
             snapshot["canary"] = receipt
             snapshot["recorded_cards"] = int(receipt["admitted"])

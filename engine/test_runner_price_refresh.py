@@ -131,6 +131,15 @@ class PriceRefreshTests(unittest.TestCase):
                 "SELECT product_id,host,url,job_id,operation_id,revision FROM scheduled_refresh_cursor"
             ).fetchone()
 
+    def cold_scheduled_freshness(self) -> dict[str, tuple[float, float | None]]:
+        """Read attempt and confirmation clocks for the fixture product after cold reopen."""
+        with closing(sqlite3.connect(self.catalogue.store.path)) as db:
+            rows = db.execute(
+                "SELECT url,attempted_at,confirmed_at FROM scheduled_refresh_freshness WHERE product_id=?",
+                (self.catalogue.identity.key,),
+            )
+            return {url: (attempted, confirmed) for url, attempted, confirmed in rows}
+
     def assert_cursor_matches(self, job: str, attempt: dict) -> None:
         """Join the cold position to the same job, card, operation, and settled revision."""
         self.assertEqual(attempt["recorded_refresh"]["state"], "settled")
@@ -593,89 +602,232 @@ class PriceRefreshTests(unittest.TestCase):
         self.assert_cursor_matches(job, attempts[-1])
         self.verify_successor_foreground_and_idle()
 
-    def test_scheduled_cold_slots_rotate_and_wrap_once(self):
-        """Across cold slots, continue past interrupted cards and serve the next estimate."""
-        from engine.search import session
+    def test_scheduled_cold_restart_takes_untouched_cards_before_slow_retry(self):
+        """Freeze new due work across a real partial stop and a cold second dispatch."""
+        from engine.search import catalogue, session
 
         for card in range(1, 5):
             url = self.catalogue.url.replace("id=7", f"id={card}")
             with patch.object(self.catalogue, "url", url):
                 self.catalogue.publish(stamp=time.time() - 90 + card)
-        urls = sorted(head["url"] for head in self.cold_catalogue()["heads"])
-        self.assertEqual(len(urls), 5)
-        jobs, operations = set(), set()
-        for ordinal, shift in enumerate((0, 2, 4), 1):
-            with self.subTest(slot=ordinal):
+        before = self.cold_catalogue()
+        urls = sorted(head["url"] for head in before["heads"])
+        first = self.queue_scheduled_refresh(work_seconds=120)
+        self.service.boot()
+        offset = 0.0
+
+        def work_clock():
+            """Move only the work deadline, independently from wall and lease time."""
+            return time.monotonic() + offset
+
+        def capture_or_stop(browser, position, url, **fields):
+            """Let the same slow card exhaust any slot in which it is reached."""
+            nonlocal offset
+            if url == urls[1]:
+                self.capture_calls.append(url)
+                offset = research_deadline() - time.monotonic() + .1
+                session.bounded_timeout(1)
+            return self.capture_canary_card(browser, position, url, **fields)
+
+        with patch.object(session, "time", Mock(monotonic=work_clock, time=time.time)):
+            self.assertEqual(self.run_refresh(capture=capture_or_stop)["job_id"], first)
+        self.assertEqual(self.capture_calls, urls[:2])
+        self.assertEqual(self.cold_control().public(first)["refresh_progress"], {
+            "planned": 5, "checked": 1, "changed": 1, "unchanged": 0, "comparison_unknown": 0,
+            "skipped": 0, "interrupted": 1, "not_reached": 3,
+        })
+        partial = self.cold_catalogue()
+        self.assertEqual(partial["heads"][1:], before["heads"][1:])
+        self.assert_cursor_matches(first, partial["refresh_attempts"][-1])
+        first_clocks = self.cold_scheduled_freshness()
+        self.assertEqual(set(first_clocks), set(urls[:2]))
+        self.assertLessEqual(first_clocks[urls[0]][0], first_clocks[urls[0]][1])
+        self.assertIsNone(first_clocks[urls[1]][1])
+        self.idle_stop()
+
+        self.service.now[0] += 300
+        self.service.cold_supervisor()
+        self.control = self.service.control
+        self.catalogue.store = CatalogueStore(self.catalogue.store.path)
+        self.capture_calls.clear()
+        offset = 0.0
+        second = self.queue_scheduled_refresh(work_seconds=120)
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.queue_scheduled_refresh(work_seconds=120), second)
+        self.service.boot()
+        after_retry_delay = first_clocks[urls[1]][0] + 301
+        with (patch.object(catalogue, "time", Mock(time=Mock(return_value=after_retry_delay))),
+              patch.object(session, "time", Mock(monotonic=work_clock, time=time.time))):
+            self.assertEqual(self.run_refresh(capture=capture_or_stop)["job_id"], second)
+        self.assertEqual(self.capture_calls, [*urls[2:], urls[1]])
+        terminal = self.cold_control().public(second)
+        self.assertEqual(terminal["error_code"], "runner_price_refresh_work_budget")
+        self.assertEqual(terminal["refresh_progress"], {
+            "planned": 4, "checked": 3, "changed": 3, "unchanged": 0, "comparison_unknown": 0,
+            "skipped": 0, "interrupted": 1, "not_reached": 0,
+        })
+        latest = self.cold_catalogue()
+        self.assertEqual(latest["heads"][1], before["heads"][1])
+        self.assertEqual(latest["heads"][0], partial["heads"][0])
+        self.assert_cursor_matches(second, latest["refresh_attempts"][-1])
+        self.assertIsNone(self.cold_scheduled_freshness()[urls[1]][1])
+        self.assertEqual(self.cold_runner(second), "acknowledged")
+        self.verify_successor_foreground_and_idle(cycles=2)
+
+    def test_scheduled_legacy_card_returns_at_exactly_one_day(self):
+        """Cold legacy data starts due and native confirmation expires at the inclusive boundary."""
+        from engine.search import catalogue
+
+        original = self.cold_catalogue()["heads"][0]["current"]
+        with closing(sqlite3.connect(self.catalogue.store.path)) as db, db:
+            db.execute("DROP TABLE IF EXISTS scheduled_refresh_freshness")
+        self.catalogue.store = CatalogueStore(self.catalogue.store.path)
+        self.catalogue.store.record_refresh_attempt(
+            self.catalogue.identity.key, original["supplier_host"], original["url"],
+            attempted_at=time.time(), outcome="parse_error", reason="legacy generic event",
+        )
+        confirmed = time.time() + 30
+        job = self.queue_scheduled_refresh()
+        self.service.boot()
+        with patch.object(catalogue, "time", Mock(time=Mock(return_value=confirmed))):
+            self.assertEqual(self.run_refresh()["job_id"], job)
+        self.assertEqual(self.capture_calls, [original["url"]])
+        self.assertEqual(self.cold_control().public(job)["refresh_progress"]["planned"], 1)
+        self.idle_stop()
+
+        for before_boundary, expected in ((True, []), (False, [original["url"]])):
+            with self.subTest(before_boundary=before_boundary):
                 self.service.now[0] += 60
                 self.service.cold_supervisor()
                 self.control = self.service.control
                 self.catalogue.store = CatalogueStore(self.catalogue.store.path)
                 self.capture_calls.clear()
-                before = self.cold_catalogue()
-                job = self.queue_scheduled_refresh(work_seconds=120)
-                jobs.add(job)
-                self.assertEqual(self.queue_scheduled_refresh(work_seconds=120), job)
+                job = self.queue_scheduled_refresh()
                 self.service.boot()
-                connection = self.catalogue.store._connection
-                offset = 0.0
-                crossed = []
+                now = confirmed + 86400 - (.001 if before_boundary else 0)
+                with patch.object(catalogue, "time", Mock(time=Mock(return_value=now))):
+                    self.assertEqual(self.run_refresh()["job_id"], job)
+                self.idle_stop(cycles=2 if before_boundary else 3)
+                self.assertEqual(self.capture_calls, expected)
+                self.assertEqual(self.cold_control().public(job)["refresh_progress"]["planned"], len(expected))
 
-                def work_clock():
-                    """Advance only this slot's work clock while keeping actual lease time."""
-                    return time.monotonic() + offset
+        history = self.cold_catalogue()["history"]
+        retained = next(item for item in history if item["observation_id"] == original["observation_id"])
+        self.assertEqual(retained["observed_at"], original["observed_at"])
 
-                @contextmanager
-                def cross_cutoff_under_writer(write=False):
-                    """Force the second observed price to reach the writer after soft expiry."""
-                    nonlocal offset
-                    with connection(write) as db:
-                        if write and len(self.capture_calls) == 2 and not crossed:
-                            self.assertTrue(db.in_transaction)
-                            crossed.append(True)
-                            offset = research_deadline() - time.monotonic() + .1
-                        yield db
+    def second_scheduled_slot_within_retry_delay(self, capture, *, confirmed: bool) -> dict:
+        """Run two real scheduled slots and return the cold receipt for the empty second pass."""
+        from engine.search import catalogue
 
-                with (patch.object(session, "time", Mock(monotonic=work_clock, time=time.time)),
-                      patch.object(self.catalogue.store, "_connection", side_effect=cross_cutoff_under_writer)):
-                    self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], job)
-                self.assertEqual(crossed, [True])
-                expected = urls[shift:] + urls[:shift]
-                self.assertEqual(self.capture_calls, expected[:2])
-                terminal = self.cold_control().public(job)
-                self.assertEqual((terminal["dispatch_state"], terminal["error_code"]),
-                                 ("error", "runner_price_refresh_work_budget"))
-                self.assertEqual(terminal["refresh_progress"], {
-                    "planned": 5, "checked": 1, "changed": 1, "unchanged": 0,
-                    "comparison_unknown": 0, "skipped": 0, "interrupted": 1, "not_reached": 3,
-                })
-                after = self.cold_catalogue()
-                current = {head["url"]: head["current"] for head in after["heads"]}
-                original = {head["url"]: head["current"] for head in before["heads"]}
-                self.assertEqual(current[expected[0]]["raw_amount"], 80)
-                self.assertNotEqual(current[expected[0]]["observation_id"],
-                                    original[expected[0]]["observation_id"])
-                self.assertEqual([current[url] for url in expected[1:]], [original[url] for url in expected[1:]])
-                attempts = after["refresh_attempts"][len(before["refresh_attempts"]):]
-                self.assertEqual([(a["url"], a["recorded_refresh"]["state"], a["outcome"]) for a in attempts], [
-                    (expected[0], "pending", "unknown"), (expected[0], "settled", "observed"),
-                    (expected[1], "pending", "unknown"), (expected[1], "settled", "cancelled"),
-                ])
-                for pending, settled in zip(attempts[::2], attempts[1::2]):
-                    event = settled["recorded_refresh"]
-                    self.assertEqual(pending["recorded_refresh"]["operation_id"], event["operation_id"])
-                    self.assertEqual(event["current_id"], original[settled["url"]]["observation_id"])
-                    operations.add(event["operation_id"])
-                self.assert_cursor_matches(job, attempts[-1])
-                self.assertEqual(self.cold_runner(job), "acknowledged")
-                if ordinal < 3:
-                    self.idle_stop(cycles=ordinal)
-        self.assertEqual(len(jobs), 3)
-        self.assertEqual(len(operations), 6)
-        self.verify_successor_foreground_and_idle(cycles=3)
+        first_time = self.service.now[0]
+        first = self.queue_scheduled_refresh()
+        self.service.boot()
+        self.assertEqual(self.run_refresh(capture=capture)["job_id"], first)
+        self.assertEqual(self.capture_calls, [self.catalogue.url])
+        attempted_at, confirmed_at = self.cold_scheduled_freshness()[self.catalogue.url]
+        self.assertGreater(attempted_at, 0)
+        self.assertEqual(confirmed_at is not None, confirmed)
+        saved = self.cold_catalogue()
+        self.assertEqual(saved["refresh_attempts"][-1]["outcome"], "observed" if confirmed else "unknown")
+        self.idle_stop()
+
+        self.service.now[0] = first_time + 60
+        self.service.cold_supervisor()
+        self.control = self.service.control
+        self.catalogue.store = CatalogueStore(self.catalogue.store.path)
+        self.capture_calls.clear()
+        self.browser_events.clear()
+        second = self.queue_scheduled_refresh()
+        self.assertNotEqual(second, first)
+        self.service.boot()
+        with patch.object(catalogue, "time", Mock(time=Mock(return_value=attempted_at + 60))):
+            self.assertEqual(self.run_refresh()["job_id"], second)
+        self.assertEqual((self.capture_calls, self.browser_events), ([], []))
+        self.assertEqual(self.cold_runner(second), "acknowledged")
+        self.assertEqual(self.cold_catalogue(), saved)
+        self.idle_stop(cycles=2)
+        return self.cold_control().public(second)
+
+    def test_scheduled_retry_deferred_only_receipt_is_partial(self):
+        """A neutral local failure leaves overdue work visible during its retry delay."""
+
+        def fail_capture(browser, position, url, **fields):
+            """Enter the supplier adapter and raise a local exception with no owned facts."""
+            self.capture_calls.append(url)
+            raise ValueError("fixture unattributed adapter error")
+
+        terminal = self.second_scheduled_slot_within_retry_delay(fail_capture, confirmed=False)
+        self.assertEqual(terminal["dispatch_state"], "done")
+        self.assertTrue(terminal["partial"])
+        self.assertEqual((terminal["recorded_cards"], terminal["observed_cards"]), (0, 0))
+        self.assertEqual(terminal["refresh_progress"], {
+            "planned": 0, "checked": 0, "changed": 0, "unchanged": 0, "comparison_unknown": 0,
+            "skipped": 0, "interrupted": 0, "not_reached": 0, "retry_deferred": 1,
+        })
+
+    def test_scheduled_fresh_only_receipt_is_complete_and_keeps_old_shape(self):
+        """A verified fresh card gives a complete zero-work receipt in the historical shape."""
+        terminal = self.second_scheduled_slot_within_retry_delay(self.capture, confirmed=True)
+        self.assertEqual(terminal["dispatch_state"], "done")
+        self.assertFalse(terminal["partial"])
+        self.assertEqual((terminal["recorded_cards"], terminal["observed_cards"]), (0, 0))
+        self.assertEqual(terminal["refresh_progress"], {
+            "planned": 0, "checked": 0, "changed": 0, "unchanged": 0, "comparison_unknown": 0,
+            "skipped": 0, "interrupted": 0, "not_reached": 0,
+        })
+
+    def test_scheduled_orders_due_cards_by_confirmation_before_key(self):
+        """The native pass takes never-verified cards first, then the oldest confirmations."""
+        from engine.search.failure_policy import RECORDED_CAPTURE_FAILURE_REASON
+
+        urls = [
+            self.catalogue.url.replace("id=7", f"id={card}")
+            for card in (6, 7, 8, 9)
+        ]
+        for url in (urls[0], urls[2]):
+            with patch.object(self.catalogue, "url", url):
+                self.catalogue.publish(stamp=time.time() - 90)
+        first = self.queue_scheduled_refresh()
+        self.service.boot()
+        self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], first)
+        self.idle_stop()
+
+        with patch.object(self.catalogue, "url", urls[3]):
+            self.catalogue.publish()
+        now = time.time()
+        aged = {urls[1]: now - 86500, urls[2]: now - 90000}
+        with closing(sqlite3.connect(self.catalogue.store.path)) as db, db:
+            db.executemany(
+                "UPDATE scheduled_refresh_freshness SET attempted_at=?, confirmed_at=? WHERE url=?",
+                [(stamp - 1, stamp, url) for url, stamp in aged.items()],
+            )
+        before = self.cold_catalogue()["heads"]
+        self.capture_calls.clear()
+        self.service.now[0] += 60
+        self.catalogue.store = CatalogueStore(self.catalogue.store.path)
+        second = self.queue_scheduled_refresh()
+        self.service.boot()
+
+        def fail_oldest(browser, position, url, **fields):
+            """Fail the oldest confirmed card to check that its confirmation survives."""
+            if url == urls[2]:
+                self.capture_calls.append(url)
+                raise ValueError("fixture unattributed adapter error")
+            return self.capture_canary_card(browser, position, url, **fields)
+
+        self.assertEqual(self.run_refresh(capture=fail_oldest)["job_id"], second)
+        self.assertEqual(self.capture_calls, [urls[3], urls[2], urls[1]])
+        after = self.cold_catalogue()
+        self.assertEqual(after["heads"][0], before[0])
+        self.assertEqual(after["heads"][2], before[2])
+        attempt = next(result for result in reversed(after["refresh_attempts"]) if result["url"] == urls[2])
+        self.assertEqual(attempt["reason"], RECORDED_CAPTURE_FAILURE_REASON)
+        self.assertEqual(self.cold_scheduled_freshness()[urls[2]], (attempt["attempted_at"], aged[urls[2]]))
+        self.idle_stop(cycles=2)
 
     def test_scheduled_first_adapter_cutoff_advances_past_slow_source(self):
         """A proved first-card soft interruption saves position and lets the next slot start later."""
-        from engine.search import session
+        from engine.search import catalogue, session
 
         heads = self.add_canary_second_head()
         job = self.queue_scheduled_refresh(work_seconds=120)
@@ -703,22 +855,32 @@ class PriceRefreshTests(unittest.TestCase):
         self.capture_calls.clear()
         self.service.now[0] += 60
         job = self.queue_scheduled_refresh()
-        self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], job)
-        self.assertEqual(self.capture_calls, [heads[1]["url"], heads[0]["url"]])
+        attempted_at, _ = self.cold_scheduled_freshness()[heads[0]["url"]]
+        with patch.object(catalogue, "time", Mock(time=Mock(return_value=attempted_at + 60))):
+            self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], job)
+        self.assertEqual(self.capture_calls, [heads[1]["url"]])
+        terminal = self.cold_control().public(job)
+        self.assertTrue(terminal["partial"])
+        self.assertEqual(terminal["refresh_progress"]["planned"], 1)
+        self.assertEqual(terminal["refresh_progress"]["checked"], 1)
+        self.assertEqual(terminal["refresh_progress"]["retry_deferred"], 1)
         self.idle_stop()
 
-    def test_scheduled_local_supplier_timeout_keeps_price_and_continues(self):
-        """Settle a source-local timeout without classifying the whole slot as expired."""
+    def test_scheduled_local_failures_keep_prices_and_continue(self):
+        """A typed timeout and an unattributed failure keep prices, clocks, and scope distinct."""
         import httpx
         from engine.search.failure_policy import FailureContext
 
-        heads = self.add_canary_second_head()
+        self.add_canary_second_head()
+        tail = self.catalogue.url.replace("id=7", "id=9")
+        with patch.object(self.catalogue, "url", tail):
+            self.catalogue.publish(stamp=time.time() - 85)
+        heads = self.cold_catalogue()["heads"]
         job = self.queue_scheduled_refresh()
         self.service.boot()
-        witnessed = []
 
-        def timed_out_then_available(browser, position, url, **fields):
-            """Fail the first supplier boundary with the real local transport annotation."""
+        def fail_two_cards(browser, position, url, **fields):
+            """Inject distinct errors at the first two supplier boundaries."""
             if url == heads[0]["url"]:
                 self.capture_calls.append(url)
                 error = httpx.ReadTimeout("fixture", request=httpx.Request("GET", url))
@@ -727,17 +889,24 @@ class PriceRefreshTests(unittest.TestCase):
                     host=heads[0]["host"], transport_error_code="ReadTimeout",
                 )
                 raise error
-            witnessed.append(self.cold_scheduled_cursor())
+            if url == heads[1]["url"]:
+                self.capture_calls.append(url)
+                raise ValueError("fixture unattributed adapter error")
             return self.capture_canary_card(browser, position, url, **fields)
 
-        self.assertEqual(self.run_refresh(capture=timed_out_then_available)["job_id"], job)
+        self.assertEqual(self.run_refresh(capture=fail_two_cards)["job_id"], job)
         self.assertEqual(self.capture_calls, [head["url"] for head in heads])
         saved = self.cold_catalogue()
-        self.assertEqual(saved["heads"][0], heads[0])
-        failed, observed = saved["refresh_attempts"][1::2]
-        self.assertEqual((failed["outcome"], failed["reason"]), ("network_error", "supplier_card_network_timeout"))
-        self.assertEqual(witnessed, [(saved["product_id"], failed["host"], failed["url"], job,
-                                     failed["recorded_refresh"]["operation_id"], failed["catalogue_attempt_revision"])])
+        self.assertEqual(saved["heads"][:2], heads[:2])
+        timed_out, unattributed, observed = saved["refresh_attempts"][1::2]
+        self.assertEqual((timed_out["outcome"], timed_out["reason"]),
+                         ("network_error", "supplier_card_network_timeout"))
+        self.assertEqual((unattributed["outcome"], unattributed["reason"]), ("unknown", "refresh_failed"))
+        clocks = self.cold_scheduled_freshness()
+        for attempt in (timed_out, unattributed):
+            self.assertEqual(clocks[attempt["url"]], (attempt["attempted_at"], None))
+        self.assertEqual(clocks[tail][0], observed["attempted_at"])
+        self.assertGreaterEqual(clocks[tail][1], saved["heads"][-1]["current"]["observed_at"])
         self.assert_cursor_matches(job, observed)
         self.assertEqual(self.cold_control().public(job)["dispatch_state"], "done")
         self.idle_stop()
@@ -793,12 +962,13 @@ class PriceRefreshTests(unittest.TestCase):
 
     def test_scheduled_cancel_after_adapter_keeps_previous_cursor(self):
         """A later slot cancelled after entry must preserve the earliest committed position."""
-        heads = self.add_canary_second_head()
         first = self.queue_scheduled_refresh()
         self.service.boot()
         self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], first)
         previous = self.cold_scheduled_cursor()
+        heads = self.add_canary_second_head()
         before = self.cold_catalogue()["heads"]
+        fresh_before = self.cold_scheduled_freshness()
         self.service.now[0] += 60
         current = self.queue_scheduled_refresh()
         self.capture_calls.clear()
@@ -810,8 +980,9 @@ class PriceRefreshTests(unittest.TestCase):
             return None, None
 
         self.assertEqual(self.run_refresh(capture=cancel_during_capture)["job_id"], current)
-        self.assertEqual(self.capture_calls, [heads[0]["url"]])
+        self.assertEqual(self.capture_calls, [heads[1]["url"]])
         self.assertEqual(self.cold_catalogue()["heads"], before)
+        self.assertEqual(self.cold_scheduled_freshness(), fresh_before)
         self.assertEqual(self.cold_scheduled_cursor(), previous)
         self.assertEqual(self.cold_control().public(current)["dispatch_state"], "cancelled")
         self.idle_stop()
@@ -867,6 +1038,7 @@ class PriceRefreshTests(unittest.TestCase):
         self.assertEqual(expired, [True])
         self.assertEqual(self.capture_calls, [self.catalogue.url])
         self.assertIsNone(self.cold_scheduled_cursor())
+        self.assertEqual(self.cold_scheduled_freshness(), {})
         self.assertEqual(self.cold_catalogue()["refresh_attempts"][-1]["outcome"], "cancelled")
         self.assertEqual(self.cold_runner(job), "uncertain")
         self.idle_stop()
@@ -876,12 +1048,13 @@ class PriceRefreshTests(unittest.TestCase):
         from engine.runner_price_refresh import PriceRefreshExecutionError
         from engine.search import session
 
-        self.add_canary_second_head()
         first = self.queue_scheduled_refresh()
         self.service.boot()
         self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], first)
         previous = self.cold_scheduled_cursor()
+        self.add_canary_second_head()
         original = self.cold_catalogue()
+        original_freshness = self.cold_scheduled_freshness()
         self.service.now[0] += 60
         job = self.queue_scheduled_refresh(work_seconds=120)
         self.capture_calls.clear()
@@ -937,7 +1110,11 @@ class PriceRefreshTests(unittest.TestCase):
             self.assertEqual(len(attempts), 2)
             self.assert_cursor_matches(job, attempts[-1])
             self.assertEqual(attempts[-1]["outcome"], "cancelled" if late_soft else "observed")
+            attempted, confirmed = self.cold_scheduled_freshness()[attempts[-1]["url"]]
+            self.assertEqual(attempted, attempts[-1]["attempted_at"])
+            self.assertEqual(confirmed is None, late_soft)
         else:
+            self.assertEqual(self.cold_scheduled_freshness(), original_freshness)
             self.assertEqual(self.cold_scheduled_cursor(), previous)
             self.assertEqual([a["recorded_refresh"]["state"] for a in attempts], ["pending"])
         if late_soft or not commit:
@@ -980,6 +1157,7 @@ class PriceRefreshTests(unittest.TestCase):
             reconcile.assert_called_once()
         self.assertEqual(self.capture_calls, [])
         self.assertIsNone(self.cold_scheduled_cursor())
+        self.assertEqual(self.cold_scheduled_freshness(), {})
         pending, = self.cold_catalogue()["refresh_attempts"]
         self.assertEqual(pending["recorded_refresh"]["state"], "pending")
         self.assertEqual(reconcile.call_args.args[0].refresh.operation_id,
@@ -1013,8 +1191,8 @@ class PriceRefreshTests(unittest.TestCase):
         self.assertEqual(self.capture_calls, [self.catalogue.url])
         self.idle_stop()
 
-    def test_scheduled_deleted_key_retains_order_with_new_cards(self):
-        """A missing cursor head remains a lexical position across insertions on either side."""
+    def test_scheduled_deleted_head_leaves_only_new_due_cards(self):
+        """Ignore deleted and recently confirmed heads while selecting new cards in key order."""
         self.add_canary_second_head()
         job = self.queue_scheduled_refresh()
         self.service.boot()
@@ -1034,7 +1212,7 @@ class PriceRefreshTests(unittest.TestCase):
         job = self.queue_scheduled_refresh()
         self.capture_calls.clear()
         self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], job)
-        self.assertEqual(self.capture_calls, [higher, lower, self.catalogue.url])
+        self.assertEqual(self.capture_calls, [lower, higher])
         self.assert_cursor_matches(job, self.cold_catalogue()["refresh_attempts"][-1])
         self.idle_stop()
 
@@ -1067,6 +1245,8 @@ class PriceRefreshTests(unittest.TestCase):
         self.assertEqual((settlement["url"], settlement["source_url"]), (requested, actual))
         self.assert_cursor_matches(job, settlement)
         self.assertEqual(self.cold_scheduled_cursor()[2], requested)
+        self.assertEqual(set(self.cold_scheduled_freshness()), {actual})
+        self.assertEqual(self.catalogue.store.scheduled_refresh_selection().cards, ())
         self.idle_stop()
 
     def test_scheduled_frontier_spans_native_products_and_hosts(self):
@@ -1086,7 +1266,7 @@ class PriceRefreshTests(unittest.TestCase):
             expected.append((article.key, host, url))
         self.assertEqual(
             [(product["product_id"], head["host"], head["url"])
-             for product, head in store.scheduled_refresh_cards()],
+             for product, head in store.scheduled_refresh_selection().cards],
             sorted(expected),
         )
 
@@ -1102,31 +1282,26 @@ class PriceRefreshTests(unittest.TestCase):
         self.assertIsNone(self.cold_scheduled_cursor())
         self.idle_stop()
 
-    def test_scheduled_heads_share_the_cursor_read_transaction(self):
-        """A WAL writer committing after cursor read cannot alter that pass's frozen heads."""
+    def test_scheduled_heads_and_freshness_share_the_read_transaction(self):
+        """A concurrent WAL writer cannot add a head to an already frozen due snapshot."""
         self.add_canary_second_head()
-        job = self.queue_scheduled_refresh()
-        self.service.boot()
-        self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], job)
         original = self.cold_catalogue()
         store = self.catalogue.store
         with closing(sqlite3.connect(store.path)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
         reader = CatalogueStore(store.path)
-        read_cursor = reader._read_scheduled_refresh_cursor
+        read_snapshot = reader._read_snapshot
 
-        def append_after_cursor(db):
+        def append_after_freshness(*args, **kwargs):
             """Publish concurrently through a separate native SQLite connection."""
-            cursor = read_cursor(db)
-            self.assertIsNotNone(cursor)
-            self.catalogue.publish(price=123)
-            return cursor
+            with patch.object(self.catalogue, "url", self.catalogue.url.replace("id=7", "id=9")):
+                self.catalogue.publish(price=123)
+            return read_snapshot(*args, **kwargs)
 
-        with patch.object(reader, "_read_scheduled_refresh_cursor", side_effect=append_after_cursor):
-            frozen = reader.scheduled_refresh_cards()
+        with patch.object(reader, "_read_snapshot", side_effect=append_after_freshness):
+            frozen = reader.scheduled_refresh_selection().cards
         self.assertEqual([head for _, head in frozen], original["heads"])
-        self.assertNotEqual(self.cold_catalogue()["heads"], original["heads"])
-        self.idle_stop()
+        self.assertEqual(len(self.cold_catalogue()["heads"]), len(original["heads"]) + 1)
 
     def test_scheduled_cursor_does_not_change_manual_or_canary_order(self):
         """Manual full and pinned and unpinned canary runs leave a settled cursor intact."""
@@ -1135,6 +1310,7 @@ class PriceRefreshTests(unittest.TestCase):
         self.service.boot()
         self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], job)
         cursor = self.cold_scheduled_cursor()
+        freshness = self.cold_scheduled_freshness()
         self.capture_calls.clear()
         self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["state"], "idle")
         manual = self.queue_refresh()
@@ -1154,6 +1330,7 @@ class PriceRefreshTests(unittest.TestCase):
             self.assertEqual(self.run_refresh(capture=self.capture_canary_card)["job_id"], canary)
             self.assertEqual(self.capture_calls, [expected])
             self.assertEqual(self.cold_scheduled_cursor(), cursor)
+        self.assertEqual(self.cold_scheduled_freshness(), freshness)
         self.idle_stop()
 
     def test_scheduled_refresh_equal_quote_is_checked_but_unchanged(self):
@@ -1177,22 +1354,37 @@ class PriceRefreshTests(unittest.TestCase):
                           "comparison_unknown": 0, "skipped": 0, "interrupted": 0, "not_reached": 0})
         self.idle_stop()
 
-    def test_scheduled_price_reappearance_compares_current_quote_only_not_last_good(self):
-        """A reappearing raw quote counts as changed even when the historical price matches."""
+    def test_scheduled_quote_only_confirms_without_redating_last_good_price(self):
+        """Use bound quote-only evidence for freshness while preserving immutable price history."""
+        from engine.search import catalogue
         from engine.test_recorded_refresh import RecordedRefreshTests
 
         neutral = RecordedRefreshTests()
         neutral.fixture = self.catalogue
-        neutral.store = self.catalogue.store
         quote_only = neutral.neutral("ABC123", "Цена по запросу", kind="explicit_price_on_request")
         source_reference = self.catalogue.root / "suppliers.md"
         source_reference.write_text("| ООО Seller | 123 | 7610131367 | https://shop.test |\n")
-        with patch("engine.search.whitelist.SUPPLIERS_FILE", source_reference):
-            neutral.refresh(quote_only)
+        original = self.cold_catalogue()["heads"][0]["current"]
+        job = self.queue_scheduled_refresh()
+        self.service.boot()
+
+        def quote_on_request(browser, position, url, *, neutral_sink, **fields):
+            """Deliver a same-owner proof of quote-only status through the native adapter."""
+            return quote_only(browser, position, url, neutral_sink=neutral_sink)
+
+        with (patch("engine.search.whitelist.SUPPLIERS_FILE", source_reference),
+              patch("engine.search.agent.CACHE_DIR", self.catalogue.root)):
+            self.assertEqual(self.run_refresh(capture=quote_on_request)["job_id"], job)
         saved = self.cold_catalogue()
         head = saved["heads"][0]
         self.assertIsNone(head["current"]["raw_amount"], saved["refresh_attempts"][-1]["reason"])
-        self.assertEqual(head["last_good"]["raw_amount"], 100)
+        self.assertEqual(head["last_good"], original)
+        _, confirmed = self.cold_scheduled_freshness()[original["url"]]
+        self.assertGreaterEqual(confirmed, head["current"]["observed_at"])
+        self.assertEqual(self.catalogue.store.scheduled_refresh_selection().cards, ())
+        self.idle_stop()
+
+        self.service.now[0] += 60
         later = self.queue_scheduled_refresh()
         self.service.boot()
 
@@ -1200,11 +1392,12 @@ class PriceRefreshTests(unittest.TestCase):
             """Supply the same raw price that was last seen before the quote-only state."""
             return self.catalogue.capture(price=100)
 
-        self.assertEqual(self.run_refresh(capture=reappearing_quote)["job_id"], later)
+        with patch.object(catalogue, "time", Mock(time=Mock(return_value=confirmed + 86400))):
+            self.assertEqual(self.run_refresh(capture=reappearing_quote)["job_id"], later)
         result = self.cold_control().public(later)
         self.assertEqual(result["refresh_progress"]["changed"], 1)
         self.assertEqual(result["refresh_progress"]["comparison_unknown"], 0)
-        self.idle_stop()
+        self.idle_stop(cycles=2)
 
     def test_scheduled_short_hard_budget_touches_no_sources(self):
         """Reserve finalization time even when the work interval has no usable budget."""
@@ -1295,6 +1488,25 @@ class PriceRefreshTests(unittest.TestCase):
         self.assert_cursor_matches(job, earlier)
         self.idle_stop()
 
+    def test_scheduled_old_nonzero_receipt_roundtrips_control(self):
+        """Accept and cold-read a terminal work-budget receipt from the original runner format."""
+        job = self.queue_scheduled_refresh()
+        self.service.boot()
+        claim = self.control.claim("fixture", self.control.seal)
+        token, fence = claim["lease_token"], claim["fence"]
+        self.control.begin(job, token, fence)
+        progress = {"planned": 2, "checked": 1, "changed": 0, "unchanged": 1, "comparison_unknown": 0,
+                    "skipped": 0, "interrupted": 0, "not_reached": 1}
+        snapshot = dict(job_id=job, command=KIND, status="error", partial=True, recorded_cards=1,
+                        observed_cards=1, refresh_progress=progress, error_code="runner_price_refresh_work_budget")
+
+        self.assertTrue(self.control.complete(job, token, fence, [], snapshot, "error")["acknowledged"])
+        saved = self.cold_control().public(job)
+        self.assertEqual(saved["dispatch_state"], "error")
+        self.assertTrue(saved["partial"])
+        self.assertEqual(saved["refresh_progress"], progress)
+        self.idle_stop()
+
     def test_scheduled_progress_is_closed_and_bound_to_terminal(self):
         """Refuse invalid counters, nonterminal publication and a manual job claiming scheduled evidence."""
         job = self.queue_refresh()
@@ -1306,7 +1518,13 @@ class PriceRefreshTests(unittest.TestCase):
                     "skipped": 0, "interrupted": 0, "not_reached": 1}
         snapshot = dict(job_id=job, command=KIND, status="error", partial=True, recorded_cards=0,
                         observed_cards=0, refresh_progress=progress, error_code="runner_price_refresh_work_budget")
-        for invalid in (dict(progress, checked=False), dict(progress, not_reached=2), dict(progress, url="private")):
+        self.assertEqual(public_snapshot(snapshot, job)["refresh_progress"], progress)
+        deferred = dict(progress, retry_deferred=1)
+        self.assertEqual(public_snapshot(dict(snapshot, refresh_progress=deferred), job)["refresh_progress"], deferred)
+        with self.assertRaisesRegex(ProtocolError, "runner_refresh_progress_invalid"):
+            public_snapshot(dict(snapshot, refresh_progress=deferred, partial=False), job)
+        for invalid in (dict(progress, checked=False), dict(progress, not_reached=2), dict(progress, url="private"),
+                        dict(progress, retry_deferred=False), dict(progress, retry_deferred=-1)):
             with self.subTest(invalid=invalid):
                 with self.assertRaisesRegex(ProtocolError, "runner_refresh_progress_invalid"):
                     public_snapshot(dict(snapshot, refresh_progress=invalid), job)

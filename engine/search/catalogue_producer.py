@@ -807,6 +807,7 @@ class ScheduledRefreshPass:
     confirm_hard: Callable[[], None]
     check_hard: Callable[[], None]
     soft_cutoff: Callable[[BaseException], bool]
+    retry_deferred: int
     checked: int = 0
     observed: int = 0
     changed: int = 0
@@ -830,11 +831,14 @@ class ScheduledRefreshPass:
             self.unchanged += 1
 
     def receipt(self) -> dict[str, int]:
-        """Return aggregate categories without supplier data or historical inference."""
+        """Publish the existing pass totals and any overdue work outside this pass."""
         planned = len(self.cards)
-        return dict(planned=planned, checked=self.checked, changed=self.changed, unchanged=self.unchanged,
-                    comparison_unknown=self.comparison_unknown, skipped=self.skipped, interrupted=self.interrupted,
-                    not_reached=planned-self.checked-self.skipped-self.interrupted)
+        progress = dict(planned=planned, checked=self.checked, changed=self.changed, unchanged=self.unchanged,
+                        comparison_unknown=self.comparison_unknown, skipped=self.skipped, interrupted=self.interrupted,
+                        not_reached=planned-self.checked-self.skipped-self.interrupted)
+        if self.retry_deferred:
+            progress["retry_deferred"] = self.retry_deferred
+        return progress
 
 
 def _compare_refresh_price(observation: SourceObservation, current: dict, coverage: dict) -> bool | None:
@@ -972,7 +976,7 @@ def _refresh_recorded_card(store: CatalogueStore, identity: ProductIdentity, pos
 
     if observation is None:
         progress = (scheduled if scheduled is not None and scheduled.entered_adapter
-                    and outcome in {'parse_error', 'network_error'} else None)
+                    and outcome in {'parse_error', 'network_error', 'unknown'} else None)
         try:
             _settle_refresh_without_price(
                 store, refresh, outcome, reason, scheduled=progress,

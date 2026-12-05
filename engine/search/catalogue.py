@@ -4,7 +4,6 @@ This store is provenance, not financial approval. Projection must apply the norm
 identity, price-role, unit/quantity, seller and region rules to current observations.
 """
 from __future__ import annotations
-from bisect import bisect_right
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, asdict
@@ -337,6 +336,17 @@ class RecordedRefreshRefused(ValueError):
 
 
 RefreshCardKey = tuple[str, str, str]
+_SCHEDULED_FRESHNESS_SECONDS = 24 * 60 * 60
+# Use the existing two-minute transport probe interval for per-card retries.
+_SCHEDULED_RETRY_SECONDS = 120
+
+
+@dataclass(frozen=True)
+class ScheduledRefreshSelection:
+ """One catalogue snapshot of eligible cards and overdue cards waiting to retry."""
+
+ cards: tuple[tuple[dict, dict], ...]
+ retry_deferred: int
 
 
 @dataclass(frozen=True)
@@ -397,7 +407,7 @@ def enter_scheduled_refresh_adapter(store: CatalogueStore, job_id: str, url: str
 
 class CatalogueStore:
  def __init__(self,path):
-  """Open the v1 catalogue and ensure the additive scheduled cursor table exists."""
+  """Open the v1 catalogue and ensure its additive scheduled metadata tables exist."""
   self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
   try:
    with self._connection(True) as db:
@@ -423,6 +433,12 @@ class CatalogueStore:
     db.execute('''CREATE TABLE IF NOT EXISTS scheduled_refresh_cursor(
      id INTEGER PRIMARY KEY CHECK(id=1), product_id TEXT NOT NULL, host TEXT NOT NULL,
      url TEXT NOT NULL, job_id TEXT NOT NULL, operation_id TEXT NOT NULL, revision INTEGER NOT NULL
+    )''')
+    db.execute('''CREATE TABLE IF NOT EXISTS scheduled_refresh_freshness(
+     product_id TEXT NOT NULL, host TEXT NOT NULL, url TEXT NOT NULL,
+     attempted_at REAL NOT NULL CHECK(typeof(attempted_at) = 'real' AND attempted_at > 0),
+     confirmed_at REAL CHECK(confirmed_at IS NULL OR (typeof(confirmed_at) = 'real' AND confirmed_at > 0)),
+     PRIMARY KEY(product_id,host,url)
     )''')
   except sqlite3.Error as error:raise CatalogueStoreError('Catalogue store unavailable or corrupt') from error
  @contextmanager
@@ -1029,7 +1045,7 @@ class CatalogueStore:
                               observation_id: str | None = None, source_url: str | None = None,
                               supplier_timeout: dict | None = None, capture_failure: dict | None = None,
                               scheduled: ScheduledRefreshAttempt | None = None) -> None:
-  """Settle the exact reservation and optionally advance its fenced scheduled position."""
+  """Settle the reservation and commit scheduled timing with its fenced native result."""
   attempt = self._read_recorded_refresh_attempt(db, refresh, operation_only=True)
   event = attempt['recorded_refresh'] if attempt is not None else None
   if event is None or event['state'] != 'pending' or event['current_id'] != refresh.current_id:
@@ -1040,8 +1056,9 @@ class CatalogueStore:
   if scheduled is not None:
    if (scheduled.refresh != refresh or not scheduled.entered_adapter
        or not re.fullmatch(r'[a-f0-9]{12}', scheduled.job_id) or _url(refresh.url) != refresh.url
+       or (outcome == 'observed') != (source_url is not None and observation_id == refresh.operation_id)
        or (outcome != 'cancelled' if scheduled.soft_cutoff else
-           outcome not in {'observed', 'network_error', 'parse_error'})):
+           outcome not in {'observed', 'network_error', 'parse_error', 'unknown'})):
     raise CatalogueConflict('Scheduled refresh settlement does not match the adapter entry')
    db.execute('''INSERT INTO scheduled_refresh_cursor
        (id,product_id,host,url,job_id,operation_id,revision) VALUES(1,?,?,?,?,?,?)
@@ -1049,8 +1066,30 @@ class CatalogueStore:
        url=excluded.url,job_id=excluded.job_id,operation_id=excluded.operation_id,
        revision=excluded.revision''',
        (refresh.product_id, refresh.host, refresh.url, scheduled.job_id, refresh.operation_id, revision))
+   self._save_scheduled_refresh_freshness(
+       db, refresh, confirmed_url=source_url if outcome == 'observed' else None,
+   )
    scheduled.settlement_revision = revision
    scheduled.check_hard()
+
+ def _save_scheduled_refresh_freshness(self, db: sqlite3.Connection, refresh: RecordedRefresh, *,
+                                       confirmed_url: str | None) -> None:
+  """Mark the attempted card, confirming only an accepted native observation.
+
+  A proved redirect moves the timing to the resulting head. The journal and
+  cursor retain the original requested URL for settlement reconciliation.
+  """
+  current_url = _url(confirmed_url) if confirmed_url is not None else refresh.url
+  confirmed_at = time.time() if confirmed_url is not None else None
+  key = (refresh.product_id, refresh.host, current_url)
+  db.execute('''INSERT INTO scheduled_refresh_freshness
+      (product_id,host,url,attempted_at,confirmed_at) VALUES(?,?,?,?,?)
+      ON CONFLICT(product_id,host,url) DO UPDATE SET attempted_at=excluded.attempted_at,
+      confirmed_at=COALESCE(excluded.confirmed_at,scheduled_refresh_freshness.confirmed_at)''',
+      (*key, refresh.attempted_at, confirmed_at))
+  if current_url != refresh.url:
+   db.execute('DELETE FROM scheduled_refresh_freshness WHERE product_id=? AND host=? AND url=?',
+              (refresh.product_id, refresh.host, refresh.url))
 
  def record_refresh_attempt(self,product_id,host,url,*,attempted_at,outcome,reason='',observation_id=None,acquisition=None,
                             recorded_refresh: RecordedRefresh | None = None, supplier_timeout: dict | None = None, capture_failure: dict | None = None,
@@ -1458,20 +1497,35 @@ class CatalogueStore:
    )
   return dict(revision=revision,products=result)
 
- def scheduled_refresh_cards(self) -> tuple[tuple[dict, dict], ...]:
-  """Freeze cursor and heads together and start after the cursor, even when its head disappeared."""
+ def scheduled_refresh_selection(self) -> ScheduledRefreshSelection:
+  """Freeze eligible heads in dispatch order and count overdue heads still in retry delay."""
   with self._connection() as db:
-   cursor = self._read_scheduled_refresh_cursor(db)
+   now = time.time()
+   timing = {
+       (row['product_id'], row['host'], row['url']): (row['attempted_at'], row['confirmed_at'])
+       for row in db.execute('SELECT product_id,host,url,attempted_at,confirmed_at '
+                             'FROM scheduled_refresh_freshness JOIN heads USING(product_id,host,url)')
+   }
    products = self._read_snapshot(db, None, include_history=False)['products']
 
-  def key(card: tuple[dict, dict]) -> RefreshCardKey:
-   """Use the next request's native head URL, independent of price dates or redirect history."""
-   product, head = card
-   return product['product_id'], head['host'], head['url']
-
-  cards = sorted(((product, head) for product in products.values() for head in product['heads']), key=key)
-  start = bisect_right(cards, cursor.key, key=key) if cursor is not None else 0
-  return tuple(cards[start:] + cards[:start])
+  cards: list[tuple[tuple[bool, float, RefreshCardKey], tuple[dict, dict]]] = []
+  retry_deferred = 0
+  for product in products.values():
+   for head in product['heads']:
+    key = (product['product_id'], head['host'], head['url'])
+    attempted_at, confirmed_at = timing.get(key, (0.0, None))
+    if confirmed_at is not None and confirmed_at > now - _SCHEDULED_FRESHNESS_SECONDS:
+     continue
+    retry = attempted_at > (confirmed_at or 0)
+    if retry and attempted_at > now - _SCHEDULED_RETRY_SECONDS:
+     retry_deferred += 1
+     continue
+    # A retry cannot continually displace due cards. Among retries, the card
+    # least recently attempted leads even if several keep failing across slots.
+    priority = (retry, attempted_at if retry else (confirmed_at or 0.0), key)
+    cards.append((priority, (product, head)))
+  cards.sort()  # Each priority ends with the unique native card key.
+  return ScheduledRefreshSelection(tuple(card for _, card in cards), retry_deferred)
 
 
 def require_catalogue_completion(snapshot,positions,known,*,configured_hosts,primary_hosts,components_sha256,runtime_sha256):

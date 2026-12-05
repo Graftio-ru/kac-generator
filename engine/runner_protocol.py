@@ -104,12 +104,13 @@ def has_refresh_progress(snapshot: object) -> bool:
 
 
 def _validate_refresh_progress(snapshot: dict) -> None:
- """Require a count-only scheduled receipt with consistent settled totals."""
+ """Validate old scheduled receipts and require partial status for overdue retry deferrals."""
  progress = snapshot['refresh_progress']
  counts = {'planned','checked','changed','unchanged','comparison_unknown','skipped','interrupted','not_reached'}
  observed, recorded = snapshot.get('observed_cards'), snapshot.get('recorded_cards')
- if (type(progress) is not dict or set(progress)!=counts
+ if (type(progress) is not dict or not counts <= progress.keys() <= counts | {'retry_deferred'}
      or any(type(value) is not int or value < 0 for value in progress.values())
+     or (progress.get('retry_deferred', 0) > 0 and snapshot.get('partial') is not True)
      or type(observed) is not int or type(recorded) is not int
      or progress['planned']!=sum(progress[key] for key in ('checked','skipped','interrupted','not_reached'))
      or recorded!=progress['checked']+progress['skipped']
