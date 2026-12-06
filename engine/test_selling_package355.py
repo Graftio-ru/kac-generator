@@ -45,6 +45,62 @@ class SellingPackage355Tests(unittest.TestCase):
   proof=self.proof(self.html('<p>100 руб. / уп</p>'));changed=dict(proof,sale_unit='шт');self.assertIsNone(rows.decision(changed,dict(unit='шт'))[0])
   path=self.root/proof['source']['ref'];path.write_bytes(path.read_bytes()+b'changed');self.assertIsNone(dom.read_source(proof['source'],allow_rendered=True))
 
+ def legacy_unit_preview(self, *, sale_unit='шт.', subtotal=100, extra=''):
+  """Save a generated cart frame and reconstruct the older facts without a DOM locator."""
+  quotes = (
+   '<p><span>100 руб.</span></p>'
+   f'<div><div>1 {sale_unit}</div><div>на сумму <span>{subtotal} руб.</span></div></div>'
+  )
+  self.proof(self.html(quotes, extra=extra))
+  frame_ref = self.last_source['main_facts']
+  frame = dom._read_render_frame(frame_ref)
+  return dict(url=frame['document_url'], captured_at=frame['observed_at'],
+              main_title=frame['main_title'], page_article=frame['article'],
+              text=frame['owner_text'], main_facts=frame_ref, expected_unit='шт.')
+
+ def test_legacy_same_unit_preview_recovers_owned_cash_and_denomination(self):
+  """Recover the exact independent cash and unit from a verified older frame."""
+  facts = self.legacy_unit_preview()
+  proof = rows.from_facts(facts)
+  self.assertIsNotNone(proof)
+  self.assertEqual((proof['url'], proof['article'], proof['raw_amount'], proof['sale_unit']),
+                   (facts['url'], 'ABC123', 100, 'шт'))
+  decision, reason = rows.decision(proof, dict(unit='шт.'))
+  self.assertEqual(reason, '')
+  self.assertEqual(decision, dict(price=100, quantity=1, basis='same_unit_preview'))
+  for requested in ('м', 'компл.', 'уп'):
+   with self.subTest(requested=requested):
+    self.assertIsNone(rows.from_facts({**facts, 'expected_unit': requested}))
+    self.assertIsNone(rows.decision(proof, dict(unit=requested))[0])
+
+ def test_legacy_preview_refuses_foreign_damaged_and_unbound_evidence(self):
+  """Leave an unavailable or mismatched optional witness out of extraction."""
+  facts = self.legacy_unit_preview()
+  mutations = (
+   dict(page_article='OTHER999'),
+   dict(url='https://other.example/product/item'),
+   dict(captured_at=facts['captured_at'] + 1),
+   dict(main_facts={**facts['main_facts'], 'sha256': '0' * 64}),
+   dict(screenshot_context='unbound.png'),
+   dict(rendered_source={}),
+  )
+  for mutation in mutations:
+   with self.subTest(field=next(iter(mutation))):
+    self.assertIsNone(rows.from_facts({**facts, **mutation}))
+  dom_path = self.root / self.last_source['ref']
+  dom_path.write_bytes(dom_path.read_bytes() + b' ')
+  self.assertIsNone(rows.from_facts(facts))
+
+ def test_legacy_preview_refuses_wrong_subtotal_conditional_cash_and_packages(self):
+  """Require unambiguous firm cash and never infer a piece from a package."""
+  for variation in (
+   dict(subtotal=101),
+   dict(extra='<p>Клубная цена по карте</p>'),
+   dict(sale_unit='упак.'),
+  ):
+   with self.subTest(variation=variation):
+    self.assertIsNone(rows.from_facts(self.legacy_unit_preview(**variation)))
+
 class PurchasePolicy355Tests(unittest.TestCase):
  def test_exact_previous_factory_set_read_only_not_current_attestation(self):
   from engine.search import acquisition_source_intent as intent

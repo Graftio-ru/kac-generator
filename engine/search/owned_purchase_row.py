@@ -297,6 +297,7 @@ def parse_dom(html, *, title, article):
 
 
 def from_facts(facts):
+    """Derive a purchase witness from a verified locator in the captured generation."""
     source=facts.get('rendered_source')
     if source is None and facts.get('http_source'):
         from . import http_card as dom
@@ -304,6 +305,8 @@ def from_facts(facts):
         if retained and retained[0].get('role')=='http_primary_dom':source=dom.http_primary_source(facts['http_source'])
     if not source:
         if 'purchase_row_v2'in facts:raise ValueError('present_purchase_witness_invalid')
+        if 'rendered_source' not in facts and 'http_source' not in facts:
+            return _retained_same_unit_preview(facts)
         return None
     try:
         if 'purchase_row_v2'in facts:
@@ -318,6 +321,30 @@ def from_facts(facts):
     except (KeyError,TypeError):
         if 'purchase_row_v2'in facts:raise ValueError('present_purchase_witness_invalid')
         return None
+
+
+def _retained_same_unit_preview(facts):
+    """Read an optional frame-only price proof without granting attachment or conversion authority."""
+    from . import http_card as dom
+
+    reference = facts.get('main_facts')
+    if (not reference or facts.get('purchase_text')
+            or facts.get('context_capture_evidence') or facts.get('screenshot_context')):
+        return None
+    try:
+        frame = dom._read_render_frame(reference)
+        source = dom.rendered_source(frame, reference)
+        if source is None:
+            return None
+        proof = _derive_v2(source, url=facts['url'], observed_at=facts['captured_at'],
+                           title=facts['main_title'], article=facts['page_article'], text=facts['text'])
+        if proof and _same_unit_preview_decision(proof, facts['text'], facts['expected_unit']):
+            return proof
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        # A missing optional financial witness leaves the ordinary extraction
+        # path available, including captures with old or damaged cache records.
+        return None
+    return None
 
 
 def verify(proof, observation):
@@ -681,6 +708,39 @@ def _derive_v2(source,*,url,observed_at,title,article,text):
     return dict(quote,source=source,url=url,observed_at=observed_at,title=title,article=article,source_sha256=hashlib.sha256(text.encode()).hexdigest())
 
 
+def _same_unit_preview_decision(proof, owner_text, requested_unit):
+    """Recognize a proven one-unit price and subtotal without implying any conversion."""
+    from ..price_capture import _unit
+    from ..source_quote import observe_captured_quote
+    from .purchase_preview import derive_unit_basis
+
+    sale = _unit(proof['sale_unit'])
+    if (sale not in {'шт', 'м'} or sale != _unit(requested_unit)
+            or proof['price_denominator'] != 1 or proof['purchase_quantity'] != 1):
+        return None
+    amount = proof['raw_amount']
+    stamp = proof['observed_at']
+    url = proof['url']
+    title = proof['title']
+    cash = observe_captured_quote(
+        owner_text, actual_url=url, observed_at=stamp, url=url, title=title,
+        article=proof['article'], listed=amount, normalized=amount,
+        sale_unit=sale, requested_unit=requested_unit, data={},
+    )
+    basis = derive_unit_basis(dict(
+        source_text=owner_text, source_sha256=proof['source_sha256'], raw_amount=amount,
+        currency=proof['currency'], observed_at=stamp, url=url, title=title,
+        purchase_terms=proof['terms_text'], state='observed',
+    ), cash)
+    if not basis or basis['sale_unit'] != sale or basis['selected_quantity'] != proof['purchase_quantity']:
+        return None
+    quantity = owner_text[slice(*basis['quantity_span'])]
+    subtotal = owner_text[slice(*basis['subtotal_span'])]
+    if proof['unit_text'].split() != (quantity + ' ' + subtotal).split():
+        return None
+    return dict(price=amount, quantity=1, basis='same_unit_preview')
+
+
 def decision(proof,position,*,factory_proof=None):
     """The source witness selects a denomination; native unit policy converts."""
     from ..source_quote import strict_unit_decision,_validated_owned_length
@@ -707,6 +767,10 @@ def decision(proof,position,*,factory_proof=None):
             record,owned=retained
             length=dict(version=1,source=characteristics_source,url=record['url'],observed_at=record['observed_at'],title=owned['title'],article=proof['article'],source_sha256=hashlib.sha256(owned['text'].encode()).hexdigest(),length=owned['characteristics']['length'])
     answer,reason=strict_unit_decision(listed=proof['raw_amount'],sale_unit=proof['sale_unit'],requested_unit=field('unit'),title=proof['title'],unit_text=proof['unit_text'],owned_length=length,factory_proof=factory_proof,request_position=position)
+    if reason == 'Единица продажи не подтверждена текстом карточки' and factory_proof is None:
+        preview = _same_unit_preview_decision(proof, owned['text'], field('unit'))
+        if preview is not None:
+            return preview, ''
     if answer and length:answer['owned_length']=length
     return answer,reason
 
