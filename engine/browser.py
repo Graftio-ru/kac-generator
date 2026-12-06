@@ -43,6 +43,11 @@ _SELECTED_DOCUMENT = ContextVar('selected_card_browser_document', default=None)
 class SelectedDocumentRefused(ResearchControlError):
     """Keep a refused point navigation out of supplier failure and fallback logic."""
 
+    def __init__(self, code: str):
+        """Retain the native refusal code for the scoped point receipt."""
+        super().__init__(code)
+        self.code = code
+
 
 class SelectedDocument:
     """Bind one exact main document and refuse new documents on other pages."""
@@ -80,8 +85,8 @@ class SelectedDocument:
         if self.attached or url != self.url:
             raise SelectedDocumentRefused('selected_document_binding_differs')
         self.attached = True
-        channel = page_cdp(page, time.monotonic() + bounded_timeout(2))
         try:
+            channel = page_cdp(page, time.monotonic() + bounded_timeout(2))
             self.restrict_context(page)
             channel.__enter__()  # The caller closes the page with interception still active.
             frame = channel.send('Page.getFrameTree', {})['frameTree']['frame']['id']
@@ -708,6 +713,7 @@ class Browser:
             response_status = None
             recovered_native = None
             document_url = ''
+            point_goto_error = None
             try:
                 from .search.session import transport_started
                 bounded_timeout(10, minimum=3)
@@ -723,7 +729,11 @@ class Browser:
                 try:
                     with (_measure_supplier_timeout(url, 'supplier_navigation'),
                           observe_recorded_capture_failure('supplier_adapter', url)):
-                        response = page.goto(url, wait_until="commit", timeout=goto_timeout)
+                        try:
+                            response = page.goto(url, wait_until="commit", timeout=goto_timeout)
+                        except PlaywrightError as error:
+                            point_goto_error = error
+                            raise
                         diagnostic_outcome = "committed"
                 except PlaywrightError as error:
                     failed_goto = error
@@ -742,7 +752,9 @@ class Browser:
             except PlaywrightError as error:
                 trace.attempt_error(error)
                 if point is not None:
-                    raise SelectedDocumentRefused('selected_document_navigation_failed') from error
+                    if error is point_goto_error:
+                        raise SelectedDocumentRefused('selected_document_navigation_failed') from error
+                    raise SelectedDocumentRefused('selected_document_transport_unconfirmed') from error
                 if watch_navigation_timeout and error is failed_goto and isinstance(error, NavigationTimeout):
                     note_navigation_timeout_document(error, trace.navigation_timeout_document(url))
                 _supplier_failure(error, url, 'supplier_navigation')

@@ -26,6 +26,21 @@ REASONS = {
     'selected_card_observed': 'Подтверждены текущая цена и снимок выбранной карточки',
 }
 
+_TRANSPORT_CHECKS = {
+    'selected_document_binding_differs': ('browser_guard', False),
+    'selected_document_guard_unavailable': ('browser_guard', False),
+    'selected_document_method_unavailable': ('browser_guard', False),
+    'selected_document_navigation_failed': ('browser_navigation', None),
+    'selected_document_not_confirmed': ('browser_document', None),
+}
+
+
+def transport_check(code: str, request_sent: bool | None) -> dict | None:
+    """Expose only witnessed browser boundaries consistent with this operation's send state."""
+    witnessed = _TRANSPORT_CHECKS.get(code)
+    if witnessed is None or request_sent is not witnessed[1]:
+        return None
+    return {'stage': witnessed[0], 'code': code}
 
 
 def receipt_text(receipt: dict) -> str:
@@ -36,6 +51,9 @@ def receipt_text(receipt: dict) -> str:
         sent = 'есть текущее наблюдение'
     text = (f"{REASONS[receipt['reason_code']]} ({receipt['reason_code']}). "
             f"Задание {receipt['job_id']}, операция {operation}, запрос: {sent}.")
+    if 'transport_check' in receipt:
+        diagnostic = receipt['transport_check']
+        text += f" Этап: {diagnostic['stage']}, причина: {diagnostic['code']}."
     if 'supplier_check' in receipt:
         check = receipt['supplier_check']
         if check['failure_code']:
@@ -65,7 +83,7 @@ def require_receipt(envelope: dict, snapshot: dict, job: str, *, terminal: bool 
     required = {'job_id','operation_id','product_id','starting_observation_id','expected_revision',
                 'url','reason_code','request_sent'}
     if (type(value) is not dict or not required <= value.keys()
-            or value.keys() - required - {'observation','supplier_check'}
+            or value.keys() - required - {'observation','supplier_check','transport_check'}
             or snapshot.get('job_id') != job or snapshot.get('business_complete') is not False
             or snapshot.get('partial') is not True or row.get('index') != 0
             or row.get('number') != target['positions'][0]['number']
@@ -111,4 +129,11 @@ def require_receipt(envelope: dict, snapshot: dict, job: str, *, terminal: bool 
             raise ValueError('selected_card_deferral_invalid')
     elif value['reason_code'] in {'supplier_cooldown','supplier_probe_in_progress'}:
         raise ValueError('selected_card_deferral_missing')
+    if 'transport_check' in value:
+        diagnostic = value['transport_check']
+        if (operation is None or value['reason_code'] != 'selected_card_transport_failed'
+                or type(diagnostic) is not dict or set(diagnostic) != {'stage','code'}
+                or type(diagnostic['code']) is not str
+                or diagnostic != transport_check(diagnostic['code'], value['request_sent'])):
+            raise ValueError('selected_card_transport_check_invalid')
     return value

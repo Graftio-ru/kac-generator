@@ -8,7 +8,7 @@ from uuid import uuid4
 from contextlib import contextmanager, ExitStack
 from io import BytesIO
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 from httpx import ASGITransport, AsyncClient
@@ -219,6 +219,113 @@ class SelectedCardPhotoTests(TestCase):
     def test_cancellation_after_reservation_closes_without_supplier(self):
         """A fresh same-fence cancellation is persisted with the allocated ID and cold exports."""
         self.assertIsNotNone(self.refusal(None, 'selected_card_cancelled', stop_at='cancel')['operation_id'])
+
+    def browser_failure(self, boundary):
+        """Run Browser.page through the real dispatcher with a controlled browser SDK boundary."""
+        from playwright.sync_api import Error as PlaywrightError
+        from engine.browser import Browser
+
+        seeds, source, control, observer, payload = self.prepare()
+        context = MagicMock()
+        page = context.new_page.return_value
+        page.context = context
+        page.url = source.url
+        cdp = MagicMock()
+        cdp.send.return_value = {'frameTree': {'frame': {'id': 'fixture-main'}}}
+        failure = PlaywrightError('fixture private browser message')
+        stack = self.enterContext(ExitStack())
+        if boundary == 'guard':
+            context.route.side_effect = failure
+        elif boundary == 'goto':
+            page.goto.side_effect = failure
+        else:
+            response = page.goto.return_value
+            response.url = source.url
+            response.status = 200
+            def verify(_self, _actual):
+                """This fixture completes page validation before a separate adapter failure."""
+                return None
+
+            if boundary == 'response':
+                stack.enter_context(patch('engine.browser.SelectedDocument.verify', new=verify))
+                stack.enter_context(patch.object(supplier_methods, 'response', side_effect=failure))
+
+        def render(browser, url, *_args, **_kwargs):
+            """Use the production page gate and never synthesize an observation after failure."""
+            with browser.page(url):
+                self.fail('fixture failure did not interrupt browser page')
+
+        self.browser.side_effect = Browser
+        self.render.side_effect = render
+        stack.enter_context(patch.object(Browser, '_context_for_url', return_value=context))
+        stack.enter_context(patch('engine.browser.ArrivalTrace'))
+        stack.enter_context(patch('engine.bounded_cdp.page_cdp', return_value=cdp))
+        job = self.enqueue(payload)
+        self.execute(seeds, control, observer, job)
+        public, files = self.exports(control, job)
+        row, = public['rows']
+        receipt = row['selected_card_photo']
+        self.assertEqual(receipt, observer.receipts[-1])
+        self.assertEqual(receipt['reason_code'], 'selected_card_transport_failed')
+        self.assertIsNotNone(receipt['operation_id'])
+        self.assertEqual(row['offers'], [])
+        self.assertEqual(page.goto.call_count, int(boundary != 'guard'))
+        self.assertEqual(self.last_journal_operation(seeds, receipt['operation_id'])['state'], 'pending')
+        self.assert_export_reason(files, job, receipt)
+        return receipt, files, public
+
+    def assert_browser_check_in_exports(self, files, check):
+        """Read both ordinary workbooks and require the exact safe diagnostic, without private text."""
+        with ZipFile(BytesIO(files['supplier-research-package.zip'])) as archive:
+            packaged = archive.read('supplier-research-summary.xlsx')
+        for raw in (files['supplier-research-summary.xlsx'], packaged):
+            book = load_workbook(BytesIO(raw))
+            try:
+                context = ' '.join(str(cell.value) for row in book['Позиции'] for cell in row if cell.value)
+                self.assertIn(check['stage'], context)
+                self.assertIn(check['code'], context)
+                self.assertNotIn('fixture private browser message', context)
+            finally:
+                book.close()
+
+    def test_browser_guard_refusal_retains_proven_no_send(self):
+        """The observed CDP setup refusal precedes navigation and reaches both cold reports."""
+        receipt, files, _ = self.browser_failure('guard')
+        self.assertIs(receipt['request_sent'], False)
+        check = {'stage':'browser_guard', 'code':'selected_document_guard_unavailable'}
+        self.assertEqual(receipt.get('transport_check'), check)
+        self.assert_browser_check_in_exports(files, check)
+
+    def test_browser_goto_failure_keeps_unknown_delivery(self):
+        """An actual page.goto error carries its safe stage while supplier delivery stays unknown."""
+        receipt, files, _ = self.browser_failure('goto')
+        self.assertIsNone(receipt['request_sent'])
+        check = {'stage':'browser_navigation', 'code':'selected_document_navigation_failed'}
+        self.assertEqual(receipt.get('transport_check'), check)
+        self.assert_browser_check_in_exports(files, check)
+
+    def test_playwright_error_outside_goto_has_no_goto_diagnostic(self):
+        """An unrelated Playwright error remains readable as the existing generic receipt."""
+        receipt, _, _ = self.browser_failure('response')
+        self.assertIsNone(receipt['request_sent'])
+        self.assertNotIn('transport_check', receipt)
+
+    def test_browser_document_failure_is_not_a_goto_failure(self):
+        """A returned goto without an admitted document has its own safe receipt."""
+        receipt, files, public = self.browser_failure('document')
+        self.assertIsNone(receipt['request_sent'])
+        check = {'stage':'browser_document', 'code':'selected_document_not_confirmed'}
+        self.assertEqual(receipt.get('transport_check'), check)
+        self.assert_browser_check_in_exports(files, check)
+
+        from engine.selected_card_photo_receipt import require_receipt
+
+        target = {key:receipt[key] for key in ('url','product_id','expected_revision')}
+        target.update(observation_id=receipt['starting_observation_id'],
+                      positions=[{'number':public['rows'][0]['number']}])
+        receipt['transport_check'] = {**check, 'stage':'browser_navigation'}
+        with self.assertRaisesRegex(ValueError, 'selected_card_transport_check_invalid'):
+            require_receipt({'payload':target}, public, receipt['job_id'], terminal=True)
 
     def assert_followup_to_proven_no_send(self, *, kind=None, stop_at=None):
         """A new independently authorized job reaches capture after a proven no-send."""

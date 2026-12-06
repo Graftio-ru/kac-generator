@@ -10,6 +10,7 @@ from .equipment_output_policy import is_graftio_equipment
 from .llm import job_request_limits
 from .offer_selection import offer_is_comparable
 from .schemas import PositionIn
+from .selected_card_photo_receipt import transport_check
 from .search.catalogue import CatalogueConflict, identity_for_position, safe_deferred_check
 from .search.catalogue_producer import CataloguePublicationError, capture_and_publish, point_photo_publication
 from .search.catalogue_projection import catalogue_scope, project_product
@@ -220,8 +221,11 @@ class SelectedCardPhotoRun:
             result = self.receipt(str(error))
         except PointRefused as error:
             result = self.receipt(str(error))
-        except SelectedDocumentRefused:
+        except SelectedDocumentRefused as error:
             result = self.receipt('selected_card_transport_failed')
+            diagnostic = transport_check(error.code, result['request_sent'])
+            if diagnostic is not None:
+                result['transport_check'] = diagnostic
         except SupplierDeferred as error:
             try:
                 result = self.deferral(error)
