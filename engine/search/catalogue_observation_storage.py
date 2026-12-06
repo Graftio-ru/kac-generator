@@ -147,11 +147,16 @@ def unsupported_qualification(observation):
  return None
 
 def validate_stored_attempt(value,row):
- """Validate a stored attempt and the optional ordinary capture storage receipt."""
- from .catalogue import _host,_url,_stamp,_digest
+ """Validate stored journal attribution without turning a diagnostic into a transition."""
+ from .catalogue import _host,_url,_stamp,_digest,selected_photo_deferral,selected_photo_deferral_reason
  _need(type(value)is dict,'stored_attempt_shape');_bound_json(value,131072);_host(row['host']);url=_url(row['url']);_stamp(row['attempted_at'])
  from urllib.parse import urlsplit
  _need(urlsplit(url).hostname.removeprefix('www.')==row['host']or urlsplit(url).hostname.endswith('.'+row['host']),'stored_attempt_source_binding')
+ if 'selected_photo_deferred' in value:
+  receipt=selected_photo_deferral(value['selected_photo_deferred'],row['host'],row['attempted_at'])
+  _need(set(value)=={'outcome','reason','observation_id','source_url','selected_photo_deferred'}
+        and value['outcome']=='unknown' and value['observation_id'] is None and value['source_url'] is None
+        and value['reason']==selected_photo_deferral_reason(receipt),'stored_selected_photo_deferral_binding')
  item=value.get('card_operation')
  if item is None:return
  _need(type(item)is dict and set(item)=={'version','operation_id','state','evidence'}and type(item['version'])is int and item['version']==1 and type(item['operation_id'])is str and re.fullmatch('[0-9a-f]{32}',item['operation_id'])and item['state']in {'pending','resolved'}and type(item['evidence'])is dict,'stored_card_journal_shape')

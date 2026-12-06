@@ -2246,7 +2246,7 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
             offer=next(iter(reversed(pending)))
             proof_host=host_for(offer.url,hosts)
             if not proof_host:raise CatalogueConflict('Selected proof supplier is not configured')
-            proofs=yield scheduled_operation('proof',[proof_host],lambda browser:capture_selected_proofs(store,[position],browser=None,browser_factory=_browser_factory,image_store=image_store,acquisition=admission,control=check,paused=park_slice,attempted=attempted,on_attempt=save_attempts,selected_url=offer.url))
+            proofs=yield scheduled_operation('proof',[proof_host],lambda browser:capture_selected_proofs(store,[position],browser=None,browser_factory=_browser_factory,image_store=image_store,acquisition=admission,control=check,paused=park_slice,attempted=attempted,on_attempt=save_attempts,selected_url=offer.url,job_id=job_id))
             if proofs['paused']:
                 paused=True
                 if proofs.get('deferred_check'):

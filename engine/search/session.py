@@ -66,8 +66,17 @@ _TRANSPORT = ContextVar("supplier_transport", default=None)
 
 class SupplierDeferred(RuntimeError):
     def __init__(self, check):
+        """Retain the public check; legacy callers alone prove no wire outcome."""
         self.check = check
+        self.admission_url = None
         super().__init__(check['reason'])
+
+    @classmethod
+    def from_admission(cls, admission, url):
+        """Bind a denied transport lease to the exact URL before entering the callback."""
+        failure = cls(admission.pair_check())
+        failure.admission_url = url
+        return failure
 
 
 class PersistentSupplierHealth:
@@ -143,7 +152,7 @@ def supplier_transport(url):
         return
     admission = health.store.acquire(health.host(url))
     if not admission.allowed:
-        raise SupplierDeferred(admission.pair_check())
+        raise SupplierDeferred.from_admission(admission, url)
     operation = {'outcome': Outcome.UNKNOWN, 'retry_after': None, 'store': health.store, 'admission': admission,
                  'active': True, 'health': health, 'context': _HEALTH_CONTEXT.get(), 'owner_thread': threading.get_ident()}
     token = _TRANSPORT.set(operation)

@@ -124,6 +124,38 @@ def _navigation(row: dict[str, object], number: int) -> tuple[int, int, float, i
     return number, calls, float(seconds), errors
 
 
+def saved_selected_photo_fields(row, job_id):
+    """Keep typed, same-job photo deferrals in an interrupted report without replay or catalogue reads."""
+    from .search.catalogue_observation_storage import validate_stored_attempt
+
+    product = row.get('catalogue_product_id')
+    revision = row.get('catalogue_revision')
+    events = row.get('catalogue_refresh_attempts')
+    if (type(product) is not str or re.fullmatch('[a-f0-9]{64}', product) is None
+            or type(revision) is not int or revision <= 0 or type(events) is not list):
+        return {}
+    kept = []
+    row_fields = {'host', 'url', 'attempted_at', 'catalogue_attempt_id', 'catalogue_attempt_revision'}
+    payload_fields = {'outcome', 'reason', 'observation_id', 'source_url', 'selected_photo_deferred'}
+    for event in events:
+        if type(event) is not dict or set(event) != row_fields | payload_fields:
+            continue
+        receipt = event['selected_photo_deferred']
+        if (type(receipt) is not dict or receipt.get('job_id') != job_id
+                or type(event['catalogue_attempt_id']) is not int or event['catalogue_attempt_id'] <= 0
+                or type(event['catalogue_attempt_revision']) is not int
+                or not 0 < event['catalogue_attempt_revision'] <= revision):
+            continue
+        try:
+            validate_stored_attempt({key: event[key] for key in payload_fields}, event)
+        except (KeyError, ValueError, TypeError):
+            continue
+        kept.append(deepcopy(event))
+    if not kept:
+        return {}
+    return dict(catalogue_product_id=product, catalogue_revision=revision, catalogue_refresh_attempts=kept)
+
+
 def build_lease_loss_reports(
     request: dict[str, object], snapshot: dict[str, object],
 ) -> list[tuple[str, str, bytes]]:
@@ -181,7 +213,9 @@ def build_lease_loss_reports(
             report_row = bounded({key: stored[key] for key in (
                 'candidates', 'offers', 'catalogue_product_id', 'source_checks', 'metrics',
             ) if key in stored})
-            retained_bytes += len(canonical(report_row))
+            selected_photo = bounded(saved_selected_photo_fields(stored, snapshot.get('job_id')))
+            data.update(selected_photo)
+            retained_bytes += len(canonical(report_row)) + len(canonical(selected_photo))
             _require(retained_bytes <= MAX_JSON, 'saved_report_rows_too_large')
             data.update(candidates=saved_candidates(report_row),
                         source_checks=_source_checks(report_row), research_reason=LEASE_LOSS_REASON)

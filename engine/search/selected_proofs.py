@@ -69,11 +69,12 @@ def selected_for_report(offers,position):
     from types import SimpleNamespace
     return final_offers(SimpleNamespace(all_offers=offers,offers=offers,position=position))
 
-def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=None,control=lambda:None,paused=lambda:False,max_attempts=6,attempted=None,on_attempt=lambda urls:None,selected_url=None,browser_factory=None,recorded_refresh=False):
+def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=None,control=lambda:None,paused=lambda:False,max_attempts=6,attempted=None,on_attempt=lambda urls:None,selected_url=None,browser_factory=None,recorded_refresh=False,job_id=None):
     """Collect missing selected photos within the ordinary or scheduled publication policy.
 
     Scheduled photo capture shares the recorded-price claim and commit path.
     Other callers keep their acquisition lease and ordinary card journal.
+    A native research job ID binds diagnostic-only evidence for denied transport.
     """
     import time,uuid
     from contextlib import nullcontext
@@ -84,6 +85,11 @@ def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=No
     from .session import SupplierDeferred
     if type(recorded_refresh) is not bool or recorded_refresh and (acquisition is not None or browser_factory is not None):
         raise ValueError('Recorded proof refresh requires its scheduled browser and claim')
+    if job_id is not None:
+        import re
+        if (recorded_refresh or acquisition is None or type(job_id) is not str
+                or re.fullmatch('[a-f0-9]{12}', job_id) is None):
+            raise ValueError('Selected photo job requires ordinary acquisition ownership')
     if type(max_attempts) is not int or not 3<=max_attempts<=6:raise ValueError('Invalid selected proof budget')
     if selected_url is not None and (type(selected_url)is not str or len(positions)!=1):raise ValueError('Invalid selected proof target')
     report=[]
@@ -103,7 +109,7 @@ def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=No
             if offer is None:break
             control();attempted.add(offer.url);on_attempt(attempted);control();reference=offer.catalogue_ref['observation_id'];host=next(h['host'] for h in product['heads'] if h['current']['observation_id']==reference)
             payload=product['identity'];canonical=ProductIdentity(**{**payload,'features':tuple(tuple(v) for v in payload['features'])})
-            started=time.time();reason='';observed=None
+            started=time.time();reason='';observed=None;photo_deferral=None
             operation_id=uuid.uuid4().hex
             if recorded_refresh:
                 refresh = RecordedRefresh(canonical.key, host, offer.url, reference, operation_id, started)
@@ -114,7 +120,11 @@ def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=No
                 reason = scheduled_attempt['reason']
                 control()
             else:
-                control();admitted=store.card_operation(canonical.key,host,offer.url,operation_id=operation_id,acquisition=acquisition)
+                journal_owner = (
+                    dict(selected_photo_job_id=job_id, generation=acquisition.generation)
+                    if job_id is not None else None
+                )
+                control();admitted=store.card_operation(canonical.key,host,offer.url,operation_id=operation_id,acquisition=acquisition,evidence=journal_owner)
                 if not admitted['allowed']:
                     reason='Сохранённый неопределённый исход этой страницы запрещает автоматический повтор снимка'
                     failures.append(dict(url=offer.url,reason=reason))
@@ -127,8 +137,17 @@ def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=No
                     with browser_factory() if browser_factory is not None else nullcontext(browser) as owned_browser:
                         control()
                         observed=capture_and_publish(store,canonical,position,offer.url,browser=owned_browser,image_store=image_store,photo_only=True,acquisition=acquisition,supplier_host=host,observation_id=operation_id)
-                except SupplierDeferred:
+                except SupplierDeferred as error:
                     reason='Получение дополнительного снимка отложено поставщиком'
+                    if job_id is not None and acquisition is not None and error.admission_url==offer.url:
+                        from .catalogue import safe_deferred_check
+                        try:
+                            deferred=safe_deferred_check(error.check,host)
+                        except (ValueError, TypeError):
+                            pass  # Legacy or incomplete evidence stays generic.
+                        else:
+                            photo_deferral=dict(job_id=job_id,operation_id=operation_id,
+                                                stage='supplier_admission',request_sent=False,check=deferred)
                 except CataloguePublicationError:
                     raise # Source/price/unit/identity publication failure is not a photo warning.
                 except Exception as failure:
@@ -148,7 +167,7 @@ def capture_selected_proofs(store,positions,*,browser,image_store,acquisition=No
             if not ready:
                 text=reason or 'Текущий снимок и допустимая цена выбранного источника не подтверждены'
                 if not recorded_refresh:
-                    store.record_refresh_attempt(canonical.key,host,offer.url,attempted_at=time.time(),outcome='unknown',reason=PROOF_FAILURE+text,acquisition=acquisition)
+                    store.record_refresh_attempt(canonical.key,host,offer.url,attempted_at=time.time(),outcome='unknown',reason=PROOF_FAILURE+text,acquisition=acquisition,photo_deferral=photo_deferral)
                 failures.append(dict(url=offer.url,reason=text))
             if selected_url is not None:break
         control();product=store.lookup(identity)

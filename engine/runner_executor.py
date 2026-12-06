@@ -15,7 +15,7 @@ from .runner_protocol import canonical,digest,manifest,command,ProtocolError,MAX
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REASON, SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
 from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR
-from .runner_saved_reports import saved_candidates as _saved_catalogue_candidates
+from .runner_saved_reports import saved_candidates as _saved_catalogue_candidates, saved_selected_photo_fields
 class RunnerExecutionError(ValueError):pass
 
 # Global research policy: 27 minutes acquisition + 3 minutes finalization
@@ -492,6 +492,8 @@ class NativeResearchRunner:
      data.update(offers=[] if saved_report else row.get('offers',[]),
                  candidates=_saved_catalogue_candidates(row) if saved_report else row.get('candidates',[]),
                  source_checks=row.get('source_checks',[]),research_status=row.get('status',''),research_reason=row.get('reason',''))
+     if saved_report:
+      data.update(saved_selected_photo_fields(row,job))
      navigation=row.get('metrics',{}).get('stages',{}).get('navigation')
      if navigation:
       navigation_timings.append((position.number,navigation['calls'],navigation['seconds'],navigation['errors']))

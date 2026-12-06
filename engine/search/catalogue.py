@@ -106,6 +106,40 @@ def supplier_defer_reason(check):
  reason='Карточка пока проверяется другим процессом' if check['reason_code']=='supplier_probe_in_progress' else 'Проверка поставщика отложена: '+labels.get(check['failure_code'],'временная недоступность сайта')
  return reason
 
+
+def selected_photo_deferral(value, host, attempted_at):
+    """Validate a no-send receipt without assigning any card-operation state."""
+    if (type(value) is not dict or set(value) != {'job_id', 'operation_id', 'stage', 'request_sent', 'check'}
+            or type(value['job_id']) is not str or re.fullmatch('[a-f0-9]{12}', value['job_id']) is None
+            or type(value['operation_id']) is not str or re.fullmatch('[a-f0-9]{32}', value['operation_id']) is None
+            or value['stage'] != 'supplier_admission' or value['request_sent'] is not False):
+        raise ValueError('Invalid selected photo deferral')
+    check = safe_deferred_check(value['check'], host)
+    if check['deferred_at'] > attempted_at:
+        raise ValueError('Selected photo deferral postdates journal event')
+    return {**value, 'check': check}
+
+
+def selected_photo_deferral_reason(receipt):
+    """Render validated admission evidence for existing journal and matrix columns."""
+    from datetime import UTC, datetime
+
+    check = receipt['check']
+    reason = (
+        f"selected_proof_failed: {supplier_defer_reason(check)}. "
+        f"Допуск поставщика ({check['reason_code']}); запрос не отправлен. "
+        f"Задание {receipt['job_id']}, операция {receipt['operation_id']}."
+    )
+    if check['failure_code']:
+        reason += f" Предыдущая причина: {check['failure_code']}."
+    if check['retry_at'] is not None:
+        try:
+            retry = datetime.fromtimestamp(check['retry_at'], tz=UTC).isoformat(timespec='seconds')
+        except (ValueError, OverflowError, OSError):
+            return reason
+        reason += f" Следующий допуск не ранее {retry}."
+    return reason
+
 def _host(value):
  _text(value,253)
  if value!=value.lower().removeprefix('www.') or not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?',value):raise ValueError('Invalid supplier host')
@@ -1093,13 +1127,18 @@ class CatalogueStore:
 
  def record_refresh_attempt(self,product_id,host,url,*,attempted_at,outcome,reason='',observation_id=None,acquisition=None,
                             recorded_refresh: RecordedRefresh | None = None, supplier_timeout: dict | None = None, capture_failure: dict | None = None,
-                            scheduled: ScheduledRefreshAttempt | None = None):
+                            scheduled: ScheduledRefreshAttempt | None = None, photo_deferral: dict | None = None):
   """Journal a witnessed result, with fresh hard authority for scheduled progress only."""
   _host(host);url=_url(url);_stamp(attempted_at);_text(reason,2048,empty=True)
   if outcome not in {'observed','network_error','parse_error','account_error','cancelled','unknown'}:raise ValueError('Invalid refresh outcome')
   if (outcome=='observed')!=(observation_id is not None):raise ValueError('Observed attempt needs actual observation')
   if (supplier_timeout is not None or capture_failure is not None) and recorded_refresh is None:
    raise ValueError('Failure detail requires a recorded refresh')
+  if photo_deferral is not None:
+   if recorded_refresh is not None or scheduled is not None or outcome != 'unknown' or acquisition is None:
+    raise ValueError('Selected photo deferral requires an ordinary owned acquisition')
+   photo_deferral=selected_photo_deferral(photo_deferral,host,attempted_at)
+   reason=selected_photo_deferral_reason(photo_deferral)
   if scheduled is not None:
    if scheduled.refresh != recorded_refresh or not scheduled.entered_adapter:
     raise ValueError('Scheduled progress requires the admitted operation')
@@ -1126,7 +1165,25 @@ class CatalogueStore:
     source=self._observation(row)
     if url not in {source['url'],source['requested_url']}:raise ValueError('Refresh source URL not related to attempt')
     source_url=source['url']
-   revision=self._revision(db);db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',(product_id,host,url,attempted_at,_json(dict(outcome=outcome,reason=reason,observation_id=observation_id,source_url=source_url)),revision))
+   payload=dict(outcome=outcome,reason=reason,observation_id=observation_id,source_url=source_url)
+   if photo_deferral is not None:
+    # Join only to the same reserved operation; do not resolve or retry it.
+    if not self._current_acquisition(db,acquisition,owner=photo_deferral['job_id']):
+     raise CatalogueConflict('Selected photo deferral job ownership differs')
+    operation_id=photo_deferral['operation_id']
+    bound=False
+    for row in db.execute('SELECT payload FROM attempts WHERE product_id=? AND host=? AND url=? ORDER BY id DESC',(product_id,host,url)):
+     previous=self._decode(row['payload'])
+     if (previous.get('selected_photo_deferred') or {}).get('operation_id')==operation_id:
+      raise CatalogueConflict('Selected photo deferral already saved')
+     operation=previous.get('card_operation')
+     if operation and operation.get('operation_id')==operation_id:
+      bound=(operation.get('state')=='pending' and operation.get('evidence')==
+             dict(selected_photo_job_id=photo_deferral['job_id'],generation=acquisition.generation))
+      break
+    if not bound:raise CatalogueConflict('Selected photo deferral operation binding differs')
+    payload['selected_photo_deferred']=photo_deferral
+   revision=self._revision(db);db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',(product_id,host,url,attempted_at,_json(payload),revision))
  def card_operation(self,product_id,host,url,*,operation_id,acquisition=None,evidence=None,resolve=False,new_intent=None):
   """Append-only admission journal in existing attempts; unknown delivery never retries."""
   _host(host);url=_url(url);_digest(product_id)
