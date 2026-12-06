@@ -10,6 +10,7 @@ Cookie сохраняются в файл (data/cache/cookies.json, storage_stat
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from html import escape
 from pathlib import Path
 import json
@@ -36,6 +37,105 @@ _PERSISTENT_PROFILE_HOSTS = {"artem-tools.ru"}
 # Fail closed when neither context nor driver acknowledges shutdown. These rare
 # leases remain owned until engine process exit, rather than racing an orphan.
 _FAILED_PROFILE_LOCKS = []
+_SELECTED_DOCUMENT = ContextVar('selected_card_browser_document', default=None)
+
+
+class SelectedDocumentRefused(ResearchControlError):
+    """Keep a refused point navigation out of supplier failure and fallback logic."""
+
+
+class SelectedDocument:
+    """Bind one exact main document and refuse new documents on other pages."""
+
+    def __init__(self, url: str):
+        """Bind the allowlist to one literal URL and one owned browser page."""
+        self.url = url
+        self.attached = False
+        self.accepted = False
+        self.refused = False
+
+    def restrict_context(self, page):
+        """Stop the first navigation of any other page before Chromium sends it."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        def admit(route):
+            """Keep original-page requests subject to their own CDP guard."""
+            request = route.request
+            if request.is_navigation_request() or request.resource_type == 'document':
+                try:
+                    same_page = request.frame.page == page
+                except PlaywrightError:
+                    same_page = False  # New targets can request a document before their frame exists.
+                if not same_page:
+                    route.abort('blockedbyclient')
+                    return
+            route.continue_()
+
+        page.context.route('**/*', admit)  # The point command owns this context until browser shutdown.
+
+    def attach(self, page, url: str):
+        """Enable interception before goto; the owned page close destroys the session."""
+        from .bounded_cdp import guarded_task, page_cdp
+
+        if self.attached or url != self.url:
+            raise SelectedDocumentRefused('selected_document_binding_differs')
+        self.attached = True
+        channel = page_cdp(page, time.monotonic() + bounded_timeout(2))
+        try:
+            self.restrict_context(page)
+            channel.__enter__()  # The caller closes the page with interception still active.
+            frame = channel.send('Page.getFrameTree', {})['frameTree']['frame']['id']
+            if not isinstance(frame, str) or not frame:
+                raise ValueError('Selected document frame missing')
+            channel.send('Network.setBypassServiceWorker', {'bypass': True})
+
+            async def paused(event):
+                """Continue only the first exact document; abort mismatches before transmission."""
+                request_id = event.get('requestId')
+                if not isinstance(request_id, str) or not request_id:
+                    self.refused = True
+                    return
+                allow = (not self.accepted and not self.refused and event.get('frameId') == frame
+                         and event.get('resourceType') == 'Document' and not event.get('redirectedRequestId')
+                         and event.get('request', {}).get('url') == self.url
+                         and event.get('request', {}).get('method') == 'GET')
+                if allow:
+                    self.accepted = True
+                elif event.get('frameId') == frame:
+                    self.refused = True
+                method = 'Fetch.continueRequest' if allow else 'Fetch.failRequest'
+                fields = {'requestId': request_id}
+                if not allow:
+                    fields['errorReason'] = 'BlockedByClient'
+                try:
+                    await guarded_task(lambda: channel.session.send(method, fields),
+                                       time.monotonic() + 1, controls=False)
+                except Exception:
+                    self.refused = True  # Never disable interception to recover a paused request.
+
+            channel.session.on('Fetch.requestPaused', paused)
+            channel.send('Fetch.enable', {'patterns': [
+                {'urlPattern': '*', 'resourceType': 'Document', 'requestStage': 'Request'},
+            ]})
+        except ResearchControlError:
+            raise
+        except Exception as error:
+            raise SelectedDocumentRefused('selected_document_guard_unavailable') from error
+
+    def verify(self, actual: str):
+        """Require one admitted document and no refused main navigation through capture."""
+        if not self.accepted or self.refused or actual != self.url:
+            raise SelectedDocumentRefused('selected_document_not_confirmed')
+
+
+@contextmanager
+def selected_browser_document(url: str):
+    """Limit only the current point capture; ordinary Browser callers retain existing behavior."""
+    token = _SELECTED_DOCUMENT.set(SelectedDocument(url))
+    try:
+        yield
+    finally:
+        _SELECTED_DOCUMENT.reset(token)
 
 
 def _recover_native_document(page,trace,requested_url):
@@ -377,6 +477,8 @@ class Browser:
             launch_kwargs["channel"] = browser_channel
         self._browser = self._pw.chromium.launch(**launch_kwargs)
         kwargs = dict(locale="ru-RU", viewport={"width": 1366, "height": 900})
+        if _SELECTED_DOCUMENT.get() is not None:
+            kwargs['service_workers'] = 'block'
         # Installed Chrome must keep its native UA. Advertising the bundled Chromium
         # version while using a newer Chrome binary is an obvious anti-bot fingerprint.
         if not browser_channel:
@@ -512,6 +614,8 @@ class Browser:
                     "viewport": {"width": 1366, "height": 900},
                     "timeout": _budget_ms(30000),
                 }
+                if _SELECTED_DOCUMENT.get() is not None:
+                    launch['service_workers'] = 'block'
                 if settings.browser_channel.strip():
                     launch["channel"] = settings.browser_channel.strip()
                 if settings.browser_proxy_server.strip():
@@ -539,6 +643,9 @@ class Browser:
 
         from . import supplier_methods as methods
         grant=methods.selected(url)
+        point = _SELECTED_DOCUMENT.get()
+        if point is not None and (point.url != url or grant is None or grant['method'] != 'browser'):
+            raise SelectedDocumentRefused('selected_document_method_unavailable')
         started = time.monotonic()
         ready = False
         page_timeout = max(1, int(bounded_timeout(20, minimum=3) * 1000))
@@ -557,6 +664,8 @@ class Browser:
         failed_goto = None
         card_failure_code = None
         try:
+            if point is not None:
+                point.attach(page, url)
             trace.attach(page)
             page.set_default_timeout(page_timeout)
             # Chromium can stall a waiting close during a navigation commit.
@@ -626,10 +735,14 @@ class Browser:
                         diagnostic.freeze(diagnostic_outcome)
                 response_status=response.status if response else None
                 document_url=str(response.url)if response else ''
+                if point is not None:
+                    point.verify(document_url)
                 trace.commit(getattr(response,'url',None),response_status)
                 methods.response(grant,response_status)
             except PlaywrightError as error:
                 trace.attempt_error(error)
+                if point is not None:
+                    raise SelectedDocumentRefused('selected_document_navigation_failed') from error
                 if watch_navigation_timeout and error is failed_goto and isinstance(error, NavigationTimeout):
                     note_navigation_timeout_document(error, trace.navigation_timeout_document(url))
                 _supplier_failure(error, url, 'supplier_navigation')
@@ -668,6 +781,8 @@ class Browser:
             ready = True
             record_stage("navigation", time.monotonic() - started)
             yield page
+            if point is not None:
+                point.verify(page.url)
             methods.current(grant,url)
         except BaseException as error:
             primary = error
@@ -683,7 +798,7 @@ class Browser:
                     primary.add_note('Passive trace cleanup control: ' + type(detach_control).__name__)
             trace.point('page_close_start')
             try:
-                page.close(run_before_unload=True)
+                page.close(run_before_unload=point is None)
             except BaseException as cleanup:
                 discard_recorded_capture_failure()
                 cleanup_error = cleanup

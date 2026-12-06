@@ -328,6 +328,11 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
     price_on_request = bool(quote_only and not identity_reason and observation.state == 'unpriced')
     bounded_timeout(1) # Cancellation after capture/upload forbids publication.
     review = {'source_review': source_review} if source_review is not None else {}
+    point = _POINT_PHOTO_PUBLICATION.get()
+    if point is not None:
+        _, point_guard = point
+        expected_head, confirm_locked = point_guard(observation, found, facts.get('rendered_source'))
+        review.update(expected_head=expected_head, confirm_point_locked=confirm_locked)
     store.append_observation(identity.key,observation,acquisition=acquisition,
                              coverage_status='found' if found else 'review',price_on_request=price_on_request, **review)
     if store.resolve_observation(identity.key,observation.observation_id) is None:
@@ -627,6 +632,31 @@ def _neutral_facts(record, requested_url, root):
 _NATIVE_SOURCE_PRICE: ContextVar[Literal['ordinary', 'recorded'] | None] = ContextVar(
     'catalogue_native_source_price', default=None,
 )
+_POINT_PHOTO_PUBLICATION: ContextVar[tuple[str, Callable] | None] = ContextVar('catalogue_point_photo_publication', default=None)
+
+
+@contextmanager
+def point_photo_publication(url, guard):
+    """Require the point command's exact photo/price and control checks before native publication."""
+    token = _POINT_PHOTO_PUBLICATION.set((url, guard))
+    try:
+        yield
+    finally:
+        _POINT_PHOTO_PUBLICATION.reset(token)
+
+
+def require_point_card_url(actual, requested):
+    """Keep redirects outside explicit point mode's exact source before accepting frame or photo."""
+    point = _POINT_PHOTO_PUBLICATION.get()
+    if point is not None and (actual != point[0] or requested != point[0]):
+        raise CataloguePublicationError('catalogue_source_binding_invalid')
+
+
+def require_point_capture(snapshot):
+    """Recheck the captured URL before parsing only for a scoped one-card capture."""
+    if _POINT_PHOTO_PUBLICATION.get() is not None:
+        captured = snapshot.facts()
+        require_point_card_url(captured['url'], captured['requested_url'])
 
 
 @contextmanager

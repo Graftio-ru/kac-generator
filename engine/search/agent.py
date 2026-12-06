@@ -2555,6 +2555,8 @@ def _capture_rendered_card(browser,url,requested_url,supplier_host,expected_type
             _reject_card(requested_url, "redirect_unconfirmed", "адрес страницы не совпадает с адресом загруженного документа")
             return None
         actual_url = document_url or current_url
+        from .catalogue_producer import require_point_card_url
+        require_point_card_url(actual_url, requested_url)
         if not current_url or urlparse(str(getattr(page,'url',''))).scheme not in {'http','https'}:
             _reject_card(requested_url,'redirect_unconfirmed','страница не является HTTP-карточкой поставщика')
             return None

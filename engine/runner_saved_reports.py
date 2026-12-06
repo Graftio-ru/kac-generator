@@ -9,7 +9,7 @@ from copy import deepcopy
 import math
 import re
 
-from .runner_protocol import MAX_JSON, bounded, canonical, command
+from .runner_protocol import MAX_JSON, SELECTED_CARD_PHOTO, bounded, canonical, command
 
 LEASE_LOSS_REASON = (
     'Проверка прервана: выполнение задания на рабочем узле не подтверждено. '
@@ -174,6 +174,8 @@ def build_lease_loss_reports(
     from .builders.research_package import build_research_package
 
     envelope = command(request)
+    if envelope['kind'] == SELECTED_CARD_PHOTO:
+        return _build_saved_point_reports(envelope,snapshot)
     _require(envelope['kind'] == 'research', 'saved_report_command_not_research')
     payload = envelope['payload']
     _require(type(payload.get('acquisition_mode')) is str
@@ -237,4 +239,28 @@ def build_lease_loss_reports(
         ('supplier-research-summary.xlsx',
          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', workbook),
         ('supplier-research-package.zip', 'application/zip', package),
+    ]
+
+
+def _build_saved_point_reports(envelope, snapshot):
+    """Render the exact acknowledged point intent without using live quotes or unavailable PNG bytes."""
+    from .builders.research_package import build_research_package
+    from .builders.research_report_xlsx import build_research_report
+    from .schemas import PositionIn, ResearchReportRequest
+    from .search.catalogue_projection import saved_catalogue_report_scope
+    from .selected_card_photo_receipt import receipt_text, require_receipt
+
+    receipt=require_receipt(envelope,snapshot,snapshot['job_id'],terminal=True)
+    position=PositionIn.model_validate(envelope['payload']['positions'][0])
+    reason=f'{LEASE_LOSS_REASON} Последняя сохранённая стадия: {receipt_text(receipt)}'
+    row=position.model_dump(mode='json')
+    row.update(offers=[],candidates=[],research_target=3,catalogue_read=True,
+               research_status='partial',research_reason=reason)
+    report=ResearchReportRequest.model_validate({'positions':[row]})
+    with saved_catalogue_report_scope():
+        workbook=build_research_report(report,interruption_reason=LEASE_LOSS_REASON)
+        package=build_research_package(report,standalone_workbook=workbook,interruption_reason=LEASE_LOSS_REASON)
+    return [
+        ('supplier-research-summary.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',workbook),
+        ('supplier-research-package.zip','application/zip',package),
     ]

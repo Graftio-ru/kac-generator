@@ -3905,6 +3905,39 @@ class KnownNewCaptureRequest(KnownCardsCreateRequest):
     reason: str = Field(min_length=1, max_length=512, strict=True)
 
 
+class SelectedCardPhotoRequest(BaseModel):
+    """Request a fresh observation for one particular current catalogue head."""
+
+    model_config = {"extra": "forbid"}
+    position: PositionIn
+    url: str = Field(min_length=1, max_length=4096, strict=True)
+    product_id: str = Field(pattern=r'^[a-f0-9]{64}$', strict=True)
+    observation_id: str = Field(pattern=r'^[a-f0-9]{32}$', strict=True)
+    expected_revision: int = Field(ge=1, lt=2**63, strict=True)
+
+
+@app.post('/research/cards/selected-photo')
+def create_selected_card_photo(req: SelectedCardPhotoRequest, request: Request) -> dict[str, str]:
+    """Queue an authenticated idempotent point command without touching a supplier on CONTROL."""
+    from .runner_control import DispatchError
+    from .runner_protocol import SELECTED_CARD_PHOTO, ProtocolError
+    from .server_auth import approval_actor
+
+    if not _remote_control():
+        raise HTTPException(409, 'remote_execution_required')
+    payload = req.model_dump(mode='json', exclude={'position'})
+    payload['positions'] = [req.position.model_copy(update={'offers': []}).model_dump(mode='json')]
+    try:
+        actor = approval_actor()
+        envelope = {'version': 1, 'kind': SELECTED_CARD_PHOTO, 'payload': payload}
+        job_id = _runner_store().enqueue(envelope, request.headers.get('Idempotency-Key'), actor)
+    except ProtocolError as error:
+        raise HTTPException(422, str(error)) from None
+    except DispatchError as error:
+        raise HTTPException(409, str(error)) from None
+    return {'job_id': job_id}
+
+
 @app.post('/research/cards/new')
 def create_new_known_capture(req: KnownNewCaptureRequest, request: Request) -> dict[str, str]:
     """Queue a distinct user action with server-selected identity, source and expiry.

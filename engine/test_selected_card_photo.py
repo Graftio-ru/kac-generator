@@ -1,0 +1,500 @@
+"""Exercise the selected-card command through native CONTROL, RUNNER and cold export."""
+
+import asyncio
+import hashlib
+import json
+import time
+from uuid import uuid4
+from contextlib import contextmanager, ExitStack
+from io import BytesIO
+from unittest import TestCase
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from httpx import ASGITransport, AsyncClient
+from openpyxl import load_workbook
+from PIL import Image
+
+from engine import app, server_auth, supplier_methods
+from engine.runner_control import RunnerControl
+from engine.runner_executor import DirectControl, NativeResearchRunner
+from engine.search import agent, http_card, whitelist
+from engine.search.card_batch import CardSnapshot
+from engine.search.product_identity import rendered_identity
+from engine.search.session import PersistentSupplierHealth, transport_started
+from engine.search.supplier_health_store import Outcome, SupplierHealthStore
+from engine import test_native_photo_checkpoint, test_selected_catalogue_proofs
+
+KEY = 'selected-card-photo-fixture-01'
+SEAL = 'a' * 64
+
+
+class PointControl(DirectControl):
+    """Observe actual durable ACKs and optionally interrupt one exact stage."""
+
+    def __init__(self, control, stop_at=None):
+        """Keep the CONTROL transaction real and add a single synthetic fault."""
+        super().__init__(control)
+        self.receipts = []
+        self.stop_at = stop_at
+
+    def action(self, job, action, token, fence, **fields):
+        """Verify cold checkpoint identity and simulate a lost ACK or cancellation."""
+        if action == 'checkpoint':
+            receipt = fields['public_snapshot']['rows'][0]['selected_card_photo']
+            if self.stop_at == 'cancel' and receipt['reason_code'] == 'transport_outcome_unknown':
+                self.control.cancel(job)
+        result = super().action(job, action, token, fence, **fields)
+        if action == 'checkpoint':
+            cold = RunnerControl(self.control.root, SEAL).public(job)
+            self.receipts.append(cold['rows'][0]['selected_card_photo'])
+            if self.stop_at == 'lost_ack' and receipt['reason_code'] == 'transport_outcome_unknown':
+                raise TimeoutError('synthetic acknowledged delivery loss')
+        return result
+
+
+class SelectedCardPhotoTests(TestCase):
+    """Exercise the actual ASGI route and the native queued envelope."""
+
+    def test_exact_card_request_has_a_control_entry(self):
+        """The explicit endpoint validates a closed request before enqueuing any work."""
+        response = self.http('POST', '/research/cards/selected-photo', {})
+        self.assertEqual(response.status_code, 422)
+
+    def http(self, method, path, body=None):
+        """Call the installed app using in-process ASGI and no socket."""
+        async def submit():
+            """Invoke the exact CONTROL route with a stable human idempotency key."""
+            async with AsyncClient(transport=ASGITransport(app=app.app), base_url='http://control.test') as client:
+                return await client.request(method, path, json=body, headers={'Idempotency-Key': KEY})
+        return asyncio.run(submit())
+
+    def prepare(self, *, kind=None, stop_at=None):
+        """Set up ephemeral native source, health and dispatch stores under the audit guard."""
+        stack = self.enterContext(ExitStack())
+        seeds = test_selected_catalogue_proofs.SelectedProofTests()
+        seeds.setUp()
+        self.addCleanup(seeds.doCleanups)
+        source = seeds.source(0, 130)
+        other = seeds.source(1, 200, photo=True)
+        if kind == 'pending':
+            seeds.store.card_operation(seeds.identity.key, 's0.test', source.url,
+                                       operation_id='b' * 32, acquisition=seeds.admission)
+        self.assertTrue(seeds.store.finish_acquisition(seeds.admission))
+        revision = seeds.store.read_snapshot([seeds.identity])['revision']
+        payload = dict(position=seeds.p.model_dump(mode='json'), url=source.url, product_id=seeds.identity.key,
+                       observation_id=source.observation_id, expected_revision=revision)
+        if kind == 'stale':
+            payload['expected_revision'] -= 1
+        if kind == 'foreign':
+            payload['url'] = other.url
+        root = seeds.root
+        control = RunnerControl(root / 'control', SEAL, lease_seconds=1800)
+        observer = PointControl(control, stop_at)
+        test_native_photo_checkpoint.NativePhotoCheckpointTests.set_power(control, 'start', 'running')
+        stack.enter_context(patch.object(app, '_remote_control', return_value=True))
+        stack.enter_context(patch.object(app, '_runner_store', return_value=control))
+        stack.enter_context(patch.object(app, '_catalogue_store', return_value=seeds.store))
+        stack.enter_context(patch.object(server_auth, 'approval_actor', return_value='server-basic:fixture'))
+        stack.enter_context(patch.object(app, 'RESEARCH_JOB_DIR', root / 'native'))
+        stack.enter_context(patch.object(app, 'CACHE_DIR', root))
+        stack.enter_context(patch.object(agent, 'CACHE_DIR', root))
+        stack.enter_context(patch.object(http_card, 'CACHE_DIR', root))
+        suppliers = root / 'suppliers.md'
+        suppliers.write_text('| ООО Проверочный продавец | | 7707083893 | https://s0.test |\n')
+        stack.enter_context(patch.object(whitelist, 'SUPPLIERS_FILE', suppliers))
+        for name in ('_BY_HOST','_ACTIVE_HOSTS','_ACTIVE_SOURCE_SHA','_PRIMARY_REFERENCE_REVISION'):
+            stack.enter_context(patch.object(whitelist, name, getattr(whitelist, name)))
+        self.assertIsNotNone(whitelist.seller_reference_for(source.url))
+        stack.enter_context(patch('engine.builders.research_package.CACHE_DIR', root))
+        stack.enter_context(patch('engine.search.whitelist.whitelist_hosts', return_value=seeds.hosts))
+        stack.enter_context(patch.object(supplier_methods, 'selected',
+                                         return_value=dict(host='s0.test', method='browser', revision=1)))
+        self.health_now = time.time()
+        def supplier_clock():
+            """Advance the disposable admission journal without waiting in real time."""
+            return self.health_now
+
+        what = SupplierHealthStore(root / 'supplier_health.sqlite3', cooldown_seconds=60, clock=supplier_clock)
+        if kind == 'cooldown':
+            admission = what.acquire('s0.test')
+            self.assertTrue(what.finish(admission, Outcome.NETWORK_TIMEOUT))
+        def fixture_health(hosts):
+            """Use the configured supplier admission logic with a disposable health journal."""
+            return PersistentSupplierHealth(what, hosts)
+
+        stack.enter_context(patch('engine.selected_card_photo.PersistentSupplierHealth', side_effect=fixture_health))
+        stack.enter_context(patch('engine.search.card_batch.extract_batch', side_effect=AssertionError('model forbidden')))
+        stack.enter_context(patch('engine.llm.complete_json', side_effect=AssertionError('model forbidden')))
+        self.browser = stack.enter_context(patch.object(app, '_browser_factory'))
+        self.render = stack.enter_context(patch.object(agent, '_capture_rendered_card',
+                                                        side_effect=AssertionError('unexpected supplier I/O')))
+        return seeds, source, control, observer, payload
+
+    def enqueue(self, payload):
+        """Verify exact duplicate idempotency and conflicting input at normal CONTROL."""
+        response = self.http('POST', '/research/cards/selected-photo', payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.http('POST', '/research/cards/selected-photo', payload).json(), response.json())
+        changed = {**payload, 'expected_revision': payload['expected_revision'] + 1}
+        self.assertEqual(self.http('POST', '/research/cards/selected-photo', changed).status_code, 409)
+        return response.json()['job_id']
+
+    def execute(self, seeds, control, observer, job):
+        """Run the actual winning claim and clean up its in-process native store."""
+        claim = control.claim('fixture-runner', SEAL)
+        self.assertEqual(claim['job_id'], job)
+        runner = NativeResearchRunner(seeds.root / 'runner', observer, app, heartbeat_seconds=1000)
+        try:
+            return runner.execute(claim, SEAL)
+        finally:
+            app._research_store().close()
+            app.RESEARCH_JOBS.pop(job, None)
+            app._RESEARCH_INPUTS.pop(job, None)
+
+    def exports(self, control, job):
+        """Stop the disposable RUNNER lifecycle and read only the cold CONTROL HTTP artifacts."""
+        test_native_photo_checkpoint.NativePhotoCheckpointTests.set_power(control, 'stop', 'stopped')
+        cold = RunnerControl(control.root, SEAL)
+        with (patch.object(app, '_catalogue_store', side_effect=AssertionError('cold catalogue access')),
+              patch.object(app, '_runner_store', return_value=cold)):
+            public = self.http('GET', f'/research/{job}').json()
+            files = {item['name']: self.http('GET', item['url']).content for item in public['downloads']}
+        return public, files
+
+    def assert_export_reason(self, files, job, receipt):
+        """Check exact durable job/operation status in standalone and packaged native XLSX."""
+        with ZipFile(BytesIO(files['supplier-research-package.zip'])) as archive:
+            packed_workbook = archive.read('supplier-research-summary.xlsx')
+        for raw in (files['supplier-research-summary.xlsx'], packed_workbook):
+            book = load_workbook(BytesIO(raw))
+            try:
+                content = ' '.join(str(cell.value) for row in book['Позиции'] for cell in row if cell.value)
+                self.assertIn(receipt['reason_code'], content)
+                self.assertIn(job, content)
+                self.assertIn(receipt['operation_id'] or 'не выделена', content)
+            finally:
+                book.close()
+
+    def refusal(self, kind, expected, *, stop_at=None):
+        """Run a no-send case end to end and verify there is no leaked quote."""
+        seeds, source, control, observer, payload = self.prepare(kind=kind, stop_at=stop_at)
+        job = self.enqueue(payload)
+        ack = self.execute(seeds, control, observer, job)
+        public, files = self.exports(control, job)
+        self.assertEqual(ack['state'], 'cancelled' if stop_at == 'cancel' else 'done')
+        self.assertIs(public['partial'], True)
+        self.assertIs(public['business_complete'], False)
+        row, = public['rows']
+        receipt = row['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], expected, receipt)
+        self.assertIs(receipt['request_sent'], False)
+        self.assertEqual(row['offers'], [])
+        self.assertEqual(row['candidates'], [])
+        self.assertEqual(receipt, observer.receipts[-1])
+        self.assert_export_reason(files, job, receipt)
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+        return receipt
+
+    def test_stale_selection_refuses_without_reservation(self):
+        """A changed catalogue revision must fail before any operation ID is reserved."""
+        self.assertIsNone(self.refusal('stale', 'selected_card_stale')['operation_id'])
+
+    def test_foreign_head_refuses_without_reservation(self):
+        """A valid observation ID cannot authorize a different canonical card URL."""
+        self.assertIsNone(self.refusal('foreign', 'selected_card_stale')['operation_id'])
+
+    def test_pending_refuses_without_reservation(self):
+        """An unknown earlier operation stays pending and receives no replay authority."""
+        self.assertIsNone(self.refusal('pending', 'card_pending_unknown')['operation_id'])
+
+    def test_cooldown_durable_without_browser(self):
+        """The actual admission deferral carries exact no-send and prior transport evidence."""
+        receipt = self.refusal('cooldown', 'supplier_cooldown')
+        self.assertIsNotNone(receipt['operation_id'])
+        self.assertEqual(receipt['supplier_check']['failure_code'], 'network_timeout')
+        self.assertGreater(receipt['supplier_check']['retry_at'], receipt['supplier_check']['deferred_at'])
+
+    def test_cancellation_after_reservation_closes_without_supplier(self):
+        """A fresh same-fence cancellation is persisted with the allocated ID and cold exports."""
+        self.assertIsNotNone(self.refusal(None, 'selected_card_cancelled', stop_at='cancel')['operation_id'])
+
+    def assert_followup_to_proven_no_send(self, *, kind=None, stop_at=None):
+        """A new independently authorized job reaches capture after a proven no-send."""
+        seeds, source, control, observer, payload = self.prepare(kind=kind, stop_at=stop_at)
+        first = self.enqueue(payload)
+        self.execute(seeds, control, observer, first)
+        public, files = self.exports(control, first)
+        earlier = public['rows'][0]['selected_card_photo']
+        self.assertEqual(earlier['reason_code'], 'supplier_cooldown' if kind else 'selected_card_cancelled')
+        self.assertIs(earlier['request_sent'], False)
+        self.assert_export_reason(files, first, earlier)
+        operation = self.last_journal_operation(seeds, earlier['operation_id'])
+        self.assertEqual(operation['state'], 'resolved')
+        self.assertEqual(operation['evidence']['basis'], 'selected_card_proven_presend')
+        self.assertEqual(operation['evidence']['selected_photo_job_id'], first)
+        self.assertEqual(operation['evidence']['reason_code'], earlier['reason_code'])
+        self.assertIs(operation['evidence']['request_sent'], False)
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+        self.health_now += 61
+        observer.stop_at = None
+        test_native_photo_checkpoint.NativePhotoCheckpointTests.set_power(control, 'start', 'running')
+        app._RESEARCH_STORES.pop(app.RESEARCH_JOB_DIR.resolve())
+        payload['expected_revision'] = seeds.store.read_snapshot([seeds.identity])['revision']
+        with patch(__name__ + '.KEY', 'new-authorized-selected-card-job'):
+            second = self.enqueue(payload)
+        self.assertNotEqual(first, second)
+        self.use_render_fixture(seeds, source)
+        self.execute(seeds, control, observer, second)
+        public, files = self.exports(control, second)
+        current = public['rows'][0]['selected_card_photo']
+        self.assertEqual(current['reason_code'], 'selected_card_observed')
+        self.assertNotEqual(earlier['operation_id'], current['operation_id'])
+        self.assert_export_reason(files, second, current)
+        self.render.assert_called_once()
+
+    def test_new_job_after_cooldown_expiry_can_capture(self):
+        """An expired deferral leaves no unknown operation blocking the next job."""
+        self.assert_followup_to_proven_no_send(kind='cooldown')
+
+    def test_new_job_after_confirmed_presend_cancel_can_capture(self):
+        """A confirmed cancel may close only that point operation before transport."""
+        self.assert_followup_to_proven_no_send(stop_at='cancel')
+
+    def last_journal_operation(self, seeds, operation_id):
+        """Read the latest native transition for the exact point operation."""
+        proof = [row['card_operation'] for row in seeds.store.lookup(seeds.identity)['refresh_attempts']
+                 if row.get('card_operation', {}).get('operation_id') == operation_id]
+        self.assertTrue(proof)
+        return proof[-1]
+
+    def snapshot(self, seeds, source, *, foreign=False):
+        """Generate coherent DOM, dated seller authority and before/after PNG ownership."""
+        url = source.url + '/neighbor' if foreign else source.url
+        title = 'Изделие ABC123'
+        html = (
+            '<main itemscope itemtype="https://schema.org/Product"><h1>Изделие ABC123</h1>'
+            '<div>Артикул:<br><span itemprop="mpn">ABC123</span></div><span itemprop="sku">SELLER789</span>'
+            '<p><span>145 руб.</span> / шт</p>'
+            '<input type="number" name="quantity" value="1" data-price="145">'
+            '<button>Купить</button></main>'
+        )
+        owned = http_card._neutral_owner(html, url)
+        self.assertIsNotNone(owned)
+        mark, stamp = seeds.p.type_mark, time.time() - .02
+
+        def frame(epoch):
+            """Persist an immutable simulated DOM observation with its exact frame reference."""
+            value = dict(version=1, role='main_card_facts', kind='complete', missing_fields=[],
+                         document_url=url, requested_url=url, document_title=title,
+                         main_title=owned['title'], article=owned['article'], owner_text=owned['text'],
+                         purchase_text='', body=owned['text'], owner_bound=True, owner_truncated=False,
+                         body_truncated=False, observed_at=epoch, control_captions=[])
+            value['rendered_source'] = http_card.save_rendered_dom(html, value, url)
+            path = seeds.root / 'main_facts' / (uuid4().hex + '.json')
+            path.parent.mkdir(exist_ok=True)
+            data = json.dumps(value, ensure_ascii=False).encode()
+            path.write_bytes(data)
+            return value, dict(ref=str(path.relative_to(seeds.root)),
+                               sha256=hashlib.sha256(data).hexdigest(), observed_at=epoch)
+
+        before, first = frame(stamp)
+        after, second = frame(stamp+.01)
+        photo = seeds.root / 'fixture-current.png'
+        Image.new('RGB', (32, 24), 'white').save(photo)
+        context = dict(version=1, role='review_context', filename=photo.name,
+                       sha256=hashlib.sha256(photo.read_bytes()).hexdigest(), url=url,
+                       captured_at=stamp+.005, width=32, height=24, document_width=32,
+                       document_height=24, truncated=False)
+        rendered = http_card.rendered_source(before, first, after=after, after_facts=second, context=context)
+        self.assertTrue(http_card.rendered_photo_valid(rendered, context, str(photo)))
+        identity = rendered_identity(url, url, title, mark, mark, seeds.p.name,
+                                     source.supplier_host, observed_at=stamp)
+        identity['rendered_source'] = rendered
+        facts = dict(url=url, requested_url=source.url, supplier_host=source.supplier_host,
+                     expected_type_mark=mark, expected_name=seeds.p.name, expected_unit=seeds.p.unit,
+                     expected_qty=seeds.p.qty, text=owned['text'], purchase_text='', title=title,
+                     main_title=title, page_article=mark, identity_evidence=identity, adapter={},
+                     roll_length=None, captured_at=stamp, main_facts=first, rendered_source=rendered,
+                     readiness_kind='complete', missing_fields=[], document_body=owned['text'],
+                     screenshot_context=str(photo), context_capture_evidence=context,
+                     context_capture_review_reason='', capture_transport='rendered',
+                     seller_reference_snapshot=whitelist.capture_seller_reference(url, stamp))
+        return CardSnapshot.create(facts, time.monotonic()+30)
+
+    def test_exact_capture_and_png_reach_both_cold_workbooks(self):
+        """Capture a changed current price by the native producer and report only that exact card."""
+        seeds, source, control, observer, payload = self.prepare()
+
+        def render(_browser, url, *_args, **_kwargs):
+            """Enter the same transport callback as Browser.page, then return controlled render bytes."""
+            transport_started('supplier_navigation', url)
+            return self.snapshot(seeds, source)
+
+        self.render.side_effect = render
+        job = self.enqueue(payload)
+        ack = self.execute(seeds, control, observer, job)
+        self.assertEqual(ack['state'], 'done')
+        self.render.assert_called_once()
+        public, files = self.exports(control, job)
+        row, = public['rows']
+        value = row['selected_card_photo']
+        self.assertEqual(value['reason_code'], 'selected_card_observed', value)
+        self.assertEqual(value['observation']['amount'], 145)
+        self.assertEqual(value['observation']['sale_unit'], 'шт')
+        self.assertEqual(value, observer.receipts[-1])
+        self.assertEqual([offer['url'] for offer in row['offers']], [source.url])
+        self.assertTrue(row['offers'][0]['screenshot_context'].startswith(f'/runner-results/{job}/'))
+        self.assert_export_reason(files, job, value)
+        with ZipFile(BytesIO(files['supplier-research-package.zip'])) as archive:
+            photos = [name for name in archive.namelist() if name.endswith('.png')]
+            self.assertTrue(photos)
+            self.assertTrue(all(hashlib.sha256(archive.read(photo)).hexdigest()==value['observation']['image_sha256']
+                                for photo in photos))
+
+    def test_cancel_under_native_writer_never_changes_price_head(self):
+        """Cancel after preflight while the native writer is already held, then prove no price append."""
+        seeds, source, control, observer, payload = self.prepare()
+        self.use_render_fixture(seeds, source)
+        job = self.enqueue(payload)
+        self.interrupt_writer(seeds, control, job, cancel=True)
+        ack = self.execute(seeds, control, observer, job)
+        self.assertEqual(ack['state'], 'cancelled')
+        self.assertEqual(seeds.store.current_recorded_product(seeds.identity.key, source.observation_id)['heads'][0]
+                         ['current']['raw_amount'], 130)
+        public, files = self.exports(control, job)
+        receipt = public['rows'][0]['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], 'selected_card_cancelled')
+        self.assertIsNone(receipt['request_sent'])
+        self.assert_export_reason(files, job, receipt)
+
+    def test_lost_lease_under_native_writer_never_changes_price_head(self):
+        """An expired same-fence lease after the writer starts cannot publish the new quote."""
+        from engine.selected_card_photo import PointCheckpointFailed
+
+        seeds, source, control, observer, payload = self.prepare()
+        self.use_render_fixture(seeds, source)
+        job = self.enqueue(payload)
+        self.interrupt_writer(seeds, control, job, cancel=False)
+        with self.assertRaises(PointCheckpointFailed):
+            self.execute(seeds, control, observer, job)
+        self.assertIsNotNone(seeds.store.current_recorded_product(seeds.identity.key, source.observation_id))
+        self.assert_recovered_unknown(control, job)
+
+    def interrupt_writer(self, seeds, control, job, *, cancel):
+        """Inject a real CONTROL state change before the native transaction's final fence."""
+        append = seeds.store.append_observation
+
+        def interrupt(*args, **kwargs):
+            """Change CONTROL while the writer callback is invoked inside BEGIN IMMEDIATE."""
+            confirm = kwargs['confirm_point_locked']
+
+            def changed_control():
+                """Revoke this one execution's valid admission at the exact write boundary."""
+                if cancel:
+                    control.cancel(job)
+                else:
+                    with control.tx() as database:
+                        database.execute('UPDATE dispatch SET lease=0 WHERE id=?', (job,))
+                confirm()
+
+            return append(*args, **{**kwargs, 'confirm_point_locked': changed_control})
+        self.enterContext(patch.object(seeds.store, 'append_observation', side_effect=interrupt))
+
+    def use_render_fixture(self, seeds, source, *, foreign=False):
+        """Deliver an exact native transport callback and synthetic same-generation page content."""
+        def render(_browser, url, *_args, **_kwargs):
+            """Use the production transport callback before returning fixture render bytes."""
+            transport_started('supplier_navigation', url)
+            return self.snapshot(seeds, source, foreign=foreign)
+        self.render.side_effect = render
+
+    def test_foreign_redirect_cannot_publish_new_head(self):
+        """Reject a different canonical observed URL before any catalogue append."""
+        seeds, source, control, observer, payload = self.prepare()
+        self.use_render_fixture(seeds, source, foreign=True)
+        job = self.enqueue(payload)
+        self.execute(seeds, control, observer, job)
+        self.assertIsNotNone(seeds.store.current_recorded_product(seeds.identity.key, source.observation_id))
+        urls = {head['url'] for head in seeds.store.lookup(seeds.identity)['heads']}
+        self.assertNotIn(source.url + '/neighbor', urls)
+        public, files = self.exports(control, job)
+        row = public['rows'][0]
+        self.assertEqual(row['selected_card_photo']['reason_code'], 'selected_card_publication_refused')
+        self.assertEqual(row['offers'], [])
+        self.assert_export_reason(files, job, row['selected_card_photo'])
+
+    def test_unknown_checkpoint_ack_never_opens_browser_or_replays(self):
+        """A lost ACK can leave a reserved receipt, never transport or a second dispatch."""
+        from engine.selected_card_photo import PointCheckpointFailed
+
+        seeds, _source, control, observer, payload = self.prepare(stop_at='lost_ack')
+        job = self.enqueue(payload)
+        with self.assertRaises(PointCheckpointFailed):
+            self.execute(seeds, control, observer, job)
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+        operation = self.last_journal_operation(seeds, observer.receipts[-1]['operation_id'])
+        self.assertEqual(operation['state'], 'pending')
+        self.assertEqual(self.http('POST', '/research/cards/selected-photo', payload).json(), {'job_id': job})
+        with control.tx() as database:
+            database.execute('UPDATE dispatch SET lease=0 WHERE id=?', (job,))
+        self.assert_recovered_unknown(control, job)
+
+    def assert_recovered_unknown(self, control, job):
+        """Use the native drain and recovery path with no catalogue reads after confirmed stop."""
+        from engine.runner_partial_publication import recover_drained_report
+
+        pending = control.public(job)
+        self.assertEqual(pending['dispatch_state'], 'uncertain')
+        test_native_photo_checkpoint.NativePhotoCheckpointTests.set_power(control, 'stop', 'stopped')
+        cold = RunnerControl(control.root, SEAL)
+        with patch.object(app, '_catalogue_store', side_effect=AssertionError('cold catalogue access')):
+            recover_drained_report(cold)
+            public = self.http('GET', f'/research/{job}').json()
+            files = {item['content_type']: self.http('GET', item['url']).content for item in public['downloads']}
+        self.assertEqual(public['recovered_report_status'], 'ready', public)
+        self.assertEqual(public['rows'][0]['offers'], [])
+        receipt = public['rows'][0]['selected_card_photo']
+        self.assertIsNotNone(receipt['operation_id'])
+        self.assertEqual(receipt['reason_code'], 'transport_outcome_unknown')
+        self.assert_export_reason({
+            'supplier-research-summary.xlsx': files['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+            'supplier-research-package.zip': files['application/zip'],
+        }, job, receipt)
+
+    def test_locally_visible_cancel_before_commit_rolls_back_new_observation(self):
+        """Cancel after the write statements under the writer and prove the prior head survives."""
+        seeds, source, control, observer, payload = self.prepare()
+        self.use_render_fixture(seeds, source)
+        job = self.enqueue(payload)
+        connection = seeds.store._connection
+
+        @contextmanager
+        def monitor(write=False):
+            """Inject cancellation into the real SQLite transaction after head replacement starts."""
+            with connection(write) as database:
+                if write:
+                    database.set_trace_callback(cancel_at_head)
+                try:
+                    yield database
+                finally:
+                    if write:
+                        database.set_trace_callback(None)
+
+        def cancel_at_head(statement):
+            """Signal exactly the instant of the fresh head write, without another CONTROL round trip."""
+            if statement.startswith('INSERT OR REPLACE INTO heads'):
+                app.RESEARCH_JOBS[job]['cancel_requested'] = True
+
+        with patch.object(seeds.store, '_connection', side_effect=monitor):
+            ack = self.execute(seeds, control, observer, job)
+        self.assertEqual(ack['state'], 'cancelled')
+        self.assertIsNotNone(seeds.store.current_recorded_product(seeds.identity.key, source.observation_id))
+        public, files = self.exports(control, job)
+        receipt = public['rows'][0]['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], 'selected_card_cancelled')
+        self.assertIsNone(seeds.store.resolve_observation(seeds.identity.key, receipt['operation_id']))
+        self.assert_export_reason(files, job, receipt)

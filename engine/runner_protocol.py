@@ -163,6 +163,25 @@ def price_refresh_target(value: object) -> PriceRefreshTarget:
  return cast(PriceRefreshTarget, value)
 
 
+SELECTED_CARD_PHOTO = 'selected_card_photo'
+
+
+def selected_card_photo_payload(value: object) -> dict:
+ """Validate one canonical HTTPS card and its immutable catalogue selection."""
+ fields = {'positions', 'url', 'product_id', 'observation_id', 'expected_revision'}
+ if type(value) is not dict or set(value) != fields:
+  raise ProtocolError('runner_selected_card_photo_invalid')
+ url = value['url']
+ known_cards_payload({'positions': value['positions'], 'targets': [{'index': 0, 'url': url}], 'extract': False})
+ parts = urlsplit(url)
+ if (not parts.path or parts.netloc != parts.hostname
+     or type(value['product_id']) is not str or re.fullmatch('[a-f0-9]{64}', value['product_id']) is None
+     or type(value['observation_id']) is not str or re.fullmatch('[a-f0-9]{32}', value['observation_id']) is None
+     or type(value['expected_revision']) is not int or not 1 <= value['expected_revision'] < 2**63):
+  raise ProtocolError('runner_selected_card_photo_invalid')
+ return value
+
+
 def command(value: object) -> dict:
  """Validate and return a bounded closed dispatch envelope without side effects.
 
@@ -177,7 +196,7 @@ def command(value: object) -> dict:
   if set(value)!={'positions','acquisition_mode'}:raise ProtocolError('runner_command_invalid')
   return {'version':1,'kind':'research','payload':value}
  supported_kinds = {
-  'parse', 'research', 'known_cards', 'known_cards_new_capture', 'build',
+  'parse', 'research', 'known_cards', 'known_cards_new_capture', 'build', SELECTED_CARD_PHOTO,
   'candidate_review', 'candidate_confirm', 'candidate_revoke', CATALOGUE_PRICE_REFRESH,
  }
  if (
@@ -204,6 +223,8 @@ def command(value: object) -> dict:
   known_cards_payload(value['payload'])
  if value['kind'] == 'known_cards_new_capture':
   new_capture_payload(value['payload'])
+ if value['kind'] == SELECTED_CARD_PHOTO:
+  selected_card_photo_payload(value['payload'])
  if value['kind'].startswith('candidate_'):
   payload=value['payload'];kind=value['kind']
   fields={'approval_id','expected_revision','reason'}if kind=='candidate_revoke'else{'position','catalogue_ref'}

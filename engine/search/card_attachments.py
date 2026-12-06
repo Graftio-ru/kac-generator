@@ -154,6 +154,8 @@ def capture_current(browser, position, url, *, extract=True, neutral_sink=None, 
                     neutral_sink=neutral_sink,primary_position=position if owned_http_preflight else None)
         bounded_timeout(1)
         if snapshot is None:return None,None
+        from .catalogue_producer import require_point_capture
+        require_point_capture(snapshot)
         retained_input=snapshot.retain(agent.CACHE_DIR)
         from .document_context import _capture_input_retained
         _capture_input_retained(snapshot,retained_input)

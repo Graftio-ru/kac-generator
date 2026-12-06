@@ -53,10 +53,11 @@ def acknowledged_append(function: Callable[..., bool]) -> Callable[..., bool]:
     """Observe True only after the actual append transaction returns with commit acknowledged."""
     @wraps(function)
     def append(store, product_id, observation, *, acquisition=None, coverage_status=None,
-               price_on_request=False, source_review=None):
+               price_on_request=False, source_review=None, expected_head=None, confirm_point_locked=None):
         """Preserve every native return/error; optional receipt failure never changes capture."""
         result=function(store,product_id,observation,acquisition=acquisition,coverage_status=coverage_status,
-                        price_on_request=price_on_request,source_review=source_review)
+                        price_on_request=price_on_request,source_review=source_review,
+                        expected_head=expected_head,confirm_point_locked=confirm_point_locked)
         active=_ACTIVE.get()
         if result is True and active is not None:
             collector,expected_store,admission,operation=active

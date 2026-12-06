@@ -61,7 +61,9 @@ def _eligible_snapshot(checkpoint):
     """Decode only current, bound research input and its last saved snapshot."""
     identifier(checkpoint.job)
     request = json.loads(checkpoint.request)
-    if digest(request) != checkpoint.request_sha or command(request)["kind"] != "research":
+    from .runner_protocol import SELECTED_CARD_PHOTO
+
+    if digest(request) != checkpoint.request_sha or command(request)["kind"] not in {"research", SELECTED_CARD_PHOTO}:
         raise ValueError("unbound_recovery_request")
     snapshot = json.loads(checkpoint.snapshot)
     if type(snapshot) is not dict or snapshot.get("job_id") != checkpoint.job:

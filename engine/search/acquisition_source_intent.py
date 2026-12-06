@@ -30,7 +30,8 @@ PRE_STRICT_CARD_SOURCE_FILES=PRE_CONTROL_ARCHIVE_SOURCE_FILES+('runner_capture_t
 PRE_PRICE_REFRESH_SOURCE_FILES=PRE_STRICT_CARD_SOURCE_FILES+('cloudru.py',)
 PRE_NETWORK_DIAGNOSTIC_SOURCE_FILES=PRE_PRICE_REFRESH_SOURCE_FILES+('runner_price_refresh.py',)
 PRE_COMMITTED_STOP_SOURCE_FILES=PRE_NETWORK_DIAGNOSTIC_SOURCE_FILES+('browser_network_diagnostic.py','browser_netlog_summary.py',)
-SOURCE_FILES=PRE_COMMITTED_STOP_SOURCE_FILES+('search/committed_acquisition.py',)
+PRE_SELECTED_CARD_PHOTO_SOURCE_FILES=PRE_COMMITTED_STOP_SOURCE_FILES+('search/committed_acquisition.py',)
+SOURCE_FILES=PRE_SELECTED_CARD_PHOTO_SOURCE_FILES+('selected_card_photo.py','selected_card_photo_receipt.py')
 class IntentInvalid(ValueError):pass
 
 def plain(value):return json.loads(json.dumps(value,sort_keys=True,allow_nan=False))
@@ -61,7 +62,7 @@ def validate(value):
         allowed=(set(names),set(current_names)) if key=='components' else (set(names),)
         if key=='components' and value['version']=='acquisition-source-intent-v7':allowed=allowed+(set(PRE_FACTORY_SOURCE_FILES),set(PRE_PURCHASE_SOURCE_FILES),set(PRE_LITERAL_SOURCE_FILES),set(PRE_ESTIMATOR_SOURCE_FILES),set(PRE_SERVER_SOURCE_FILES),set(PRE_RUNNER_SOURCE_FILES),set(PRE_SERVICE_SOURCE_FILES),set(PRE_METHOD_SOURCE_FILES),set(PRE_KNOWN_CAPTURE_SOURCE_FILES),set(PRE_XMLRIVER_ADMISSION_SOURCE_FILES),set(PRE_CARD_INPUT_SOURCE_FILES),set(PRE_CAPTURE_ARCHIVE_SOURCE_FILES),set(PRE_LEASE_REPORT_SOURCE_FILES),set(PRE_CONTROL_ARCHIVE_SOURCE_FILES))
         if key=='components' and value['version']=='acquisition-source-intent-v7':allowed=allowed+(set(PRE_STRICT_CARD_SOURCE_FILES),set(PRE_PRICE_REFRESH_SOURCE_FILES),set(PRE_NETWORK_DIAGNOSTIC_SOURCE_FILES))
-        if key=='components' and value['version']=='acquisition-source-intent-v7':allowed=allowed+(set(PRE_COMMITTED_STOP_SOURCE_FILES),)
+        if key=='components' and value['version']=='acquisition-source-intent-v7':allowed=allowed+(set(PRE_COMMITTED_STOP_SOURCE_FILES),set(PRE_SELECTED_CARD_PHOTO_SOURCE_FILES))
         if type(value[key]) is not dict or set(value[key]) not in allowed:raise IntentInvalid('source_components_invalid')
         for item in value[key].values():hex64(item)
     receipt=value['receipt']

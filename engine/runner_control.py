@@ -10,7 +10,7 @@ from pathlib import Path
 from .runner_protocol import bounded,canonical,digest,identifier,manifest,public_snapshot,MAX_ARTIFACT,command,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
-from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR, PriceRefreshTarget, has_refresh_progress
+from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR, PriceRefreshTarget, has_refresh_progress, SELECTED_CARD_PHOTO
 class DispatchError(ValueError):pass
 
 SCHEDULED_REFRESH_PREFIX = 'scheduled-price-refresh-'
@@ -269,7 +269,7 @@ class RunnerControl:
    lease_until=min(row['deadline'],now+self.lease_seconds)
    db.execute('UPDATE dispatch SET sequence=?,lease=? WHERE id=?',(sequence,lease_until,job))
    reply={'cancel_requested':bool(row['cancel']),'deadline':row['deadline'],'owned':True}
-   if row['actor']==CATALOGUE_REFRESH_ACTOR:
+   if row['actor']==CATALOGUE_REFRESH_ACTOR or json.loads(row['input']).get('kind')==SELECTED_CARD_PHOTO:
     reply.update(lease_until=lease_until,lease_remaining=lease_until-now)
    return reply
  def renew(self,job,token,fence,sequence):
@@ -295,9 +295,31 @@ class RunnerControl:
   with self.tx()as db:
    row=self._owned(db,job,token,fence,compact=True)
    if row['state']!='started'or type(sequence)is not int or sequence<=row['sequence']:raise DispatchError('runner_sequence_invalid')
+   if renew_lease or snapshot.get('command') == SELECTED_CARD_PHOTO:
+    request=db.execute('SELECT input,snapshot FROM dispatch WHERE id=?',(job,)).fetchone()
+    if snapshot.get('command') == SELECTED_CARD_PHOTO or json.loads(request['input']).get('kind')==SELECTED_CARD_PHOTO:
+     self._selected_photo_receipt(request,snapshot,job)
    lease=min(row['deadline'],self.clock()+self.lease_seconds) if renew_lease else row['lease']
    db.execute('UPDATE dispatch SET sequence=?,snapshot=?,lease=? WHERE id=?',(sequence,raw,lease,job))
    return {'persisted':True,'cancel_requested':bool(row['cancel'])}
+ def _selected_photo_receipt(self, request, snapshot, job, *, terminal=False):
+  """Verify the exact point receipt without authorizing supplier work or accepting a different operation."""
+  from .selected_card_photo_receipt import require_receipt
+
+  try:
+   envelope=command(json.loads(request['input']))
+   if envelope['kind']!=SELECTED_CARD_PHOTO or snapshot.get('command')!=SELECTED_CARD_PHOTO:
+    raise ValueError('selected_card_receipt_command_invalid')
+   value=require_receipt(envelope,snapshot,job,terminal=True)
+   prior=json.loads(request['snapshot']) if request['snapshot'] else None
+   if prior is not None:
+    previous=require_receipt(envelope,prior,job)
+    if previous and previous['operation_id'] is not None and value['operation_id']!=previous['operation_id']:
+     raise ValueError('selected_card_operation_changed')
+   if terminal and (not prior or previous!=value or value['reason_code'] in {'awaiting_admission','transport_outcome_unknown'}):
+    raise ValueError('selected_card_terminal_checkpoint_invalid')
+  except (ValueError,TypeError,KeyError):
+   raise DispatchError('runner_selected_card_receipt_invalid') from None
  def check_capture_source_owner(self, job, token, fence):
   """Reject stale or non-research senders before CONTROL spends time on their bytes."""
   with self.tx() as db:
@@ -443,6 +465,20 @@ class RunnerControl:
   with self.tx()as db:
    row=self._owned(db,job,token,fence)
    if row['state']!='started':raise DispatchError('runner_not_started')
+   if json.loads(row['input']).get('kind') == SELECTED_CARD_PHOTO or snap.get('command') == SELECTED_CARD_PHOTO:
+    self._selected_photo_receipt(row,snap,job,terminal=True)
+    point=snap['rows'][0][SELECTED_CARD_PHOTO]
+    required={
+     'supplier-research-summary.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+     'supplier-research-package.zip':'application/zip',
+    }
+    if point['reason_code']=='selected_card_observed':
+     photo=f"selected-card-{point['operation_id']}.png"
+     required[photo]='image/png'
+     if not any(item['name']==photo and item['sha256']==point['observation']['image_sha256'] for item in entries):
+      raise DispatchError('runner_selected_card_photo_artifact_invalid')
+    if {entry['name']:entry['content_type'] for entry in entries}!=required:
+     raise DispatchError('runner_selected_card_manifest_invalid')
    self._check_price_refresh_target(row, snap, outcome)
    catalogue_report=bool(entries) and snap.get('finalization_reason')==CATALOGUE_ADMISSION_REPORT
    supplier_report=bool(entries) and snap.get('finalization_reason')==SUPPLIER_HOLD_REPORT
@@ -522,7 +558,7 @@ class RunnerControl:
                 report_unavailable=not ready)
    elif (row['state']=='uncertain' and row['outcome']=='runner_lease_lost'
          and row['source_seal']==self.seal and not row['cancel'] and row['snapshot']
-         and not snap['downloads'] and command(json.loads(row['input']))['kind']=='research'):
+         and not snap['downloads'] and command(json.loads(row['input']))['kind'] in {'research',SELECTED_CARD_PHOTO}):
     snap['recovered_report_status']='pending'
    return snap
  def artifact(self,job,sha):
@@ -548,7 +584,9 @@ class RunnerControl:
        or type(token) is not str or not secrets.compare_digest(token, row['token'] or '')):
     raise DispatchError('runner_drained_proof_refused')
    kind = command(json.loads(row['input']))['kind']
-   if kind != 'research':
+   if kind == SELECTED_CARD_PHOTO:
+    self._selected_photo_receipt(row,json.loads(row['snapshot']),job)
+   elif kind != 'research':
     snapshot = json.loads(row['snapshot'])
     if (kind != CATALOGUE_PRICE_REFRESH or row['actor'] != CATALOGUE_REFRESH_ACTOR
         or type(snapshot) is not dict or snapshot.get('job_id') != job or snapshot.get('command') != kind

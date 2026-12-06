@@ -14,7 +14,7 @@ from urllib.request import Request,urlopen
 from .runner_protocol import canonical,digest,manifest,command,ProtocolError,MAX_JSON,MAX_ARTIFACT,MAX_TOTAL,CATALOGUE_ADMISSION_REPORT
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REASON, SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
-from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR
+from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR, SELECTED_CARD_PHOTO
 from .runner_saved_reports import saved_candidates as _saved_catalogue_candidates, saved_selected_photo_fields
 class RunnerExecutionError(ValueError):pass
 
@@ -47,6 +47,34 @@ def _safe_error(error):
  return {'error_type':name if name in _CONTROL_ERROR_TYPES else'Exception',
          'http_status':status if type(status)is int and 100<=status<=599 else None,
          'error_code':str(error)if isinstance(error,RunnerExecutionError)and str(error)in _RUNNER_ERROR_CODES else None}
+
+
+def _point_photo_artifact(snapshot, cache):
+ """Publish only the exact PNG under a manifest-safe alias, retaining original report bindings."""
+ from copy import deepcopy
+
+ row=snapshot['rows'][0]
+ receipt=row[SELECTED_CARD_PHOTO]
+ if receipt['reason_code']!='selected_card_observed':
+  return snapshot, None
+ offer,=row['offers']
+ reference=offer['screenshot_context']
+ filename=Path(reference).name
+ path=cache/filename
+ if reference!=filename or path.is_symlink() or path.resolve().parent!=cache.resolve():
+  raise RunnerExecutionError('runner_selected_card_photo_invalid')
+ if not path.is_file() or path.stat().st_size>MAX_ARTIFACT or path.suffix!='.png':
+  raise RunnerExecutionError('runner_selected_card_photo_invalid')
+ raw=path.read_bytes()
+ if hashlib.sha256(raw).hexdigest()!=receipt['observation']['image_sha256']:
+  raise RunnerExecutionError('runner_selected_card_photo_invalid')
+ alias=f"selected-card-{receipt['operation_id']}.png"
+ exported=deepcopy(snapshot)
+ for field in ('offers','candidates'):
+  quote,=exported['rows'][0][field]
+  for key in ('screenshot_context','screenshot_product'):
+   if quote.get(key)==reference:quote[key]=alias
+ return exported,(alias,'image/png',raw)
 
 
 class HTTPControl:
@@ -177,9 +205,11 @@ class NativeResearchRunner:
                                 network_diagnostic=payload.get('network_diagnostic') is True,
                                 scheduled=payload.get('scheduled') is True)
   if envelope['kind'].startswith('candidate_'):return self._execute_approval_command(claim,seal,envelope)
-  if envelope['kind'] not in {'research', 'known_cards', 'known_cards_new_capture'}:
+  if envelope['kind'] not in {'research', 'known_cards', 'known_cards_new_capture', SELECTED_CARD_PHOTO}:
    return self._execute_document_command(claim, seal, envelope)
   known_cards = envelope['kind'] in {'known_cards', 'known_cards_new_capture'}
+  point_photo = envelope['kind'] == SELECTED_CARD_PHOTO
+  bounded_card = known_cards or point_photo
   request=envelope['payload']
   positions=[PositionIn.model_validate(p)for p in request['positions']]
   # No upload/source rewriting. A required original upload must already exist
@@ -196,6 +226,12 @@ class NativeResearchRunner:
   checkpoint_lock = threading.Lock()
   progress_stop = threading.Event()
   frozen_partial_snapshot = None
+  point_store = point_view = None
+  point_wake = threading.Event()
+  point_locked = threading.Event()
+  point_lock_ack = threading.Event()
+  point_checkpoint_saved = False
+  point_lease_cutoff = None
   work_deadline=claim['deadline']-RESEARCH_FINALIZATION_SECONDS
   first_control_failure=[None];failure_lock=threading.Lock()
   def control_failure(stage,error,*,heartbeat_timing=None):
@@ -213,9 +249,11 @@ class NativeResearchRunner:
     with sqlite3.connect(self.path)as db:db.execute("UPDATE executions SET ack=? WHERE job=? AND state='started'",(json.dumps({'first_control_failure':value}),job))
    except Exception:pass
   def ownership_lost():
+   """Latch an expired native CONTROL fence before work can enter or commit."""
    # Acquisition cancellation is not dispatch ownership loss. This latch is
    # sticky and is NEVER cleared by a terminal-only ownership confirmation.
-   if lost.is_set()or self.clock()>=claim['deadline']:
+   if (lost.is_set() or self.clock()>=claim['deadline']
+       or (point_photo and point_lease_cutoff is not None and time.monotonic()>=point_lease_cutoff)):
     lost.set()
     if job in native.RESEARCH_JOBS:native.RESEARCH_JOBS[job]['cancel_requested']=True
     return True
@@ -226,14 +264,25 @@ class NativeResearchRunner:
    if publisher:publisher.join(timeout=12)
    if publisher and publisher.is_alive():raise RunnerExecutionError('runner_control_not_drained')
    stop.set()
+   point_wake.set()
    if worker:worker.join(timeout=12)
    if worker and worker.is_alive():raise RunnerExecutionError('runner_control_not_drained')
   def renew():
    """Use independent renewal for research and the existing heartbeat for card commands."""
-   nonlocal renewal_sequence,checkpoint_sequence
-   if known_cards:
+   nonlocal renewal_sequence,checkpoint_sequence,point_lease_cutoff
+   if bounded_card:
     checkpoint_sequence+=1
-    return self.client.action(job,'heartbeat',token,fence,sequence=checkpoint_sequence)
+    sent=time.monotonic()
+    proof=self.client.action(job,'heartbeat',token,fence,sequence=checkpoint_sequence)
+    if point_photo:
+     validate_terminal_proof(proof)
+     until,remaining=proof['lease_until'],proof['lease_remaining']
+     if (type(until) not in (int,float) or not math.isfinite(until)
+         or type(remaining) not in (int,float) or not math.isfinite(remaining)
+         or until>claim['deadline'] or self.clock()>=until or time.monotonic()>=sent+remaining):
+      raise RunnerExecutionError('runner_lease_lost')
+     point_lease_cutoff=sent+remaining
+    return proof
    renewal_sequence+=1
    return self.client.action(job,'renew',token,fence,sequence=renewal_sequence)
   def publish(snapshot):
@@ -241,9 +290,12 @@ class NativeResearchRunner:
    nonlocal checkpoint_sequence
    checkpoint_sequence+=1
    return self.client.action(job,'checkpoint',token,fence,sequence=checkpoint_sequence,
-                             public_snapshot=snapshot,renew_lease=known_cards)
+                             public_snapshot=snapshot,renew_lease=bounded_card)
   def validate_terminal_proof(proof):
-   if (type(proof)is not dict or set(proof)!={'owned','cancel_requested','deadline'}or proof['owned']is not True
+   """Validate the established fence reply and the point command's granted lease fields."""
+   keys={'owned','cancel_requested','deadline'}
+   if point_photo:keys.update({'lease_until','lease_remaining'})
+   if (type(proof)is not dict or set(proof)!=keys or proof['owned']is not True
        or type(proof['cancel_requested'])is not bool or type(proof['deadline'])not in(int,float)
        or not math.isfinite(proof['deadline'])or proof['deadline']!=claim['deadline']or self.clock()>=claim['deadline']):raise RunnerExecutionError('runner_terminal_ownership_invalid')
   def terminal_owned(snapshot,proof=None):
@@ -297,20 +349,96 @@ class NativeResearchRunner:
    if type(saved)is not dict or saved.get('persisted')is not True:
     raise RunnerExecutionError('runner_result_unacknowledged')
 
+  def point_ack(callback, stage):
+   """Require one fresh acknowledged CONTROL fence without retrying an ambiguous response."""
+   from .selected_card_photo import PointCheckpointFailed
+
+   try:
+    with checkpoint_lock:
+     if ownership_lost():raise RunnerExecutionError('runner_lease_lost')
+     return callback()
+   except Exception as error:
+    stop_on_control_loss()
+    control_failure(stage,error)
+    raise PointCheckpointFailed() from error
+
+  def point_confirm():
+   """Reconfirm remote ownership immediately before native supplier transport."""
+   from .selected_card_photo import PointCancelled, PointRefused
+
+   def confirm():
+    """Validate the same fence while holding the heartbeat sequence lock."""
+    reply=renew()
+    validate_terminal_proof(reply)
+    if reply['cancel_requested']:external_cancel.set()
+   point_ack(confirm,'heartbeat_rpc')
+   if external_cancel.is_set():raise PointCancelled('selected_card_cancelled')
+   if native_check():raise PointRefused('selected_card_cancelled')
+
+  def point_confirm_locked():
+   """Wait briefly for an after-lock heartbeat on CONTROL's separate database."""
+   from .selected_card_photo import PointCheckpointFailed, PointRefused
+
+   if native_check():raise PointRefused('selected_card_cancelled')
+   point_lock_ack.clear()
+   point_locked.set()
+   point_wake.set()
+   if (not point_lock_ack.wait(2.0) or ownership_lost() or point_lease_cutoff is None
+       or time.monotonic()>=point_lease_cutoff):
+    stop_on_control_loss()
+    raise PointCheckpointFailed()
+   if native_check():raise PointRefused('selected_card_cancelled')
+
+  def point_publish(receipt, *, offer=None, terminal=False):
+   """Publish a singleton native row and require its durable CONTROL checkpoint ACK."""
+   from .selected_card_photo_receipt import receipt_text
+
+   nonlocal point_checkpoint_saved
+   offers=[offer] if offer is not None else []
+   row=dict(status='partial',reason=receipt_text(receipt),
+            offers=offers,candidates=offers,source_checks=[],diagnostics=[],
+            found=len(offers),proof_ready_sources=len(offers),required_sources=3,
+            **{SELECTED_CARD_PHOTO:receipt})
+   cancelled=receipt['reason_code']=='selected_card_cancelled' or external_cancel.is_set()
+   native.RESEARCH_JOBS[job].update(command=SELECTED_CARD_PHOTO,partial=True,business_complete=False,completed=int(terminal),
+       status=('cancelled' if cancelled else 'done') if terminal else 'running')
+   native._publish_catalogue_row(job,0,row,terminal=terminal)
+   native._save_research_job(job,force=True)
+   point_checkpoint_saved=True
+
+   def acknowledge():
+    """Save only this exact native receipt under the current CONTROL sequence."""
+    saved=publish(native._research_store().public(job))
+    if (type(saved)is not dict or saved.get('persisted') is not True
+        or type(saved.get('cancel_requested')) is not bool):
+     raise RunnerExecutionError('runner_result_unacknowledged')
+    if saved['cancel_requested']:external_cancel.set()
+   point_ack(acknowledge,'checkpoint_rpc')
+
   def heartbeat():
    """Renew research on monotonic time; preserve the legacy card-command cadence."""
    origin=time.monotonic()
    origin_wall=self.clock()
    due=origin+self.heartbeat_seconds
    previous=None
-   while not stop.wait(max(0,due-time.monotonic())):
+   while not stop.is_set():
+    if point_photo:
+     point_wake.wait(max(0,due-time.monotonic()))
+     point_wake.clear()
+     locked_check=point_locked.is_set()
+     if locked_check:point_locked.clear()
+     if stop.is_set():return
+    elif stop.wait(max(0,due-time.monotonic())):
+     return
+    else:
+     locked_check=False
     woke=time.monotonic()
     cycle=dict(due_ms=int((due-origin)*1000),woke_ms=int((woke-origin)*1000))
     stage=['heartbeat_rpc']
     try:
-     with checkpoint_lock if known_cards else nullcontext():
+     with checkpoint_lock if bounded_card else nullcontext():
       started=time.monotonic()
-      cycle.update(heartbeat_sequence=(checkpoint_sequence if known_cards else renewal_sequence)+1,
+      cycle.update(heartbeat_sequence=(checkpoint_sequence if bounded_card else renewal_sequence)+1,
                    heartbeat_started_ms=int((started-origin)*1000))
       control=renew()
       cycle['heartbeat_returned_ms']=int((time.monotonic()-origin)*1000)
@@ -328,9 +456,11 @@ class NativeResearchRunner:
      control_failure(stage[0],error,heartbeat_timing=dict(
       fence=fence,origin_wall=origin_wall,previous=previous,failed=cycle))
      return
+    finally:
+     if locked_check:point_lock_ack.set()
     previous=cycle
     returned=time.monotonic()
-    due=returned+self.heartbeat_seconds if known_cards else max(due+self.heartbeat_seconds,returned)
+    due=returned+self.heartbeat_seconds if bounded_card else max(due+self.heartbeat_seconds,returned)
 
   def checkpoints():
    """Keep a timed-out intermediate save from causing lease loss or being replayed."""
@@ -351,18 +481,29 @@ class NativeResearchRunner:
    if work_deadline-self.clock()<RESEARCH_MIN_WORK_SECONDS:raise RunnerExecutionError('runner_finalization_budget_insufficient')
    # Irreversible local marker precedes even begin; unknown ACK never runs.
    self.client.action(job,'begin',token,fence);self._state(job,'started')
-   acquisition_mode = 'missing_data' if known_cards else request['acquisition_mode']
+   acquisition_mode = 'missing_data' if bounded_card else request['acquisition_mode']
    native._start_research_job(positions, acquisition_mode=acquisition_mode, _runner_job_id=job)
    worker=threading.Thread(target=heartbeat,daemon=True)
    worker.start()
-   if not known_cards:
+   if not bounded_card:
     publisher=threading.Thread(target=checkpoints,daemon=True)
     publisher.start()
    deadline=time.monotonic()+max(0,work_deadline-self.clock())
    with research_session(deadline=deadline,cancelled=native_check):
-    if native_check():raise RunnerExecutionError('runner_lease_lost')
+    if not point_photo and native_check():raise RunnerExecutionError('runner_lease_lost')
     finalization_phase='native_acquisition'
-    if known_cards:
+    if point_photo:
+     from .selected_card_photo import PointDependencies, SelectedCardPhotoRun
+     from .search.catalogue_images import CatalogueImageStore
+     point_store=native._catalogue_store()
+
+     def point_images():
+      """Keep the point image local until its exact CONTROL artifact is registered."""
+      return CatalogueImageStore(native.CACHE_DIR)
+     dependencies=PointDependencies(point_store,native._browser_factory,point_images,
+                                     point_publish,point_confirm,point_confirm_locked,native._offer_to_dict)
+     point_view=SelectedCardPhotoRun(job,positions[0],request,dependencies).run()
+    elif known_cards:
      if envelope['kind'] == 'known_cards_new_capture':
       from .search.known_capture_intent import owned_capture_command, KnownCaptureRefused
       try:
@@ -444,19 +585,19 @@ class NativeResearchRunner:
    elif supplier_report:
     interruption_reason = SUPPLIER_HOLD_REASON
    partial_report_allowed = saved_report or time_reserved
-   if snapshot['status'] in {'error','cancelled'} and (
+   if not point_photo and snapshot['status'] in {'error','cancelled'} and (
        not partial_report_allowed or lost.is_set() or external_cancel.is_set()
    ):
     finalization_phase='terminal_ack'
     return terminal_owned(snapshot)
    if ownership_lost():raise RunnerExecutionError('runner_lease_lost')
-   if snapshot['status']=='done'and check():raise RunnerExecutionError('runner_cancelled')
+   if not point_photo and snapshot['status']=='done'and check():raise RunnerExecutionError('runner_cancelled')
    outcome=snapshot['status']
    if model_report:
     snapshot = dict(snapshot, partial=True, finalization_reason=MODEL_STOP_REPORT, business_complete=False)
    elif catalogue_report:
     snapshot=dict(snapshot,partial=True,finalization_reason=CATALOGUE_ADMISSION_REPORT,business_complete=False)
-   elif time_reserved:
+   elif time_reserved and not point_photo:
     snapshot=dict(snapshot,partial=True,finalization_reason='research_time_reserved',business_complete=False)
    elif supplier_report:
     snapshot=dict(snapshot,partial=True,finalization_reason=SUPPLIER_HOLD_REPORT,business_complete=False)
@@ -494,6 +635,8 @@ class NativeResearchRunner:
                  source_checks=row.get('source_checks',[]),research_status=row.get('status',''),research_reason=row.get('reason',''))
      if saved_report:
       data.update(saved_selected_photo_fields(row,job))
+     if point_photo:
+      data.update(research_target=3,catalogue_read=True)
      navigation=row.get('metrics',{}).get('stages',{}).get('navigation')
      if navigation:
       navigation_timings.append((position.number,navigation['calls'],navigation['seconds'],navigation['errors']))
@@ -506,7 +649,9 @@ class NativeResearchRunner:
    try:
     finalization_phase = 'current_projection'
     report_request = ResearchReportRequest.model_validate({'positions': rows})
-    if saved_report:
+    if point_photo:
+     report_scope = catalogue_scope(point_store,snapshot=point_view) if point_view is not None else saved_catalogue_report_scope()
+    elif saved_report:
      report_scope = saved_catalogue_report_scope()
     else:
      export_options = {'local_only': True} if interruption_reason is not None else {}
@@ -538,7 +683,10 @@ class NativeResearchRunner:
      elif isinstance(value,list):
       for child in value:images(child)
     # Saved-report delivery has only two files regardless of cached evidence count.
-    if not saved_report:
+    if point_photo:
+     snapshot,attachment=_point_photo_artifact(snapshot,native.CACHE_DIR)
+     if attachment is not None:artifacts.append(attachment)
+    elif not saved_report:
      images(snapshot)
     entries=[{'name':name,'content_type':kind,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}for name,kind,raw in artifacts];manifest(entries)
    except Exception as error:
@@ -557,7 +705,7 @@ class NativeResearchRunner:
    try:control=renew()
    except Exception as error:control_failure('terminal_ownership',error);raise
    validate_terminal_proof(control)
-   if control['cancel_requested']:
+   if control['cancel_requested'] and not point_photo:
     if snapshot['status']in {'error','cancelled'}:
      finalization_phase='terminal_ack'
      return terminal_owned(native_terminal if catalogue_report or supplier_report else snapshot,proof=control)
@@ -585,10 +733,11 @@ class NativeResearchRunner:
     archive_transfer.close()
    progress_stop.set()
    stop.set()
+   point_wake.set()
    if publisher:publisher.join(timeout=12)
    if worker:worker.join(timeout=12)
-   if (not known_cards and native_snapshot_persisted and execution_uncertain
-       and publisher is not None and not publisher.is_alive()
+   if (execution_uncertain and ((point_photo and point_checkpoint_saved)
+       or (not known_cards and native_snapshot_persisted and publisher is not None and not publisher.is_alive()))
        and worker is not None and not worker.is_alive()):
     # This call runs only after native/report code unwound and the heartbeat
     # exited. A transport failure leaves power in its existing guarded state.

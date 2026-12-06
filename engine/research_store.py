@@ -432,7 +432,11 @@ class ResearchStore:
                         raise Invalid("Invalid terminal marker")
                     if value["pair_updates"] or patch or terminal is not None:
                         checks = [json.loads(r[0]) for r in self.db.execute("SELECT payload FROM pairs WHERE job=? AND idx=?", (job, index))]
-                        finished = bool(is_terminal and (payload.get("status") == "skipped" or
+                        point = payload.get('selected_card_photo')
+                        point_finished = (json.loads(header['payload']).get('command') == 'selected_card_photo'
+                                          and type(point) is dict and point.get('job_id') == job
+                                          and point.get('reason_code') not in {None, 'awaiting_admission', 'transport_outcome_unknown'})
+                        finished = bool(is_terminal and (point_finished or payload.get("status") == "skipped" or
                             _catalogue_projection_finished(payload, checks, snapshot['configured_hosts']) or
                             (checks and all(_dated(c) for c in checks))))
                     else:

@@ -1,0 +1,257 @@
+"""One explicitly selected native price-and-photo operation under runner ownership."""
+
+from dataclasses import dataclass
+from typing import Callable
+from uuid import uuid4
+
+from . import supplier_methods
+from .browser import SelectedDocumentRefused, selected_browser_document
+from .equipment_output_policy import is_graftio_equipment
+from .llm import job_request_limits
+from .offer_selection import offer_is_comparable
+from .schemas import PositionIn
+from .search.catalogue import CatalogueConflict, identity_for_position, safe_deferred_check
+from .search.catalogue_producer import CataloguePublicationError, capture_and_publish, point_photo_publication
+from .search.catalogue_projection import catalogue_scope, project_product
+from .search.failure_policy import ResearchControlError, supplier_card_transport_diagnostic
+from .search.selected_proofs import proof_ready
+from .search.session import (
+    PersistentSupplierHealth, SupplierDeferred, bounded_timeout, research_deadline,
+    research_session, supplier_transport,
+)
+from .source_review import review_pending
+
+class PointRefused(Exception):
+    """Stop one selected-card request without widening its scope or retrying."""
+
+
+class PointCheckpointFailed(Exception):
+    """A missing CONTROL acknowledgement cannot authorize further native work."""
+
+
+class PointCancelled(PointRefused):
+    """CONTROL acknowledged cancellation under the current claim and fence."""
+
+
+@dataclass(frozen=True)
+class PointDependencies:
+    """Inject ordinary native services without giving the point command discovery or extraction access."""
+
+    store: object
+    browser_factory: Callable
+    image_store: Callable
+    publish: Callable
+    confirm: Callable
+    confirm_locked: Callable
+    offer_dict: Callable
+
+
+class SelectedCardPhotoRun:
+    """Capture one exact selected URL and retain a receipt across every admitted phase."""
+
+    def __init__(self, job: str, position: PositionIn, target: dict, dependencies: PointDependencies):
+        """Keep one job's mutable result and the explicitly requested immutable anchor."""
+        self.job = job
+        self.request = position
+        self.position = position.to_result().position
+        self.identity = identity_for_position(self.position)
+        self.target = target
+        self.url = target['url']
+        self.product = target['product_id']
+        self.start = target['observation_id']
+        self.dependencies = dependencies
+        self.store = dependencies.store
+        self.operation = None
+        self.reservation_acknowledged = False
+        self.entered_transport = False
+        self.admission = None
+        self.host = None
+        self.grant = None
+        self.article = ''
+
+    def receipt(self, reason: str, **facts) -> dict:
+        """Serialize known no-send versus unproved delivery without exposing raw errors."""
+        return dict(job_id=self.job, operation_id=self.operation, product_id=self.product,
+                    starting_observation_id=self.start, expected_revision=self.target['expected_revision'],
+                    url=self.url, reason_code=reason,
+                    request_sent=None if self.entered_transport or reason=='transport_outcome_unknown' else False,
+                    **facts)
+
+    def allocate(self):
+        """Require one exact comparable catalogue head before acquiring its native product lease."""
+        if (self.identity.key != self.product or self.position.is_unique
+                or is_graftio_equipment(self.position) or review_pending(self.request)):
+            raise PointRefused('selected_card_unqualified')
+        view = self.store.read_snapshot([self.identity])
+        product = view['products'][self.product]
+        if view['revision'] != self.target['expected_revision'] or not product or product.get('identity_ambiguous') or product['product_id'] != self.product:
+            raise PointRefused('selected_card_stale')
+        head = next((head for head in product['heads'] if head['url'] == self.url
+                     and head['current']['observation_id'] == self.start), None)
+        if head is None:
+            raise PointRefused('selected_card_stale')
+        self.host = head['host']
+        self.article = head['current']['manufacturer_code'].strip().casefold()
+        if not self.article:
+            raise PointRefused('selected_card_unqualified')
+        with catalogue_scope(self.store, snapshot=product):
+            if self.exact_offer(product, self.start) is None:
+                raise PointRefused('selected_card_unqualified')
+        grant = supplier_methods.selected(self.url)
+        if (grant is None or grant['host'] != self.host or grant['method'] != 'browser'):
+            raise PointRefused('supplier_method_requires_configuration')
+        self.grant = grant
+        admission = self.store.acquire_missing(self.identity, tuple(product['coverage']), owner=self.job,
+                                               expected_revision=view['revision'], mode='missing_data')
+        if not admission.allowed:
+            raise PointRefused('selected_card_stale' if admission.reason == 'snapshot_changed'
+                               else 'catalogue_admission_refused')
+        return admission
+
+    def exact_offer(self, product, observation):
+        """Select only the exact comparable native observation under its catalogue scope."""
+        result = project_product(self.store, self.identity, self.position, snapshot=product)
+        return next((offer for offer in result.all_offers
+                     if offer.url == self.url and offer.catalogue_ref.get('observation_id') == observation
+                     and offer_is_comparable(offer, self.position)), None)
+
+    def before_transport(self, source, url):
+        """Fence the actual one browser navigation; any alternative or repeat is refused."""
+        if self.entered_transport or source != 'supplier_navigation' or url != self.url:
+            raise PointRefused('selected_card_transport_failed')
+        bounded_timeout(0)
+        self.dependencies.confirm()
+        if not self.store.check_selected_card_head(self.admission, owner=self.job, host=self.host,
+                                                   url=self.url, observation_id=self.start):
+            raise PointRefused('selected_card_stale')
+        bounded_timeout(0)
+        self.entered_transport = True
+
+    def before_publication(self, observation, found, rendered_source):
+        """Check exact same-card photo and fresh CONTROL ownership before the native write lock."""
+        if (not self.entered_transport or observation.observation_id != self.operation
+                or observation.requested_url != self.url or observation.url != self.url
+                or observation.identity != self.identity or observation.supplier_host != self.host
+                or observation.manufacturer_code.strip().casefold() != self.article):
+            raise PointRefused('selected_card_publication_refused')
+        if not found or not rendered_source or observation.image.status != 'captured':
+            raise PointRefused('selected_card_photo_unconfirmed')
+        self.dependencies.confirm()
+        return self.start, self.dependencies.confirm_locked
+
+    def capture(self):
+        """Reserve without overriding pending history, then reuse the model-free selected-photo producer."""
+        operation = uuid4().hex
+        admitted = self.store.card_operation(
+            self.product, self.host, self.url, operation_id=operation, acquisition=self.admission,
+            expected_observation_id=self.start,
+            evidence=dict(selected_photo_job_id=self.job, generation=self.admission.generation),
+        )
+        if not admitted['allowed']:
+            raise PointRefused(admitted.get('reason') or 'card_pending_unknown')
+        self.operation = operation
+        self.dependencies.publish(self.receipt('transport_outcome_unknown'))
+        self.reservation_acknowledged = True
+        self.dependencies.confirm()
+        health = PersistentSupplierHealth(hosts=(self.host,))
+        with job_request_limits({'cloud': 0, 'search_query': 0, 'search_account': 0}):
+            with research_session(health, deadline=research_deadline(), on_transport=self.before_transport):
+                with supplier_transport(self.url):
+                    supplier_methods.current(self.grant, self.url)
+                    bounded_timeout(0)
+                    with (selected_browser_document(self.url), self.dependencies.browser_factory() as browser,
+                          point_photo_publication(self.url, self.before_publication)):
+                        observed = capture_and_publish(
+                            self.store, self.identity, self.position, self.url, browser=browser,
+                            image_store=self.dependencies.image_store(), acquisition=self.admission,
+                            supplier_host=self.host, observation_id=operation, photo_only=True,
+                        )
+        if observed is None or not self.entered_transport:
+            raise PointRefused('selected_card_photo_unconfirmed')
+        if observed.observation_id != operation or observed.url != self.url:
+            raise PointRefused('selected_card_publication_refused')
+        self.store.card_operation(self.product, self.host, self.url, operation_id=operation,
+                                  acquisition=self.admission, resolve=True, evidence=dict(basis='observation'))
+        product = self.store.lookup(self.identity)
+        with catalogue_scope(self.store, snapshot=product):
+            offer = self.exact_offer(product, operation)
+            if offer is None or not proof_ready(offer, self.position):
+                raise PointRefused('selected_card_photo_unconfirmed')
+            return product, self.dependencies.offer_dict(offer, self.position.type_mark, position=self.position)
+
+    def deferral(self, error):
+        """Record a typed no-send only for the existing verified supplier admission refusal."""
+        if self.entered_transport or error.admission_url != self.url:
+            return self.receipt('selected_card_transport_failed')
+        try:
+            check = safe_deferred_check(error.check, self.host)
+        except (ValueError, TypeError):
+            return self.receipt('selected_card_transport_failed')
+        from time import time
+
+        value = self.receipt(check['reason_code'], supplier_check=check)
+        self.store.record_refresh_attempt(
+            self.product, self.host, self.url, attempted_at=time(), outcome='unknown',
+            reason='selected_proof_failed: Получение дополнительного снимка отложено поставщиком',
+            acquisition=self.admission,
+            close_point_presend=self.reservation_acknowledged,
+            photo_deferral=dict(job_id=self.job, operation_id=self.operation, stage='supplier_admission',
+                                request_sent=False, check=check),
+        )
+        return value
+
+    def run(self):
+        """Publish the exact point result, balancing the native lease even on exceptions."""
+        result = None
+        product = offer = None
+        cancelled_by_control = False
+        self.dependencies.publish(self.receipt('awaiting_admission'))
+        try:
+            bounded_timeout(0)
+            self.admission = self.allocate()
+            product, offer = self.capture()
+            result = self.receipt('selected_card_observed', observation=dict(
+                observation_id=self.operation, amount=offer['listed_price_with_vat'],
+                sale_unit=offer['price_unit'], source_sha256=offer['catalogue_source_sha256'],
+                image_sha256=offer['catalogue_image']['sha256'],
+            ))
+        except PointCancelled as error:
+            cancelled_by_control = True
+            result = self.receipt(str(error))
+        except PointRefused as error:
+            result = self.receipt(str(error))
+        except SelectedDocumentRefused:
+            result = self.receipt('selected_card_transport_failed')
+        except SupplierDeferred as error:
+            try:
+                result = self.deferral(error)
+            except CatalogueConflict:
+                result = self.receipt('selected_card_owner_lost')
+        except supplier_methods.MethodUnavailable:
+            result = self.receipt('supplier_method_requires_configuration')
+        except supplier_methods.MethodControlError:
+            result = self.receipt('supplier_method_control_unavailable')
+        except CatalogueConflict:
+            result = self.receipt('selected_card_owner_lost')
+        except CataloguePublicationError:
+            result = self.receipt('selected_card_publication_refused')
+        except ResearchControlError:
+            result = self.receipt('selected_card_cancelled')
+        except PointCheckpointFailed:
+            raise
+        except Exception as error:
+            reason = ('selected_card_transport_failed' if self.host
+                      and supplier_card_transport_diagnostic(error, self.host) else 'selected_card_processing_failed')
+            result = self.receipt(reason)
+        finally:
+            if cancelled_by_control and self.reservation_acknowledged and not self.entered_transport:
+                try:
+                    self.store.close_cancelled_selected_card(self.admission, self.host, self.url,
+                                                             owner=self.job, operation_id=self.operation)
+                except CatalogueConflict:
+                    result = self.receipt('selected_card_owner_lost')
+            if self.admission is not None and not self.store.finish_acquisition(self.admission, owner=self.job):
+                result = self.receipt('selected_card_owner_lost')
+                product = offer = None
+        self.dependencies.publish(result, offer=offer, terminal=True)
+        return product
