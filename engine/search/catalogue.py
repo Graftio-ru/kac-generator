@@ -829,7 +829,7 @@ class CatalogueStore:
   the refresh journal in the same commit as the accepted observation.
   Point photo publication also requires its exact starting head under the local write lock.
   """
-  from .known_capture_intent import require_owned_observation_link
+  from .known_capture_intent import active_intent, is_point_capture, require_owned_observation_link
   require_owned_observation_link(self,product_id,observation.observation_id)
   payload=observation.payload()
   if observation.identity.key!=product_id:raise ValueError('Observation identity mismatch')
@@ -922,6 +922,8 @@ class CatalogueStore:
                                   scheduled=scheduled if scheduled is not None and scheduled.entered_adapter else None)
    if confirm_control is not None or expected_head is not None:
     bounded_timeout(0)  # A locally observed stop rolls back the entire native transaction.
+   if is_point_capture(active_intent()):
+    require_owned_observation_link(self,product_id,observation.observation_id)
    return True
 
  def _recorded_head(self, db, refresh: RecordedRefresh):
@@ -1137,7 +1139,7 @@ class CatalogueStore:
  def record_refresh_attempt(self,product_id,host,url,*,attempted_at,outcome,reason='',observation_id=None,acquisition=None,
                             recorded_refresh: RecordedRefresh | None = None, supplier_timeout: dict | None = None, capture_failure: dict | None = None,
                             scheduled: ScheduledRefreshAttempt | None = None, photo_deferral: dict | None = None,
-                            close_point_presend: bool = False):
+                            close_point_presend: bool = False, point_intent=None):
   """Journal a witnessed result and atomically settle a scoped point deferral when requested."""
   _host(host);url=_url(url);_stamp(attempted_at);_text(reason,2048,empty=True)
   if outcome not in {'observed','network_error','parse_error','account_error','cancelled','unknown'}:raise ValueError('Invalid refresh outcome')
@@ -1146,6 +1148,8 @@ class CatalogueStore:
    raise ValueError('Failure detail requires a recorded refresh')
   if type(close_point_presend) is not bool or close_point_presend and photo_deferral is None:
    raise ValueError('Selected photo closure requires its own deferral')
+  if point_intent is not None and not close_point_presend:
+   raise ValueError('Explicit selected photo closure requires proved deferral')
   if photo_deferral is not None:
    if recorded_refresh is not None or scheduled is not None or outcome != 'unknown' or acquisition is None:
     raise ValueError('Selected photo deferral requires an ordinary owned acquisition')
@@ -1183,6 +1187,7 @@ class CatalogueStore:
     if not self._current_acquisition(db,acquisition,owner=photo_deferral['job_id']):
      raise CatalogueConflict('Selected photo deferral job ownership differs')
     operation_id=photo_deferral['operation_id']
+    binding=self._point_reservation_evidence(acquisition,photo_deferral['job_id'],url,operation_id,point_intent)
     bound=False
     for row in db.execute('SELECT payload FROM attempts WHERE product_id=? AND host=? AND url=? ORDER BY id DESC',(product_id,host,url)):
      previous=self._decode(row['payload'])
@@ -1190,23 +1195,35 @@ class CatalogueStore:
       raise CatalogueConflict('Selected photo deferral already saved')
      operation=previous.get('card_operation')
      if operation and operation.get('operation_id')==operation_id:
-      bound=(operation.get('state')=='pending' and operation.get('evidence')==
-             dict(selected_photo_job_id=photo_deferral['job_id'],generation=acquisition.generation))
+      bound=(operation.get('state')=='pending' and operation.get('evidence')==binding)
       break
     if not bound:raise CatalogueConflict('Selected photo deferral operation binding differs')
     payload['selected_photo_deferred']=photo_deferral
    revision=self._revision(db);db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',(product_id,host,url,attempted_at,_json(payload),revision))
    if close_point_presend:
     self._close_selected_card_presend(db, acquisition, host, url, owner=photo_deferral['job_id'],
-                                      operation_id=photo_deferral['operation_id'], reason=photo_deferral['check']['reason_code'])
+                                      operation_id=photo_deferral['operation_id'], reason=photo_deferral['check']['reason_code'],
+                                      point_intent=point_intent)
 
- def close_cancelled_selected_card(self, acquisition, host, url, *, owner, operation_id):
+ def _point_reservation_evidence(self,acquisition,owner,url,operation_id,point_intent):
+  """Derive the exact unstarted journal binding for ordinary or explicitly owned child closure."""
+  binding=dict(selected_photo_job_id=owner,generation=acquisition.generation)
+  if point_intent is not None:
+   from .known_capture_intent import KnownCaptureRefused, is_point_capture
+   if not is_point_capture(point_intent):raise CatalogueConflict('Explicit photo closure authority differs')
+   try:
+    binding['explicit_new_intent']=point_intent.point_child_evidence(self,owner,acquisition.product_id,url,operation_id)
+   except KnownCaptureRefused as error:
+    raise CatalogueConflict('Explicit photo closure subject differs') from error
+  return binding
+
+ def close_cancelled_selected_card(self, acquisition, host, url, *, owner, operation_id, point_intent=None):
   """Close an acknowledged point reservation after the caller confirms cancellation before navigation."""
   with self._connection(True) as db:
    self._close_selected_card_presend(db, acquisition, host, url, owner=owner, operation_id=operation_id,
-                                     reason='selected_card_cancelled')
+                                     reason='selected_card_cancelled',point_intent=point_intent)
 
- def _close_selected_card_presend(self, db, acquisition, host, url, *, owner, operation_id, reason):
+ def _close_selected_card_presend(self, db, acquisition, host, url, *, owner, operation_id, reason, point_intent=None):
   """Append a no-send resolution only for an untouched reservation of this native owner and generation."""
   if reason not in {'selected_card_cancelled', 'supplier_cooldown', 'supplier_probe_in_progress'}:
    raise ValueError('Invalid selected card pre-send reason')
@@ -1216,7 +1233,7 @@ class CatalogueStore:
   row=db.execute("SELECT * FROM attempts WHERE product_id=? AND host=? AND url=? "
                  "AND json_extract(payload,'$.card_operation.operation_id')=? ORDER BY id DESC LIMIT 1",key).fetchone()
   operation=self._stored_attempt(row).get('card_operation') if row else None
-  binding=dict(selected_photo_job_id=owner,generation=acquisition.generation)
+  binding=self._point_reservation_evidence(acquisition,owner,url,operation_id,point_intent)
   if (not operation or operation['state']!='pending' or operation['evidence']!=binding
       or db.execute('SELECT 1 FROM observations WHERE id=?',(operation_id,)).fetchone() is not None):
    raise CatalogueConflict('Selected card pre-send closure binding differs')
@@ -1236,11 +1253,22 @@ class CatalogueStore:
   with self._connection(True) as db:
    self._known(db,product_id)
    if acquisition is not None and not self._admitted(db,acquisition,product_id):raise CatalogueConflict('Acquisition ownership lost before card admission')
+   point_intent=False
+   if new_intent is not None:
+    from .known_capture_intent import is_point_capture
+    point_intent=is_point_capture(new_intent)
+   if point_intent and expected_observation_id is None:
+    raise ValueError('Explicit selected photo requires its approved current head')
    if expected_observation_id is not None:
-    if resolve or new_intent is not None or acquisition is None:
-     raise ValueError('Current head binding requires ordinary card admission')
+    if resolve or (new_intent is not None and not point_intent) or acquisition is None:
+     raise ValueError('Current head binding requires selected card admission')
     if not self._card_head_matches(db, product_id, host, url, expected_observation_id):
      return dict(allowed=False,pending=[],reason='selected_card_stale')
+    if point_intent:
+     approved=new_intent.point_selection(self,acquisition,host,url,operation_id,expected_observation_id)
+     # The preceding native lease allocation advances the approved revision once.
+     if db.execute('SELECT revision FROM meta WHERE id=1').fetchone()[0]!=approved+1:
+      return dict(allowed=False,pending=[],reason='selected_card_stale')
    if not db.execute('SELECT 1 FROM coverage WHERE product_id=? AND host=?',(product_id,host)).fetchone() or not (urlsplit(url).hostname.removeprefix('www.')==host or urlsplit(url).hostname.endswith('.'+host)):raise ValueError('Foreign card operation')
    states={}
    for row in db.execute('SELECT payload FROM attempts WHERE product_id=? AND host=? AND url=? ORDER BY id',(product_id,host,url)):

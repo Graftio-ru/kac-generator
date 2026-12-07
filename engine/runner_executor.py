@@ -502,7 +502,12 @@ class NativeResearchRunner:
       return CatalogueImageStore(native.CACHE_DIR)
      dependencies=PointDependencies(point_store,native._browser_factory,point_images,
                                      point_publish,point_confirm,point_confirm_locked,native._offer_to_dict)
-     point_view=SelectedCardPhotoRun(job,positions[0],request,dependencies).run()
+     if 'authorization' in request:
+      from .search.known_capture_intent import owned_capture_command
+      with owned_capture_command(claim,seal,native.CACHE_DIR,native_check,point_spend_fence=point_confirm_locked) as intent:
+       point_view=SelectedCardPhotoRun(job,positions[0],request,dependencies,intent=intent).run()
+     else:
+      point_view=SelectedCardPhotoRun(job,positions[0],request,dependencies).run()
     elif known_cards:
      if envelope['kind'] == 'known_cards_new_capture':
       from .search.known_capture_intent import owned_capture_command, KnownCaptureRefused

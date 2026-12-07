@@ -146,6 +146,9 @@ def unsupported_qualification(observation):
  if u is not None and (u['version']!=1 or u['kind']!='owned_product_preview'):return 'stored_unit_basis_version_unsupported'
  return None
 
+CARD_OPERATION_EVIDENCE_BYTES = 8192
+
+
 def validate_stored_attempt(value,row):
  """Validate stored journal attribution without turning a diagnostic into a transition."""
  from .catalogue import _host,_url,_stamp,_digest,selected_photo_deferral,selected_photo_deferral_reason
@@ -160,7 +163,7 @@ def validate_stored_attempt(value,row):
  item=value.get('card_operation')
  if item is None:return
  _need(type(item)is dict and set(item)=={'version','operation_id','state','evidence'}and type(item['version'])is int and item['version']==1 and type(item['operation_id'])is str and re.fullmatch('[0-9a-f]{32}',item['operation_id'])and item['state']in {'pending','resolved'}and type(item['evidence'])is dict,'stored_card_journal_shape')
- _bound_json(item['evidence'],8192)
+ _bound_json(item['evidence'],CARD_OPERATION_EVIDENCE_BYTES)
  capture=item['evidence'].get('captured_input')
  if 'capture_archive' in item['evidence']:
   from .acquisition_source_archive import valid_receipt

@@ -3,8 +3,14 @@
 from math import isfinite
 import re
 
-from .runner_protocol import SELECTED_CARD_PHOTO
+from .runner_protocol import SELECTED_CARD_PHOTO, digest
 from .search.catalogue import safe_deferred_check
+
+_EXPLICIT_REASONS = {
+    'selected_card_authority_expired': 'Истёк срок разрешения на новый захват выбранной карточки',
+    'selected_card_authority_refused': 'Разрешение на новый захват выбранной карточки не подтверждено',
+    'selected_card_pending_changed': 'Список открытых операций выбранной карточки изменился',
+}
 
 REASONS = {
     'awaiting_admission': 'Ожидает проверки выбранной карточки',
@@ -24,6 +30,7 @@ REASONS = {
     'selected_card_photo_unconfirmed': 'Совместная привязка текущей цены и снимка не подтверждена',
     'selected_card_processing_failed': 'Проверка карточки прервана, результат неизвестен',
     'selected_card_observed': 'Подтверждены текущая цена и снимок выбранной карточки',
+    **_EXPLICIT_REASONS,
 }
 
 _TRANSPORT_CHECKS = {
@@ -43,6 +50,17 @@ def transport_check(code: str, request_sent: bool | None) -> dict | None:
     return {'stage': witnessed[0], 'code': code}
 
 
+def explicit_authority_receipt(selection: dict) -> dict | None:
+    """Expose the exact grant and child plus a bounded digest of the approved parent set."""
+    authority = selection.get('authorization')
+    if authority is None:
+        return None
+    target, = authority['captures']
+    parents = target['parent_pending_ids']
+    return dict(grant_id=authority['grant_id'], operation_id=target['new_operation_id'],
+                parent_count=len(parents), parent_pending_sha256=digest(parents))
+
+
 def receipt_text(receipt: dict) -> str:
     """Render the same safe reason and durable identifiers into both native workbooks."""
     operation = receipt['operation_id'] or 'не выделена'
@@ -51,6 +69,10 @@ def receipt_text(receipt: dict) -> str:
         sent = 'есть текущее наблюдение'
     text = (f"{REASONS[receipt['reason_code']]} ({receipt['reason_code']}). "
             f"Задание {receipt['job_id']}, операция {operation}, запрос: {sent}.")
+    if 'explicit_authority' in receipt:
+        grant = receipt['explicit_authority']
+        text += (f" Разрешение {grant['grant_id']}, новая операция {grant['operation_id']}, "
+                 f"открытые операции {grant['parent_count']}, SHA-256 {grant['parent_pending_sha256']}.")
     if 'transport_check' in receipt:
         diagnostic = receipt['transport_check']
         text += f" Этап: {diagnostic['stage']}, причина: {diagnostic['code']}."
@@ -83,7 +105,7 @@ def require_receipt(envelope: dict, snapshot: dict, job: str, *, terminal: bool 
     required = {'job_id','operation_id','product_id','starting_observation_id','expected_revision',
                 'url','reason_code','request_sent'}
     if (type(value) is not dict or not required <= value.keys()
-            or value.keys() - required - {'observation','supplier_check','transport_check'}
+            or value.keys() - required - {'observation','supplier_check','transport_check','explicit_authority'}
             or snapshot.get('job_id') != job or snapshot.get('business_complete') is not False
             or snapshot.get('partial') is not True or row.get('index') != 0
             or row.get('number') != target['positions'][0]['number']
@@ -96,6 +118,15 @@ def require_receipt(envelope: dict, snapshot: dict, job: str, *, terminal: bool 
     if (operation is None and value['request_sent'] is not False or operation is not None and
             (type(operation) is not str or re.fullmatch('[a-f0-9]{32}', operation) is None)):
         raise ValueError('selected_card_operation_invalid')
+    approved = explicit_authority_receipt(target)
+    if approved is None:
+        if 'explicit_authority' in value or value['reason_code'] in _EXPLICIT_REASONS:
+            raise ValueError('selected_card_receipt_authority_invalid')
+    else:
+        authority = value.get('explicit_authority')
+        if (type(authority) is not dict or authority != approved or type(authority['parent_count']) is not int
+                or operation not in (None, approved['operation_id'])):
+            raise ValueError('selected_card_receipt_authority_invalid')
     offers, candidates = row.get('offers'), row.get('candidates')
     if value['reason_code'] == 'selected_card_observed':
         observation = value.get('observation')

@@ -61,6 +61,11 @@ class SelectedCardPhotoTests(TestCase):
         response = self.http('POST', '/research/cards/selected-photo', {})
         self.assertEqual(response.status_code, 422)
 
+    def test_explicit_new_photo_has_its_own_control_entry(self):
+        """Only the separate explicit action accepts its closed request shape."""
+        response = self.http('POST', '/research/cards/selected-photo/new', {})
+        self.assertEqual(response.status_code, 422)
+
     def http(self, method, path, body=None):
         """Call the installed app using in-process ASGI and no socket."""
         async def submit():
@@ -69,7 +74,7 @@ class SelectedCardPhotoTests(TestCase):
                 return await client.request(method, path, json=body, headers={'Idempotency-Key': KEY})
         return asyncio.run(submit())
 
-    def prepare(self, *, kind=None, stop_at=None):
+    def prepare(self, *, kind=None, stop_at=None, pending=False):
         """Set up ephemeral native source, health and dispatch stores under the audit guard."""
         stack = self.enterContext(ExitStack())
         seeds = test_selected_catalogue_proofs.SelectedProofTests()
@@ -77,7 +82,7 @@ class SelectedCardPhotoTests(TestCase):
         self.addCleanup(seeds.doCleanups)
         source = seeds.source(0, 130)
         other = seeds.source(1, 200, photo=True)
-        if kind == 'pending':
+        if kind == 'pending' or pending:
             seeds.store.card_operation(seeds.identity.key, 's0.test', source.url,
                                        operation_id='b' * 32, acquisition=seeds.admission)
         self.assertTrue(seeds.store.finish_acquisition(seeds.admission))
@@ -130,6 +135,20 @@ class SelectedCardPhotoTests(TestCase):
         self.render = stack.enter_context(patch.object(agent, '_capture_rendered_card',
                                                         side_effect=AssertionError('unexpected supplier I/O')))
         return seeds, source, control, observer, payload
+
+    def explicit_request(self, payload, *parents):
+        """Form the same closed request an authorized human sends to the separate endpoint."""
+        return dict(payload, parent_pending_ids=list(parents or ('b' * 32,)),
+                    reason='Exact new same-card price and photograph')
+
+    def enqueue_explicit(self, payload):
+        """Read the actual CONTROL response, including the fixed unspent grant and child."""
+        response = self.http('POST', '/research/cards/selected-photo/new', payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(set(result), {'job_id','grant_id','operation_id'})
+        self.assertNotEqual(result['operation_id'], 'b' * 32)
+        return result
 
     def enqueue(self, payload):
         """Verify exact duplicate idempotency and conflicting input at normal CONTROL."""
@@ -208,6 +227,313 @@ class SelectedCardPhotoTests(TestCase):
     def test_pending_refuses_without_reservation(self):
         """An unknown earlier operation stays pending and receives no replay authority."""
         self.assertIsNone(self.refusal('pending', 'card_pending_unknown')['operation_id'])
+
+    def assert_explicit_workbooks(self, files, grant, *, price=None):
+        """Require the spent grant and child on both native workbook variants."""
+        with ZipFile(BytesIO(files['supplier-research-package.zip'])) as archive:
+            packaged = archive.read('supplier-research-summary.xlsx')
+        for raw in (files['supplier-research-summary.xlsx'], packaged):
+            book = load_workbook(BytesIO(raw))
+            try:
+                context = ' '.join(str(cell.value) for row in book['Позиции'] for cell in row if cell.value)
+                for key in ('grant_id', 'operation_id'):
+                    self.assertIn(grant[key], context)
+                if price is not None:
+                    self.assertTrue(any(cell.value == price for sheet in book for row in sheet for cell in row))
+            finally:
+                book.close()
+
+    def test_explicit_child_once_after_lost_submit_ack_reaches_cold_reports(self):
+        """Commit the human intent once, recover its ACK, and deliver only the new child proof."""
+        from engine.runner_protocol import digest
+        from engine.search import known_capture_intent
+
+        seeds, source, control, observer, payload = self.prepare(pending=True)
+        parent = self.last_journal_operation(seeds, 'b' * 32)
+        body = self.explicit_request(payload)
+        self.assertEqual(self.http('POST', '/research/cards/selected-photo', body).status_code, 422)
+        first = control.enqueue_explicit_point_photo
+
+        def lose_submit_ack(*args, **kwargs):
+            """Drop only the first HTTP handler response after its real dispatch transaction."""
+            first(*args, **kwargs)
+            raise TimeoutError('synthetic submit ACK lost')
+
+        with patch.object(known_capture_intent, 'issue_point_authority', wraps=known_capture_intent.issue_point_authority) as mint:
+            with patch.object(control, 'enqueue_explicit_point_photo', side_effect=lose_submit_ack):
+                with self.assertRaises(TimeoutError):
+                    self.enqueue_explicit(body)
+            approved = self.enqueue_explicit(body)
+            self.assertEqual(self.enqueue_explicit(body), approved)
+            changed = dict(body, reason='Changed authority input')
+            self.assertEqual(self.http('POST', '/research/cards/selected-photo/new', changed).status_code, 409)
+            with patch.object(server_auth, 'approval_actor', return_value='server-basic:another'):
+                self.assertEqual(self.http('POST', '/research/cards/selected-photo/new', body).status_code, 409)
+            mint.assert_called_once()
+
+        self.use_render_fixture(seeds, source)
+        job = approved['job_id']
+        self.execute(seeds, control, observer, job)
+        public, files = self.exports(control, job)
+        row, = public['rows']
+        receipt = row['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], 'selected_card_observed')
+        self.assertEqual(receipt['operation_id'], approved['operation_id'])
+        self.assertEqual(receipt['observation']['amount'], 145)
+        self.assertEqual(receipt['observation']['sale_unit'], 'шт')
+        self.assertEqual(receipt['explicit_authority'], dict(
+            grant_id=approved['grant_id'], operation_id=approved['operation_id'],
+            parent_count=1, parent_pending_sha256=digest(['b' * 32]),
+        ))
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32), parent)
+        self.assertEqual(self.last_journal_operation(seeds, approved['operation_id'])['state'], 'resolved')
+        attempts = seeds.store.lookup(seeds.identity)['refresh_attempts']
+        linked, = [attempt['card_operation'] for attempt in attempts
+                  if attempt.get('card_operation', {}).get('operation_id') == approved['operation_id']
+                  and 'captured_input' in attempt['card_operation']['evidence']]
+        self.assertEqual(linked['evidence']['captured_input']['url'], source.url)
+        self.assertEqual(linked['evidence']['explicit_new_intent']['parent_pending_ids'], ['b' * 32])
+        self.assertEqual([offer['url'] for offer in row['offers']], [source.url])
+        self.assertEqual(hashlib.sha256(files[f"selected-card-{approved['operation_id']}.png"]).hexdigest(),
+                         receipt['observation']['image_sha256'])
+        with ZipFile(BytesIO(files['supplier-research-package.zip'])) as archive:
+            photos = [info for info in archive.infolist() if info.filename.endswith('.png')]
+            self.assertTrue(photos)
+            self.assertEqual({hashlib.sha256(archive.read(info)).hexdigest() for info in photos},
+                             {receipt['observation']['image_sha256']})
+        self.assert_export_reason(files, job, receipt)
+        self.assert_explicit_workbooks(files, approved, price=145)
+        self.render.assert_called_once()
+        self.assertEqual(self.render.call_args.args[1], source.url)
+        self.browser.assert_called_once()
+
+    def assert_explicit_refusal(self, seeds, control, observer, approved, reason, *, reserve=False):
+        """Check definitive no-send in the exact books and stable native reservation boundary."""
+        parent = self.last_journal_operation(seeds, 'b' * 32)
+        job = approved['job_id']
+        self.execute(seeds, control, observer, job)
+        public, files = self.exports(control, job)
+        receipt = public['rows'][0]['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], reason, receipt)
+        self.assertIs(receipt['request_sent'], False)
+        self.assertEqual(receipt['operation_id'], approved['operation_id'] if reserve else None)
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32), parent)
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+        self.assert_export_reason(files, job, receipt)
+        self.assert_explicit_workbooks(files, approved)
+        marker = self.explicit_spend_file(seeds, approved)
+        self.assertEqual(marker.is_file(), reserve)
+        if reserve:
+            child = self.last_journal_operation(seeds, approved['operation_id'])
+            self.assertEqual(child['state'], 'resolved')
+            self.assertEqual(child['evidence']['basis'], 'selected_card_proven_presend')
+            self.assertEqual(child['evidence']['reason_code'], reason)
+            self.assertEqual(child['evidence']['explicit_new_intent']['grant_id'], approved['grant_id'])
+
+    def explicit_spend_file(self, seeds, approved):
+        """Locate the exercised owned-capture ledger inside the disposable test root."""
+        return seeds.root.parent / 'known_capture_spends' / (approved['grant_id'] + '-' +
+                                                             approved['operation_id'] + '.spent')
+
+    def test_expired_explicit_child_readback_is_stable_and_never_spent(self):
+        """Same-key retry after expiry returns the original job, while claim cannot start capture."""
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        body = self.explicit_request(payload)
+
+        def past():
+            """Issue the real immutable grant below the present execution clock."""
+            return time.time() - 1801
+
+        with patch.object(control, 'clock', past):
+            approved = self.enqueue_explicit(body)
+        self.assertEqual(self.enqueue_explicit(body), approved)
+        self.assert_explicit_refusal(seeds, control, observer, approved, 'selected_card_authority_expired')
+
+    def test_expiry_after_reservation_ack_cannot_open_browser(self):
+        """A grant expiring while CONTROL acknowledges reservation cannot reach the browser factory."""
+        from types import SimpleNamespace
+        from engine.search import known_capture_intent
+
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        approved = self.enqueue_explicit(self.explicit_request(payload))
+        action = observer.action
+        advance = 0
+
+        def wall_clock():
+            """Move only the grant clock, preserving native lease and supplier clocks."""
+            return time.time() + advance
+
+        def expire_after_ack(job, name, token, fence, **fields):
+            """Let the real checkpoint commit before expiring this explicit grant."""
+            nonlocal advance
+            result = action(job, name, token, fence, **fields)
+            if name == 'checkpoint' and observer.receipts[-1]['reason_code'] == 'transport_outcome_unknown':
+                advance = 1801
+            return result
+
+        with (patch.object(known_capture_intent, 'time', SimpleNamespace(time=wall_clock)),
+              patch.object(observer, 'action', side_effect=expire_after_ack)):
+            self.execute(seeds, control, observer, approved['job_id'])
+        public, files = self.exports(control, approved['job_id'])
+        receipt = public['rows'][0]['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], 'selected_card_authority_expired')
+        self.assertEqual(receipt['operation_id'], approved['operation_id'])
+        self.assertIs(receipt['request_sent'], False)
+        self.assert_explicit_workbooks(files, approved)
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32)['state'], 'pending')
+        self.assertEqual(self.last_journal_operation(seeds, approved['operation_id'])['state'], 'pending')
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+
+    def test_explicit_wrong_pending_set_cannot_spend(self):
+        """A different parent set fails admission even when the approved selection is current."""
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        approved = self.enqueue_explicit(self.explicit_request(payload, 'c' * 32))
+        self.assert_explicit_refusal(seeds, control, observer, approved, 'selected_card_pending_changed')
+
+    def test_explicit_journal_budget_refuses_before_spend(self):
+        """A child whose linked evidence would exceed the native journal bound never consumes authority."""
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        parents = [f'{index:032x}' for index in range(260)]
+        approved = self.enqueue_explicit(self.explicit_request(payload, *parents))
+        self.assert_explicit_refusal(seeds, control, observer, approved, 'selected_card_authority_refused')
+
+    def test_explicit_revision_change_between_allocation_and_spend(self):
+        """A native writer on another URL after allocation advances the revision and prevents spending."""
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        approved = self.enqueue_explicit(self.explicit_request(payload))
+        allocate = seeds.store.acquire_missing
+        unrelated_url = next(url for url in seeds.sources if 's1.test' in url)
+
+        def intervene(*args, **kwargs):
+            """Advance the actual catalogue revision without changing the selected head or parents."""
+            admission = allocate(*args, **kwargs)
+            seeds.store.record_refresh_attempt(seeds.identity.key,'s1.test',unrelated_url,
+                attempted_at=time.time(),outcome='unknown',reason='fixture competing writer')
+            return admission
+
+        with patch.object(seeds.store, 'acquire_missing', side_effect=intervene):
+            self.assert_explicit_refusal(seeds, control, observer, approved, 'selected_card_stale')
+
+    def test_explicit_wrong_starting_head_cannot_spend(self):
+        """A current catalogue revision by itself gives no permission to change the selected head."""
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        body = self.explicit_request(dict(payload, observation_id='d' * 32))
+        approved = self.enqueue_explicit(body)
+        self.assert_explicit_refusal(seeds, control, observer, approved, 'selected_card_stale')
+
+    def test_explicit_cancellation_under_reservation_writer_never_spends(self):
+        """A CONTROL cancel visible only after acquiring the native writer prevents the durable spend."""
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        approved = self.enqueue_explicit(self.explicit_request(payload))
+        matches = seeds.store._card_head_matches
+
+        def cancel_with_writer(*args):
+            """Set real CONTROL cancellation after the exact head check in the native transaction."""
+            result = matches(*args)
+            control.cancel(approved['job_id'])
+            return result
+
+        with patch.object(seeds.store, '_card_head_matches', side_effect=cancel_with_writer):
+            self.assert_explicit_refusal(seeds, control, observer, approved, 'selected_card_cancelled')
+
+    def test_explicit_fence_loss_under_spend_writer_never_navigates(self):
+        """Loss of the CONTROL lease inside the native writer refuses even a correct head and parents."""
+        from engine.selected_card_photo import PointCheckpointFailed
+
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        body = self.explicit_request(payload)
+        approved = self.enqueue_explicit(body)
+        matches = seeds.store._card_head_matches
+
+        def expire_with_writer(*args):
+            """Expire the real dispatch lease before its after-lock heartbeat."""
+            result = matches(*args)
+            with control.tx() as database:
+                database.execute('UPDATE dispatch SET lease=0 WHERE id=?', (approved['job_id'],))
+            return result
+
+        with (patch.object(seeds.store, '_card_head_matches', side_effect=expire_with_writer),
+              self.assertRaises(PointCheckpointFailed)):
+            self.execute(seeds, control, observer, approved['job_id'])
+        self.assertFalse(self.explicit_spend_file(seeds, approved).exists())
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32)['state'], 'pending')
+        self.assertEqual(self.enqueue_explicit(body), approved)
+        self.assertIsNone(control.claim('fixture-runner', SEAL))
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+
+    def test_native_rollback_does_not_refund_spent_explicit_permission(self):
+        """A failed SQLite reservation after file fsync preserves the one-use marker and no wire."""
+        import sqlite3
+
+        seeds, _source, control, observer, payload = self.prepare(pending=True)
+        body = self.explicit_request(payload)
+        approved = self.enqueue_explicit(body)
+        marker = self.explicit_spend_file(seeds, approved)
+        bump = seeds.store._revision
+        fault_observed = False
+
+        def fail_native_reservation(database):
+            """Roll back the exact native transaction after durable authority consumption."""
+            nonlocal fault_observed
+            revision = bump(database)
+            if marker.is_file() and not fault_observed:
+                fault_observed = True
+                raise sqlite3.OperationalError('synthetic reservation rollback')
+            return revision
+
+        with patch.object(seeds.store, '_revision', side_effect=fail_native_reservation):
+            self.execute(seeds, control, observer, approved['job_id'])
+        self.assertTrue(fault_observed and marker.is_file())
+        self.assertEqual(json.loads(marker.read_text())['new_operation_id'], approved['operation_id'])
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32)['state'], 'pending')
+        self.assertFalse(any(value.get('card_operation', {}).get('operation_id') == approved['operation_id']
+                             for value in seeds.store.lookup(seeds.identity)['refresh_attempts']))
+        self.assertEqual(self.enqueue_explicit(body), approved)
+        self.assertIsNone(control.claim('fixture-runner', SEAL))
+        public, files = self.exports(control, approved['job_id'])
+        receipt = public['rows'][0]['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], 'selected_card_processing_failed')
+        self.assertIsNone(receipt['operation_id'])
+        self.assertIs(receipt['request_sent'], False)
+        self.assert_explicit_workbooks(files, approved)
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+
+    def test_explicit_cooldown_resolves_only_the_new_presend_child(self):
+        """Typed deferral settles only the exact allocated child and keeps the prior uncertainty."""
+        seeds, _source, control, observer, payload = self.prepare(kind='cooldown', pending=True)
+        approved = self.enqueue_explicit(self.explicit_request(payload))
+        self.assert_explicit_refusal(seeds, control, observer, approved, 'supplier_cooldown', reserve=True)
+
+    def test_confirmed_explicit_cancellation_resolves_only_the_new_child(self):
+        """The explicit reservation may close itself after same-fence cancellation before navigation."""
+        seeds, _source, control, observer, payload = self.prepare(stop_at='cancel', pending=True)
+        approved = self.enqueue_explicit(self.explicit_request(payload))
+        self.assert_explicit_refusal(seeds, control, observer, approved, 'selected_card_cancelled', reserve=True)
+
+    def test_explicit_lost_reservation_checkpoint_preserves_spend_and_parent(self):
+        """A committed but unacknowledged checkpoint permits cold recovery and never a second wire."""
+        from engine.selected_card_photo import PointCheckpointFailed
+
+        seeds, _source, control, observer, payload = self.prepare(stop_at='lost_ack', pending=True)
+        parent = self.last_journal_operation(seeds, 'b' * 32)
+        body = self.explicit_request(payload)
+        approved = self.enqueue_explicit(body)
+        with self.assertRaises(PointCheckpointFailed):
+            self.execute(seeds, control, observer, approved['job_id'])
+        self.assertEqual(self.enqueue_explicit(body), approved)
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+        self.assertTrue(self.explicit_spend_file(seeds, approved).is_file())
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32), parent)
+        self.assertEqual(self.last_journal_operation(seeds, approved['operation_id'])['state'], 'pending')
+        with control.tx() as database:
+            database.execute('UPDATE dispatch SET lease=0 WHERE id=?', (approved['job_id'],))
+        self.assert_recovered_unknown(control, approved['job_id'])
+        self.assertIsNone(control.claim('fixture-runner', SEAL))
 
     def test_cooldown_durable_without_browser(self):
         """The actual admission deferral carries exact no-send and prior transport evidence."""

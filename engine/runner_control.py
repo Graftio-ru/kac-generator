@@ -71,6 +71,48 @@ class RunnerControl:
  def enqueue(self,value,key,actor,*,work_seconds=1800):
   """Enqueue an ordinary command without access to the reserved service actor or kind."""
   return self._enqueue(value,key,actor,work_seconds=work_seconds,service=False)
+ def enqueue_explicit_point_photo(self, selection, key, actor, *, parents, reason):
+  """Reconcile the stable human request under the queue lock before minting one point authority."""
+  from .runner_protocol import selected_card_photo_payload
+  from .search.known_capture_intent import issue_point_authority, point_photo_request
+
+  selected_card_photo_payload(selection)
+  if (type(parents) is not list or not 1<=len(parents)<=4096
+      or any(type(parent) is not str or re.fullmatch('[a-f0-9]{32}',parent) is None for parent in parents)
+      or len(set(parents))!=len(parents)):
+   raise DispatchError('selected_card_parents_invalid')
+  if type(reason) is not str or not 1<=len(reason.strip())<=512 or any(ord(char)<32 for char in reason):
+   raise DispatchError('selected_card_authority_reason_invalid')
+  if (type(key) is not str or re.fullmatch('[A-Za-z0-9_-]{16,128}',key) is None
+      or key.startswith(SCHEDULED_REFRESH_PREFIX)):
+   raise DispatchError('idempotency_key_required')
+  request=bounded(dict(selection,parent_pending_ids=sorted(parents),reason=reason.strip()))
+  with self.tx() as db:
+   old=db.execute('SELECT id,actor,input,request_sha,source_seal FROM dispatch WHERE request_key=?',(key,)).fetchone()
+   if old:
+    envelope=json.loads(old['input'])
+    if (old['actor']!=actor or envelope.get('kind')!=SELECTED_CARD_PHOTO
+        or 'authorization' not in envelope.get('payload',{}) or digest(envelope)!=old['request_sha']
+        or digest(point_photo_request(envelope['payload']))!=digest(request)):
+     raise DispatchError('idempotency_conflict')
+    authority=envelope['payload']['authorization']
+    if authority['actor']!=actor or authority['source_seal']!=old['source_seal']:
+     raise DispatchError('idempotency_conflict')
+    job=old['id']
+   else:
+    payload=issue_point_authority(request,actor=actor,seal=self.seal,now=self.clock())
+    envelope=command(bounded(dict(version=1,kind=SELECTED_CARD_PHOTO,payload=payload)))
+    job=self._insert_manual(db,envelope,key,actor,digest(envelope),1800)
+    authority=payload['authorization']
+  return dict(job_id=job,grant_id=authority['grant_id'],operation_id=authority['captures'][0]['new_operation_id'])
+
+ def _insert_manual(self,db,value,key,actor,sha,work_seconds):
+  """Insert a manual dispatch under the caller's key lock; its work clock starts on claim."""
+  job=uuid.uuid4().hex[:12]
+  db.execute("INSERT INTO dispatch(id,request_key,request_sha,input,actor,state,outcome,source_seal)VALUES(?,?,?,?,?,'queued',?,?)",
+             (job,key,sha,canonical(value).decode(),actor,str(work_seconds),self.seal))
+  return job
+
  def enqueue_price_refresh(self, key: str, *, work_seconds: int, canary: bool = False,
                            target: PriceRefreshTarget | None = None, network_diagnostic: bool = False) -> str:
   """Queue a private refresh; diagnostics require an explicit pinned one-card canary."""
@@ -131,6 +173,8 @@ class RunnerControl:
   service_actor = actor == CATALOGUE_REFRESH_ACTOR
   if price_refresh != service or service_actor != service:
    raise DispatchError('runner_service_command_refused')
+  if envelope['kind']==SELECTED_CARD_PHOTO and 'authorization' in envelope['payload']:
+   raise DispatchError('runner_explicit_point_photo_requires_sealed_intake')
   if type(key)is not str or not re.fullmatch('[A-Za-z0-9_-]{16,128}',key):raise DispatchError('idempotency_key_required')
   if type(work_seconds)is not int or not 1<=work_seconds<=1800:raise DispatchError('runner_deadline_invalid')
   sha=digest(value)
@@ -141,10 +185,7 @@ class RunnerControl:
     return old['id']
    if key.startswith(SCHEDULED_REFRESH_PREFIX):
     raise DispatchError('scheduled_refresh_key_reserved')
-   job=uuid.uuid4().hex[:12]
-   # Work deadline begins at claim, so stopped runner does not consume work time.
-   db.execute("INSERT INTO dispatch(id,request_key,request_sha,input,actor,state,outcome,source_seal)VALUES(?,?,?,?,?,'queued',?,?)",(job,key,sha,canonical(value).decode(),actor,str(work_seconds),self.seal))
-   return job
+   return self._insert_manual(db,value,key,actor,sha,work_seconds)
  def claim(self,runner_id,source_seal):
   """Claim ordinary FIFO work first, then a still-current scheduled refresh."""
   if source_seal!=self.seal:raise DispatchError('runner_source_mismatch')

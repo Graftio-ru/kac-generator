@@ -166,10 +166,10 @@ def price_refresh_target(value: object) -> PriceRefreshTarget:
 SELECTED_CARD_PHOTO = 'selected_card_photo'
 
 
-def selected_card_photo_payload(value: object) -> dict:
+def selected_card_photo_payload(value: object, *, sealed: bool = False) -> dict:
  """Validate one canonical HTTPS card and its immutable catalogue selection."""
  fields = {'positions', 'url', 'product_id', 'observation_id', 'expected_revision'}
- if type(value) is not dict or set(value) != fields:
+ if type(value) is not dict or (set(value) != fields and (not sealed or set(value) != fields | {'authorization'})):
   raise ProtocolError('runner_selected_card_photo_invalid')
  url = value['url']
  known_cards_payload({'positions': value['positions'], 'targets': [{'index': 0, 'url': url}], 'extract': False})
@@ -179,6 +179,12 @@ def selected_card_photo_payload(value: object) -> dict:
      or type(value['observation_id']) is not str or re.fullmatch('[a-f0-9]{32}', value['observation_id']) is None
      or type(value['expected_revision']) is not int or not 1 <= value['expected_revision'] < 2**63):
   raise ProtocolError('runner_selected_card_photo_invalid')
+ if 'authorization' in value:
+  from .search.known_capture_intent import KnownCaptureRefused, validate_point_authority
+  try:
+   validate_point_authority(value)
+  except KnownCaptureRefused as error:
+   raise ProtocolError('runner_selected_card_photo_authority_invalid') from error
  return value
 
 
@@ -224,7 +230,7 @@ def command(value: object) -> dict:
  if value['kind'] == 'known_cards_new_capture':
   new_capture_payload(value['payload'])
  if value['kind'] == SELECTED_CARD_PHOTO:
-  selected_card_photo_payload(value['payload'])
+  selected_card_photo_payload(value['payload'],sealed=True)
  if value['kind'].startswith('candidate_'):
   payload=value['payload'];kind=value['kind']
   fields={'approval_id','expected_revision','reason'}if kind=='candidate_revoke'else{'position','catalogue_ref'}

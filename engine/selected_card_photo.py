@@ -1,6 +1,7 @@
 """One explicitly selected native price-and-photo operation under runner ownership."""
 
 from dataclasses import dataclass
+from contextlib import nullcontext
 from typing import Callable
 from uuid import uuid4
 
@@ -10,11 +11,12 @@ from .equipment_output_policy import is_graftio_equipment
 from .llm import job_request_limits
 from .offer_selection import offer_is_comparable
 from .schemas import PositionIn
-from .selected_card_photo_receipt import transport_check
+from .selected_card_photo_receipt import explicit_authority_receipt, transport_check
 from .search.catalogue import CatalogueConflict, identity_for_position, safe_deferred_check
 from .search.catalogue_producer import CataloguePublicationError, capture_and_publish, point_photo_publication
 from .search.catalogue_projection import catalogue_scope, project_product
 from .search.failure_policy import ResearchControlError, supplier_card_transport_diagnostic
+from .search.known_capture_intent import KnownCaptureRefused
 from .search.selected_proofs import proof_ready
 from .search.session import (
     PersistentSupplierHealth, SupplierDeferred, bounded_timeout, research_deadline,
@@ -50,7 +52,8 @@ class PointDependencies:
 class SelectedCardPhotoRun:
     """Capture one exact selected URL and retain a receipt across every admitted phase."""
 
-    def __init__(self, job: str, position: PositionIn, target: dict, dependencies: PointDependencies):
+    def __init__(self, job: str, position: PositionIn, target: dict, dependencies: PointDependencies,
+                 *, intent=None):
         """Keep one job's mutable result and the explicitly requested immutable anchor."""
         self.job = job
         self.request = position
@@ -62,6 +65,8 @@ class SelectedCardPhotoRun:
         self.start = target['observation_id']
         self.dependencies = dependencies
         self.store = dependencies.store
+        self.intent = intent
+        self.authority_receipt = explicit_authority_receipt(target)
         self.operation = None
         self.reservation_acknowledged = False
         self.entered_transport = False
@@ -72,6 +77,8 @@ class SelectedCardPhotoRun:
 
     def receipt(self, reason: str, **facts) -> dict:
         """Serialize known no-send versus unproved delivery without exposing raw errors."""
+        if self.authority_receipt is not None:
+            facts['explicit_authority'] = self.authority_receipt
         return dict(job_id=self.job, operation_id=self.operation, product_id=self.product,
                     starting_observation_id=self.start, expected_revision=self.target['expected_revision'],
                     url=self.url, reason_code=reason,
@@ -125,6 +132,8 @@ class SelectedCardPhotoRun:
         if not self.store.check_selected_card_head(self.admission, owner=self.job, host=self.host,
                                                    url=self.url, observation_id=self.start):
             raise PointRefused('selected_card_stale')
+        if self.intent is not None:
+            self.intent.check()
         bounded_timeout(0)
         self.entered_transport = True
 
@@ -138,15 +147,33 @@ class SelectedCardPhotoRun:
         if not found or not rendered_source or observation.image.status != 'captured':
             raise PointRefused('selected_card_photo_unconfirmed')
         self.dependencies.confirm()
-        return self.start, self.dependencies.confirm_locked
+        return self.start, self.confirm_publication_locked
+
+    def confirm_publication_locked(self):
+        """Check the existing after-lock heartbeat and any explicit authorization expiry."""
+        self.dependencies.confirm_locked()
+        if self.intent is not None:
+            self.intent.check()
 
     def capture(self):
-        """Reserve without overriding pending history, then reuse the model-free selected-photo producer."""
-        operation = uuid4().hex
+        """Bind the authorized child through reservation, retained input and publication."""
+        if self.intent is None:
+            operation = uuid4().hex
+            target_scope = nullcontext()
+        else:
+            self.dependencies.confirm()
+            operation = self.intent.operation_id(self.url)
+            target_scope = self.intent.bind_target(self.store, self.product, self.host, self.url, self.admission)
+        with target_scope:
+            return self.capture_bound(operation)
+
+    def capture_bound(self, operation):
+        """Reserve once, checkpoint before any transport, and publish only the exact child."""
         admitted = self.store.card_operation(
             self.product, self.host, self.url, operation_id=operation, acquisition=self.admission,
             expected_observation_id=self.start,
             evidence=dict(selected_photo_job_id=self.job, generation=self.admission.generation),
+            new_intent=self.intent,
         )
         if not admitted['allowed']:
             raise PointRefused(admitted.get('reason') or 'card_pending_unknown')
@@ -160,6 +187,8 @@ class SelectedCardPhotoRun:
                 with supplier_transport(self.url):
                     supplier_methods.current(self.grant, self.url)
                     bounded_timeout(0)
+                    if self.intent is not None:
+                        self.intent.check()
                     with (selected_browser_document(self.url), self.dependencies.browser_factory() as browser,
                           point_photo_publication(self.url, self.before_publication)):
                         observed = capture_and_publish(
@@ -196,6 +225,7 @@ class SelectedCardPhotoRun:
             reason='selected_proof_failed: Получение дополнительного снимка отложено поставщиком',
             acquisition=self.admission,
             close_point_presend=self.reservation_acknowledged,
+            point_intent=self.intent,
             photo_deferral=dict(job_id=self.job, operation_id=self.operation, stage='supplier_admission',
                                 request_sent=False, check=check),
         )
@@ -209,6 +239,8 @@ class SelectedCardPhotoRun:
         self.dependencies.publish(self.receipt('awaiting_admission'))
         try:
             bounded_timeout(0)
+            if self.intent is not None:
+                self.intent.check()
             self.admission = self.allocate()
             product, offer = self.capture()
             result = self.receipt('selected_card_observed', observation=dict(
@@ -221,6 +253,12 @@ class SelectedCardPhotoRun:
             result = self.receipt(str(error))
         except PointRefused as error:
             result = self.receipt(str(error))
+        except KnownCaptureRefused as error:
+            reason = {
+                'known_capture_expired': 'selected_card_authority_expired',
+                'known_capture_parents_changed': 'selected_card_pending_changed',
+            }.get(str(error), 'selected_card_authority_refused')
+            result = self.receipt(reason)
         except SelectedDocumentRefused as error:
             result = self.receipt('selected_card_transport_failed')
             diagnostic = transport_check(error.code, result['request_sent'])
@@ -251,7 +289,8 @@ class SelectedCardPhotoRun:
             if cancelled_by_control and self.reservation_acknowledged and not self.entered_transport:
                 try:
                     self.store.close_cancelled_selected_card(self.admission, self.host, self.url,
-                                                             owner=self.job, operation_id=self.operation)
+                                                             owner=self.job, operation_id=self.operation,
+                                                             point_intent=self.intent)
                 except CatalogueConflict:
                     result = self.receipt('selected_card_owner_lost')
             if self.admission is not None and not self.store.finish_acquisition(self.admission, owner=self.job):

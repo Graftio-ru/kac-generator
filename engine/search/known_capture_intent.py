@@ -39,13 +39,15 @@ def _hex(value: object, length: int) -> bool:
     return type(value) is str and re.fullmatch('[a-f0-9]{' + str(length) + '}', value) is not None
 
 
-def validate_authority(value: object, targets: list[dict]) -> dict:
+def validate_authority(value: object, targets: list[dict], *, point: dict | None = None) -> dict:
     """Validate the closed server authorization and exact target/parent mappings.
 
     Structural validation alone grants nothing: an owned sealed claim must later
     match actor, source, time and the private execution context.
     """
     fields = {'version', 'grant_id', 'actor', 'source_seal', 'issued_at', 'expires_at', 'reason', 'captures'}
+    if point is not None:
+        fields.add('point_photo')
     _need(type(value) is dict and set(value) == fields, 'known_capture_authority_shape')
     _need(type(value['version']) is int and value['version'] == 1, 'known_capture_authority_shape')
     _need(_hex(value['grant_id'], 32) and _hex(value['source_seal'], 64), 'known_capture_authority_identifier')
@@ -73,7 +75,46 @@ def validate_authority(value: object, targets: list[dict]) -> dict:
               and row['new_operation_id'] not in parents and row['new_operation_id'] not in operations, 'known_capture_operation')
         indices.add(row['index'])
         operations.add(row['new_operation_id'])
+    if point is not None:
+        anchor = value['point_photo']
+        _need(len(rows) == 1 and rows[0]['product_id'] == point['product_id']
+              and rows[0]['parent_pending_ids']
+              and type(anchor) is dict and anchor == point_photo_anchor(point)
+              and type(anchor['expected_revision']) is int, 'known_capture_point_binding')
     return value
+
+
+def point_photo_anchor(selection: dict) -> dict:
+    """Bind the existing owned-capture authority to the selected-photo purpose and exact native head."""
+    return {'purpose': 'selected_card_photo', 'observation_id': selection['observation_id'],
+            'expected_revision': selection['expected_revision']}
+
+
+def validate_point_authority(selection: dict) -> dict:
+    """Validate the one permitted authority inside the closed point envelope."""
+    return validate_authority(selection['authorization'], [{'index': 0, 'url': selection['url']}],
+                              point=selection)
+
+
+def point_photo_request(selection: dict) -> dict:
+    """Recover the canonical human input from its stored immutable server authorization."""
+    authority = validate_point_authority(selection)
+    return dict({key: value for key, value in selection.items() if key != 'authorization'},
+                parent_pending_ids=authority['captures'][0]['parent_pending_ids'], reason=authority['reason'])
+
+
+def issue_point_authority(request: dict, *, actor: str, seal: str, now: float) -> dict:
+    """Mint one owned capture only after CONTROL reserves a previously unseen semantic key."""
+    point = {key: value for key, value in request.items() if key not in {'parent_pending_ids', 'reason'}}
+    point['authorization'] = {
+        'version': 1, 'grant_id': uuid.uuid4().hex, 'actor': actor, 'source_seal': seal,
+        'issued_at': now, 'expires_at': now + MAX_AUTHORITY_SECONDS, 'reason': request['reason'],
+        'point_photo': point_photo_anchor(point),
+        'captures': [dict(index=0, url=point['url'], product_id=point['product_id'],
+                          new_operation_id=uuid.uuid4().hex, parent_pending_ids=request['parent_pending_ids'])],
+    }
+    validate_point_authority(point)
+    return point
 
 
 def issue_authority(positions: list, targets: list[dict], pending: list[dict], *, actor: str, source_seal: str, reason: str) -> dict:
@@ -112,14 +153,19 @@ def issue_authority(positions: list, targets: list[dict], pending: list[dict], *
 class _OwnedCaptureIntent:
     """Private capability bound to one verified claim, thread, store and target."""
 
-    def __init__(self, issuer: object, claim: dict, seal: str, cache: Path, control: Callable[[], object]) -> None:
+    def __init__(self, issuer: object, claim: dict, seal: str, cache: Path, control: Callable[[], object],
+                 *, point_spend_fence: Callable[[], None] | None = None) -> None:
         """Verify immutable claim bindings before any storage or capture side effect."""
-        from ..runner_protocol import digest
+        from ..runner_protocol import SELECTED_CARD_PHOTO, digest
         _need(issuer is _ISSUER, 'known_capture_issuer')
+        point_photo = point_spend_fence is not None
         envelope = claim['request']
-        _need(envelope['kind'] == 'known_cards_new_capture'
+        expected_kind = SELECTED_CARD_PHOTO if point_photo else 'known_cards_new_capture'
+        _need(envelope['kind'] == expected_kind
               and digest(envelope) == claim['input_sha256'] and claim['source_seal'] == seal, 'known_capture_claim')
-        value = validate_authority(envelope['payload']['authorization'], envelope['payload']['targets'])
+        payload = envelope['payload']
+        value = (validate_point_authority(payload) if point_photo
+                 else validate_authority(payload['authorization'], payload['targets']))
         _need(value['actor'] == claim.get('actor') and value['source_seal'] == seal, 'known_capture_claim')
         self.value = copy.deepcopy(value)
         _need(_hex(claim['job_id'], 12) and type(claim['fence']) is int
@@ -130,6 +176,7 @@ class _OwnedCaptureIntent:
         self.fence = claim['fence']
         self.rows = {row['url']: row for row in self.value['captures']}
         self.control = control
+        self.point_spend_fence = point_spend_fence
         self.creator = threading.current_thread()
         self.cache = Path(cache).resolve()
         self.spend_root = self.cache.parent / 'known_capture_spends'
@@ -137,6 +184,26 @@ class _OwnedCaptureIntent:
         self.target = None
         self.reference = None
         self.linked = False
+
+    def point_selection(self, store, acquisition, host, url, operation_id, observation_id):
+        """Return the approved pre-allocation revision only for the active exact point target."""
+        from ..runner_protocol import canonical
+        from .catalogue_observation_storage import CARD_OPERATION_EVIDENCE_BYTES
+
+        self.check()
+        anchor = self.value.get('point_photo')
+        _need(anchor is not None and anchor['observation_id'] == observation_id
+              and self.store is store and self.target is not None
+              and self.target == (acquisition.product_id, host, url, operation_id, acquisition),
+              'known_capture_point_binding')
+        # Reserve space for the largest child transition: its verified capture-input link.
+        # The bounded numeric capture epoch fits inside the 32-byte placeholder.
+        reference = dict(ref='captured_inputs/' + '0'*32 + '.json', record_sha256='0'*64,
+                         snapshot_sha256='0'*64, card_id='0'*32, url=url, captured_at='0'*32)
+        evidence = dict(selected_photo_job_id=self.job_id, generation=acquisition.generation,
+                        explicit_new_intent=self.spend_evidence(self.rows[url]), captured_input=reference)
+        _need(len(canonical(evidence)) <= CARD_OPERATION_EVIDENCE_BYTES, 'known_capture_point_journal_budget')
+        return anchor['expected_revision']
 
     def check(self) -> None:
         """Recheck active owner/thread/control and expiry before consumption or wire."""
@@ -179,6 +246,10 @@ class _OwnedCaptureIntent:
               and self.target[:4] == (product_id, host, url, operation_id), 'known_capture_target')
         row = self.rows[url]
         _need(sorted(item['operation_id'] for item in pending) == row['parent_pending_ids'], 'known_capture_parents_changed')
+        if self.point_spend_fence is not None:
+            # The caller already owns the native writer; require the bounded CONTROL acknowledgement.
+            self.point_spend_fence()
+            self.check()
         _need(not any(p.is_symlink() for p in [self.spend_root, *self.spend_root.parents]), 'known_capture_spend_path')
         self.spend_root.mkdir(mode=0o700, exist_ok=True)
         # A newly created ledger directory must itself survive a crash.
@@ -190,14 +261,7 @@ class _OwnedCaptureIntent:
         info = self.spend_root.stat()
         _need(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700, 'known_capture_spend_metadata')
         marker = self.spend_root / (self.value['grant_id'] + '-' + operation_id + '.spent')
-        evidence = {
-            'grant_id': self.value['grant_id'], 'job_id': self.job_id,
-            'input_sha256': self.input_sha256, 'source_seal': self.source_seal,
-            'fence': self.fence,
-            'authority_sha256': hashlib.sha256(json.dumps(self.value, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
-            'actor': self.value['actor'], 'parent_pending_ids': row['parent_pending_ids'],
-            'new_operation_id': operation_id,
-        }
+        evidence = self.spend_evidence(row)
         directory = os.open(self.spend_root, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             held = os.fstat(directory)
@@ -212,6 +276,26 @@ class _OwnedCaptureIntent:
             os.close(directory)
         self.check()
         return evidence
+
+    def spend_evidence(self, row: dict) -> dict:
+        """Derive the exact immutable native attribution for this claimed child."""
+        return {
+            'grant_id': self.value['grant_id'], 'job_id': self.job_id,
+            'input_sha256': self.input_sha256, 'source_seal': self.source_seal,
+            'fence': self.fence,
+            'authority_sha256': hashlib.sha256(json.dumps(self.value, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+            'actor': self.value['actor'], 'parent_pending_ids': row['parent_pending_ids'],
+            'new_operation_id': row['new_operation_id'],
+        }
+
+    def point_child_evidence(self, store, owner, product_id, url, operation_id) -> dict:
+        """Bind no-send closure to the claimed point child even after confirmed cancellation."""
+        row = self.rows.get(url)
+        _need(_ACTIVE.get() is self and threading.current_thread() is self.creator
+              and 'point_photo' in self.value and self.store is store and owner == self.job_id
+              and row is not None and (row['product_id'], row['new_operation_id']) == (product_id, operation_id),
+              'known_capture_point_binding')
+        return self.spend_evidence(row)
 
     def validate_link(self, store: object, product_id: str, host: str, url: str, operation_id: str, reference: dict, connection: object = None) -> None:
         """Require the exact verified retained reference and current native allocation."""
@@ -267,14 +351,22 @@ def active_intent() -> object | None:
     return _ACTIVE.get()
 
 
+def is_point_capture(capability: object) -> bool:
+    """Recognize only the private owned-capture type with the explicit point subject."""
+    return type(capability) is _OwnedCaptureIntent and 'point_photo' in capability.value
+
+
 @contextmanager
-def owned_capture_command(claim: dict, seal: str, cache: Path, control: Callable[[], object]) -> Iterator[None]:
+def owned_capture_command(claim: dict, seal: str, cache: Path, control: Callable[[], object],
+                          *, point_spend_fence: Callable[[], None] | None = None) -> Iterator[_OwnedCaptureIntent]:
     """Activate authority only for the executor's verified sealed claim; restore context."""
-    capability = _OwnedCaptureIntent(_ISSUER, claim, seal, cache, control)
+    capability = _OwnedCaptureIntent(_ISSUER, claim, seal, cache, control,
+                                     point_spend_fence=point_spend_fence)
     token = _ACTIVE.set(capability)
     try:
-        capability.check()
-        yield
+        if point_spend_fence is None:
+            capability.check()
+        yield capability
     finally:
         _ACTIVE.reset(token)
 

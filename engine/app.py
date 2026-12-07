@@ -3916,6 +3916,20 @@ class SelectedCardPhotoRequest(BaseModel):
     expected_revision: int = Field(ge=1, lt=2**63, strict=True)
 
 
+class ExplicitSelectedCardPhotoRequest(SelectedCardPhotoRequest):
+    """Request a separately authorized new child for the exact nonempty pending set."""
+
+    parent_pending_ids: list[str] = Field(min_length=1, max_length=4096)
+    reason: str = Field(min_length=1, max_length=512, strict=True)
+
+
+def _selected_photo_input(req: SelectedCardPhotoRequest) -> dict:
+    """Keep supplier offers and intake-only fields outside the canonical selection."""
+    payload = req.model_dump(mode='json', include={'url','product_id','observation_id','expected_revision'})
+    payload['positions'] = [req.position.model_copy(update={'offers': []}).model_dump(mode='json')]
+    return payload
+
+
 @app.post('/research/cards/selected-photo')
 def create_selected_card_photo(req: SelectedCardPhotoRequest, request: Request) -> dict[str, str]:
     """Queue an authenticated idempotent point command without touching a supplier on CONTROL."""
@@ -3925,8 +3939,7 @@ def create_selected_card_photo(req: SelectedCardPhotoRequest, request: Request) 
 
     if not _remote_control():
         raise HTTPException(409, 'remote_execution_required')
-    payload = req.model_dump(mode='json', exclude={'position'})
-    payload['positions'] = [req.position.model_copy(update={'offers': []}).model_dump(mode='json')]
+    payload = _selected_photo_input(req)
     try:
         actor = approval_actor()
         envelope = {'version': 1, 'kind': SELECTED_CARD_PHOTO, 'payload': payload}
@@ -3936,6 +3949,31 @@ def create_selected_card_photo(req: SelectedCardPhotoRequest, request: Request) 
     except DispatchError as error:
         raise HTTPException(409, str(error)) from None
     return {'job_id': job_id}
+
+
+@app.post('/research/cards/selected-photo/new')
+def create_explicit_selected_card_photo(req: ExplicitSelectedCardPhotoRequest, request: Request) -> dict[str, str]:
+    """Authorize one new exact photo child under the authenticated human idempotency key."""
+    from .runner_control import DispatchError
+    from .runner_protocol import ProtocolError
+    from .search.catalogue import identity_for_position
+    from .server_auth import approval_actor
+
+    if not _remote_control():
+        raise HTTPException(409, 'remote_execution_required')
+    actor = approval_actor()
+    try:
+        if identity_for_position(req.position).key != req.product_id:
+            raise ValueError('selected_card_product_mismatch')
+        return _runner_store().enqueue_explicit_point_photo(
+            _selected_photo_input(req), request.headers.get('Idempotency-Key'), actor,
+            parents=req.parent_pending_ids, reason=req.reason,
+        )
+    except DispatchError as error:
+        status = 409 if str(error) in {'idempotency_conflict','idempotency_key_required'} else 422
+        raise HTTPException(status, str(error)) from None
+    except (ProtocolError, ValueError):
+        raise HTTPException(422, 'selected_card_authority_request_invalid') from None
 
 
 @app.post('/research/cards/new')
