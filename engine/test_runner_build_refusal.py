@@ -21,7 +21,7 @@ from .runner_executor import DirectControl, NativeResearchRunner, RunnerExecutio
 from .runner_protocol import digest
 from .schemas import PositionIn
 from .search.acquisition_source_intent import components
-from .search.catalogue import CatalogueStore, ImageEvidence, SourceObservation, identity_for_position
+from .search.catalogue import CatalogueStore, ImageEvidence, RecordedRefresh, SourceObservation, identity_for_position
 
 SELLER_INNS = ('7707083893', '7701677700', '7842224734')
 PRICES = (100, 200, 300)
@@ -62,15 +62,18 @@ class BuildRefusalDiagnosticTests(unittest.TestCase):
             control.reconcile_lifecycle(grant, 'running')
         return control
 
-    def publish_prices(self, *, missing_png=False):
-        """Publish three distinct seller prices and optional local PNG bytes through native storage."""
+    def publish_prices(self, *, missing_png=False, cancelled=False):
+        """Publish three exact seller quotes and end the disposable allocation as requested."""
         identity = identity_for_position(self.position)
         hosts = [f'seller-{index}.test' for index in range(len(SELLER_INNS))]
         admission = self.store.acquire_unknown(identity, hosts, owner='fixture')
         for index, (host, price, inn) in enumerate(zip(hosts, PRICES, SELLER_INNS)):
             self.publish_quote(identity, admission, host, price, inn,
                                keep_png=not (missing_png and index == 0))
-        self.assertTrue(self.store.finish_acquisition(admission))
+        if cancelled:
+            self.assertTrue(self.store.cancel_acquisition(admission, reason='Earlier fixture owner cancelled'))
+        else:
+            self.assertTrue(self.store.finish_acquisition(admission))
 
     def publish_quote(self, identity, admission, host, price, inn, *, keep_png):
         """Store one native quote with independent seller provenance and a hash-bound generated PNG."""
@@ -121,9 +124,12 @@ class BuildRefusalDiagnosticTests(unittest.TestCase):
 
     def execute(self, claim, *, native_build=None):
         """Run the actual native dispatcher with no provider transport or real catalogue."""
+        from .builders import research_package
+
         with ExitStack() as stack:
             stack.enter_context(patch.object(native, '_catalogue_store', return_value=self.store))
             stack.enter_context(patch.object(config, 'CACHE_DIR', self.cache))
+            stack.enter_context(patch.object(research_package, 'CACHE_DIR', self.cache))
             stack.enter_context(patch.object(native, 'CACHE_DIR', self.cache))
             stack.enter_context(patch.object(native, 'OUTPUT_DIR', self.output))
             stack.enter_context(patch.object(pipeline, 'OUTPUT_DIR', self.output))
@@ -131,6 +137,7 @@ class BuildRefusalDiagnosticTests(unittest.TestCase):
                                             side_effect=AssertionError('unexpected supplier I/O')))
             stack.enter_context(patch.object(native, '_catalogue_image_store',
                                             side_effect=AssertionError('unexpected image transport')))
+            stack.enter_context(patch('engine.llm.complete_json', side_effect=AssertionError('unexpected model I/O')))
             if native_build is not None:
                 stack.enter_context(patch.object(native, '_build_native', side_effect=native_build))
             return NativeResearchRunner(self.root / 'runner', DirectControl(self.control), native,
@@ -185,9 +192,9 @@ class BuildRefusalDiagnosticTests(unittest.TestCase):
 
     def test_forged_and_foreign_details_fall_back_without_leaking(self):
         """A shaped payload, wrong position, or malformed typed count cannot grant a diagnostic."""
-        from .final_eligibility import CatalogueAcquisitionRequired
+        from .final_eligibility import CatalogueAcquisitionRequired, CatalogueOfferRefused
 
-        for case in ('untyped', 'foreign', 'repeated', 'malformed'):
+        for case in ('untyped', 'foreign', 'repeated', 'malformed', 'foreign_offer', 'malformed_offer'):
             with self.subTest(case=case):
                 self.control = self.running_control(case)
 
@@ -199,6 +206,10 @@ class BuildRefusalDiagnosticTests(unittest.TestCase):
                         raise HTTPException(422, detail)
                     if case in {'foreign', 'repeated'}:
                         raise HTTPException(422, detail) from CatalogueAcquisitionRequired()
+                    if case in {'foreign_offer', 'malformed_offer'}:
+                        reason = 'catalogue_offer_coverage_unverified'
+                        coordinates = (1, 23, 1) if case == 'foreign_offer' else (0, 23, 4)
+                        raise HTTPException(422, 'PRIVATE') from CatalogueOfferRefused(*coordinates, reason)
                     raise HTTPException(422, 'PRIVATE') from FinalEligibilityRefused(
                         'PRIVATE', [{'position': 23, 'eligible': 3, 'required': 3}])
 
@@ -235,11 +246,8 @@ class BuildRefusalDiagnosticTests(unittest.TestCase):
                 with self.assertRaisesRegex(RunnerExecutionError, 'already_attempted'):
                     self.execute(claim, native_build=lose_authority)
 
-    def test_three_proven_sellers_keep_ordinary_cold_documents(self):
-        """The normal KAC and ZIP still contain all three independent, bound offers."""
-        self.publish_prices()
-        self.execute(self.queue_build())
-        result = self.cold_get().json()
+    def assert_three_saved_offers(self, result):
+        """Read the real cold ordinary KAC and ZIP and compare the preserved prices and PNGs."""
         self.assertEqual(result['status'], 'done')
         self.assertNotIn('build_preflight_diagnostic', result)
         self.assertEqual(len(result['downloads']), 4)
@@ -260,3 +268,218 @@ class BuildRefusalDiagnosticTests(unittest.TestCase):
         expected = {sha256(path.read_bytes()).hexdigest() for path in self.cache.glob('*.png')}
         self.assertEqual(len(expected), 3)
         self.assertEqual(photos, expected)
+
+    def test_three_proven_sellers_keep_ordinary_cold_documents(self):
+        """A healthy allocation still exposes the normal KAC and reports."""
+        self.publish_prices()
+        self.execute(self.queue_build())
+        self.assert_three_saved_offers(self.cold_get().json())
+
+    def test_cancelled_allocation_keeps_exact_saved_evidence_buildable(self):
+        """With all selected coverage still linked, old cancellation only affects disclosure."""
+        self.publish_prices(cancelled=True)
+        identity = identity_for_position(self.position)
+        before = self.store.lookup(identity, include_history=True)
+        self.assertEqual(before['acquisition']['status'], 'cancelled')
+        self.assertTrue(before['acquisition']['error'])
+        self.execute(self.queue_build())
+        result = self.cold_get().json()
+        self.assert_three_saved_offers(result)
+        self.assertEqual(result['coverage_warnings'][0]['code'], 'source_coverage_uncertain')
+        self.assertEqual(self.store.lookup(identity, include_history=True), before)
+
+    def assert_selected_refusal(self, reason):
+        """Check the closed first selected-slot diagnostic and its existing UI message."""
+        result = self.assert_refusal()
+        self.assertEqual(result.get('build_preflight_diagnostic'), {
+            'code': 'catalogue_offer_not_ready',
+            'positions': [{'position': 23, 'slot': 1, 'reason': reason}],
+            'truncated': False,
+        })
+        self.assertIn('Позиция №23, предложение 1', result['error'])
+
+    def test_unverified_coverage_has_named_cold_refusal(self):
+        """A host review preserves the existing quote but cannot authorize final publication."""
+        self.publish_prices()
+        identity = identity_for_position(self.position)
+        before = self.store.lookup(identity)
+        self.assertTrue(self.store.publish_coverage(identity.key, 'seller-0.test',
+                                                    status='review', observed_at=time.time()))
+        self.assertEqual(self.store.lookup(identity)['heads'], before['heads'])
+        self.execute(self.queue_build())
+        self.assert_selected_refusal('catalogue_offer_coverage_unverified')
+
+    def test_multirow_legacy_refusal_does_not_invent_a_slot_cause(self):
+        """A coverage gap plus an aggregate legacy refusal cannot identify the failing row."""
+        self.publish_prices()
+        identity = identity_for_position(self.position)
+        self.assertTrue(self.store.publish_coverage(identity.key, 'seller-0.test',
+                                                    status='review', observed_at=time.time()))
+        positions = [self.position.model_copy(update={'number': number}).model_dump(mode='json')
+                     for number in (23, 24)]
+        self.execute(self.queue_build(positions))
+        self.assertNotIn('build_preflight_diagnostic', self.assert_refusal())
+
+    def test_terminal_legacy_owner_can_still_authorize_coverage_gap(self):
+        """A real durable legacy owner/frontier still authorizes a saved row through ordinary build."""
+        from .research_store import ResearchStore
+        from .search.acquisition_frontier import FrontierController, NeutralRecords, new_frontier
+
+        self.publish_prices()
+        identity = identity_for_position(self.position)
+        product = self.store.lookup(identity)
+        hosts = sorted(product['coverage'])
+        owner = 'a' * 12
+        grant = self.store.acquire_missing(identity, hosts, owner=owner,
+                                           expected_revision=product['revision'], mode='missing_data')
+        self.assertTrue(grant.allowed)
+        self.assertTrue(self.store.publish_coverage(identity.key, hosts[0], status='review',
+                                                    observed_at=time.time(), acquisition=grant))
+        research = ResearchStore(self.root / 'legacy-research')
+        self.addCleanup(research.close)
+        positions = [self.position.model_dump(mode='json')]
+        research.create_job(owner, positions, hosts)
+        context = research.acquisition_context(owner)
+        frontier = new_frontier(job_id=owner, input_sha256=context['input_sha256'], positions=positions,
+                                configured_hosts=hosts, index=0, product_id=identity.key,
+                                route_intent_sha256='e' * 64, acquisition_generation=grant.generation)
+        records = NeutralRecords(self.root / 'legacy-records', frontier)
+        controller = FrontierController(frontier, records)
+        _, query = controller.add_query('group', '"ABC123" цена', hosts)
+        task, = controller.start_query(query)['queries']
+        response = records.write_response(task['operation_id'], [], [])
+        controller.accept_response(query, response)
+        for phase in ('fallback', 'literal', 'complete'):
+            controller.plan_phase(phase, [])
+        ack = research.commit_acquisition_frontier(
+            owner, 0, controller.value, catalogue_store=self.store, admission=grant,
+            operation='fixture-legacy-frontier', expected_revision=0, expected_job_revision=context['job_revision'])
+        stamp = time.time()
+        pairs = {host: dict(host=host, status='review' if host == hosts[0] else 'found', checked_at=stamp)
+                 for host in hosts}
+        research.commit_update(owner, 'fixture-legacy-done', index=0, expected_revision=ack['row_revision'],
+                               expected_job_revision=ack['job_revision'], row_patch={'status': 'done'},
+                               pair_updates=pairs, terminal=True, lifecycle={'status': 'done'})
+        self.assertTrue(self.store.finish_acquisition(grant, owner=owner))
+        with patch.object(native, '_research_store', return_value=research):
+            self.execute(self.queue_build())
+        self.assert_three_saved_offers(self.cold_get().json())
+
+    def test_running_allocation_is_not_a_terminal_cancellation(self):
+        """A new live allocation still requires the existing authoritative gate."""
+        self.publish_prices(cancelled=True)
+        identity = identity_for_position(self.position)
+        product = self.store.lookup(identity)
+        grant = self.store.acquire_missing(
+            identity, tuple(product['coverage']), owner='b' * 12,
+            expected_revision=product['revision'], mode='missing_data')
+        self.assertTrue(grant.allowed)
+        self.execute(self.queue_build())
+        self.assertNotIn('build_preflight_diagnostic', self.assert_refusal())
+
+    def test_selected_pending_blocks_even_after_allocation_cancelled(self):
+        """Keep a newer exact selected reservation blocking despite three saved quotes."""
+        self.publish_prices(cancelled=True)
+        identity = identity_for_position(self.position)
+        self.assertTrue(self.store.card_operation(
+            identity.key, 'seller-0.test', 'https://seller-0.test/product/ABC123',
+            operation_id='b' * 32)['allowed'])
+        self.execute(self.queue_build())
+        self.assert_selected_refusal('catalogue_build_capture_unsettled')
+
+    def settle_selected_refresh(self, outcome, reason, *, failure_stage=None):
+        """Append a newer native scheduled settlement without replacing the selected head."""
+        identity = identity_for_position(self.position)
+        before = self.store.lookup(identity)
+        head, = [head for head in before['heads'] if head['host'] == 'seller-0.test']
+        refresh = RecordedRefresh(identity.key, head['host'], head['url'],
+                                  head['current']['observation_id'], 'c' * 32, time.time())
+        self.assertEqual(self.store.begin_recorded_refresh(refresh), '')
+        # A generated closed receipt exercises the reader without supplier transport.
+        failure = (dict(version=1, job_id='d' * 12, operation_id=refresh.operation_id,
+                        stage=failure_stage, error_type='PlaywrightError')
+                   if failure_stage is not None else None)
+        self.store.record_refresh_attempt(
+            identity.key, refresh.host, refresh.url, attempted_at=refresh.attempted_at,
+            outcome=outcome, reason=reason, recorded_refresh=refresh, capture_failure=failure)
+        self.assertEqual(self.store.lookup(identity)['heads'], before['heads'])
+
+    def test_newer_contrary_settlement_blocks_unchanged_selected_head(self):
+        """A newer exact out-of-stock journal is a HOLD even without a replacement observation."""
+        self.publish_prices(cancelled=True)
+        self.settle_selected_refresh('parse_error', 'refresh_out_of_stock')
+        self.execute(self.queue_build())
+        self.assert_selected_refusal('catalogue_offer_current_contradiction')
+
+    def test_technical_settlement_does_not_revoke_saved_quote(self):
+        """A settled technical result neither changes the saved price nor proves revocation."""
+        self.publish_prices(cancelled=True)
+        self.settle_selected_refresh('network_error', 'supplier_card_network_error')
+        self.execute(self.queue_build())
+        self.assert_three_saved_offers(self.cold_get().json())
+
+    def test_uncertain_selected_adapter_settlement_blocks_new_cancellation_path(self):
+        """A receipt that places an unknown result inside the exact adapter remains blocking."""
+        self.publish_prices(cancelled=True)
+        self.settle_selected_refresh('unknown', 'refresh_failed', failure_stage='supplier_adapter')
+        self.execute(self.queue_build())
+        self.assert_selected_refusal('catalogue_build_capture_unsettled')
+
+    def test_exact_unknown_without_stage_blocks_new_cancellation_path(self):
+        """An unknown selected settlement without stage proof cannot establish safe reuse."""
+        self.publish_prices(cancelled=True)
+        self.settle_selected_refresh('unknown', 'refresh_failed')
+        self.execute(self.queue_build())
+        self.assert_selected_refusal('catalogue_build_capture_unsettled')
+
+    def test_proved_pre_adapter_failure_does_not_revoke_saved_quote(self):
+        """A validated failure before supplier adapter entry preserves the saved offer."""
+        self.publish_prices(cancelled=True)
+        self.settle_selected_refresh('unknown', 'refresh_failed', failure_stage='pre_supplier_adapter')
+        self.execute(self.queue_build())
+        self.assert_three_saved_offers(self.cold_get().json())
+
+    def test_exact_unknown_without_stage_keeps_existing_done_path(self):
+        """The extra proof requirement applies only to the new cancellation path."""
+        self.publish_prices()
+        self.settle_selected_refresh('unknown', 'refresh_failed')
+        self.execute(self.queue_build())
+        self.assert_three_saved_offers(self.cold_get().json())
+
+    def test_changed_revision_cancel_or_expiry_keeps_staged_build_private(self):
+        """Revoke catalogue or claim authority after real KAC bytes enter artifact staging."""
+        original_put = DirectControl.put_artifact
+        self.publish_prices(cancelled=True)
+        identity = identity_for_position(self.position)
+        for action in ('cancel', 'expire', 'revision'):
+            with self.subTest(action=action):
+                self.control = self.running_control(f'late-{action}')
+                staged = []
+
+                def revoke(client, job, token, fence, entry, raw):
+                    """Stage bytes normally, then make the previous authority stale."""
+                    result = original_put(client, job, token, fence, entry, raw)
+                    staged.append(entry['name'])
+                    if len(staged) == 1:
+                        if action == 'cancel':
+                            self.control.cancel(job)
+                        elif action == 'expire':
+                            self.now += self.control.lease_seconds + 1
+                        else:
+                            self.publish_quote(identity, None, 'seller-0.test', 150, SELLER_INNS[0], keep_png=True)
+                    return result
+
+                claim = self.queue_build()
+                with patch.object(DirectControl, 'put_artifact', revoke):
+                    if action == 'revision':
+                        self.execute(claim)
+                    else:
+                        with self.assertRaises((DispatchError, RunnerExecutionError)):
+                            self.execute(claim)
+                self.assertTrue(staged)
+                result = self.cold_get().json()
+                if action == 'revision':
+                    self.assertEqual(result['error_code'], 'runner_build_catalogue_changed')
+                    self.assertTrue(self.store.resolve_observation(identity.key, f'{150:032x}')['current'])
+                self.assertEqual(result['downloads'], [])
+                self.assertEqual(self.cold_get('/download/kac').status_code, 404)

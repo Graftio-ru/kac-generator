@@ -34,11 +34,26 @@ _BUILD_DIAGNOSTIC_LIMIT = 64
 def _build_refusal_diagnostic(error: Exception, requested_positions: list[dict]) -> dict | None:
     """Copy only proved native preflight facts for positions in the sealed build command."""
     from fastapi import HTTPException
-    from .final_eligibility import CatalogueAcquisitionRequired, FinalEligibilityRefused
+    from .final_eligibility import (
+        CATALOGUE_OFFER_REFUSAL_REASONS, CatalogueAcquisitionRequired, CatalogueOfferRefused,
+        FinalEligibilityRefused,
+    )
 
     if type(error) is not HTTPException or error.status_code != 422:
         return None
     cause = error.__cause__
+    if type(cause) is CatalogueOfferRefused:
+        if (type(cause.index) is not int or not 0 <= cause.index < len(requested_positions)
+                or type(cause.position) is not int or abs(cause.position) >= 2**63
+                or type(cause.slot) is not int or not 1 <= cause.slot <= 3
+                or type(cause.reason) is not str or cause.reason not in CATALOGUE_OFFER_REFUSAL_REASONS):
+            return None
+        requested_number = requested_positions[cause.index].get('number')
+        if type(requested_number) is not int or requested_number != cause.position:
+            return None
+        return dict(code='catalogue_offer_not_ready',
+                    positions=[dict(position=cause.position, slot=cause.slot, reason=cause.reason)],
+                    truncated=False)
     if type(cause) is FinalEligibilityRefused:
         diagnostic = FinalEligibilityRefused.diagnostic(cause)
         positions = diagnostic['positions']
@@ -77,6 +92,15 @@ def _build_refusal_message(diagnostic: dict) -> str:
     if diagnostic['code'] == 'catalogue_acquisition_required':
         numbers = ', '.join(map(str, positions[:3]))
         return f'Позиций нет в каталоге ({numbers}{more}). Сначала заполните каталог для этих позиций.'
+    if diagnostic['code'] == 'catalogue_offer_not_ready':
+        row, = positions
+        reason = {
+            'catalogue_offer_coverage_unverified': 'сводка источника не подтверждает сохранённое наблюдение',
+            'catalogue_build_capture_unsettled': 'результат проверки карточки ещё не подтверждён',
+            'catalogue_offer_current_contradiction': 'в журнале есть более новая противоречащая проверка карточки',
+        }[row['reason']]
+        return (f"Позиция №{row['position']}, предложение {row['slot']}: {reason}. "
+                'Сверьте подтверждение источника перед сборкой.')
     counts = ', '.join(f"№{row['position']}: {row['eligible']} из {row['required']}" for row in positions[:3])
     return f'Недостаточно подтверждённых предложений ({counts}{more}). Проверьте цены и подтверждения поставщиков.'
 

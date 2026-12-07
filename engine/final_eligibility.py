@@ -1,12 +1,34 @@
 """One final-document boundary: contextual admissibility and three independent sellers."""
 from contextlib import contextmanager
+from typing import Literal
 
 from .offer_selection import independent_offers, offer_is_comparable
 from .equipment_output_policy import is_graftio_equipment, letter_offers
+from .search.catalogue import CatalogueConflict
 
 
 class CatalogueAcquisitionRequired(ValueError):
     """Mark a native build refusal for requested rows missing from the catalogue."""
+
+
+CATALOGUE_OFFER_REFUSAL_REASONS = frozenset({
+    'catalogue_offer_coverage_unverified',
+    'catalogue_build_capture_unsettled',
+    'catalogue_offer_current_contradiction',
+})
+
+
+class CatalogueOfferRefused(CatalogueConflict):
+    """A closed native refusal tied to a selected offer and its input row."""
+
+    def __init__(self, index: int, position: int, slot: int, reason: str):
+        """Retain numeric request coordinates and a machine reason for the cold receipt."""
+        super().__init__(reason)
+        self.index, self.position, self.slot, self.reason = index, position, slot, reason
+
+
+class _SelectedAttemptConflict(CatalogueConflict):
+    """A selected card's journal blocks reuse of its current quote."""
 
 
 class FinalEligibilityRefused(ValueError):
@@ -98,6 +120,7 @@ class CatalogueBuild:
         """Freeze only known market rows after the native final offer selection."""
         self.store = store
         self.snapshot = snapshot
+        self._independently_ready: set[int] | None = None
         self.rows = {
             index: (result.position.model_copy(deep=True),
                     tuple(offer.model_copy(deep=True) for offer in result.offers))
@@ -105,9 +128,9 @@ class CatalogueBuild:
             if index in known and not result.position.is_unique and not is_graftio_equipment(result.position)
         }
 
-    def _checked_rows(self, db):
-        """Recheck the native revision, current heads, proof bytes and selected operation states."""
-        from .search.catalogue import CatalogueConflict, identity_for_position
+    def _checked_rows(self, db, coverage_holds: dict[int, CatalogueOfferRefused] | None = None) -> set[int]:
+        """Recheck exact saved evidence and optionally record offer coverage gaps for preflight."""
+        from .search.catalogue import identity_for_position
         from .search.catalogue_projection import catalogue_scope
         from .search.selected_proofs import proof_ready
         from .search.session import bounded_timeout
@@ -124,22 +147,33 @@ class CatalogueBuild:
                 matches = self.store._identity_candidates(db, identity)
                 if len(matches) != 1 or matches[0]['id'] != product['product_id']:
                     raise CatalogueConflict('catalogue_build_identity_changed')
-                selected = [offer for offer in offers if offer.catalogue_ref]
-                confirmed = [
-                    self._check_observation(db, product, offer, proof_ready(offer, position))
-                    for offer in selected
-                ]
                 allocation = product.get('acquisition') or {}
-                if len(confirmed) == 3 and all(confirmed) and allocation.get('status') in (None, 'done') and not allocation.get('error'):
+                cancelled = allocation.get('status') == 'cancelled'
+                selected = [(slot, offer) for slot, offer in enumerate(offers, 1) if offer.catalogue_ref]
+                all_confirmed = len(selected) == 3
+                for slot, offer in selected:
+                    try:
+                        finding = self._check_observation(
+                            db, product, offer, proof_ready(offer, position), after_cancellation=cancelled)
+                    except _SelectedAttemptConflict as error:
+                        raise CatalogueOfferRefused(index, position.number, slot, str(error)) from error
+                    if finding == 'coverage_unverified' and len(selected) == 3 and coverage_holds is not None:
+                        coverage_holds.setdefault(index, CatalogueOfferRefused(
+                            index, position.number, slot, 'catalogue_offer_coverage_unverified'))
+                    all_confirmed = all_confirmed and finding == 'confirmed'
+                # Ending the earlier allocation does not revoke a current observation.
+                # Pending work on a selected card is checked independently above.
+                ordinary = allocation.get('status') in (None, 'done') and not allocation.get('error')
+                if all_confirmed and (ordinary or cancelled):
                     independently_ready.add(index)
         bounded_timeout(0)
         return independently_ready
 
     @staticmethod
-    def _check_observation(db, product, offer, proof):
-        """Require one exact current record and never count an unresolved selected capture."""
-        from .search.catalogue import CatalogueConflict
-
+    def _check_observation(
+        db, product, offer, proof, *, after_cancellation: bool,
+    ) -> Literal['confirmed', 'source_unverified', 'coverage_unverified']:
+        """Verify the current observation, then distinguish missing source and coverage provenance."""
         reference = offer.catalogue_ref
         heads = [head for head in product['heads']
                  if head['current']['observation_id'] == reference['observation_id']]
@@ -154,20 +188,19 @@ class CatalogueBuild:
         ).fetchone()
         if row is None:
             raise CatalogueConflict('catalogue_build_head_changed')
-        CatalogueBuild._check_attempts(product, head, row['revision'])
+        CatalogueBuild._check_attempts(product, head, row['revision'], after_cancellation=after_cancellation)
+        if observation['state'] != 'observed' or not observation.get('seller_evidence'):
+            return 'source_unverified'
         coverage = product['coverage'].get(head['host'], {})
-        return (
-            observation['state'] == 'observed' and bool(observation.get('seller_evidence'))
-            and coverage.get('status') == 'found' and coverage.get('product_presence') == 'observed'
-            and coverage.get('observation_id') == observation['observation_id']
-            and coverage.get('observed_at') == observation['observed_at']
-        )
+        if (coverage.get('status') == 'found' and coverage.get('product_presence') == 'observed'
+                and coverage.get('observation_id') == observation['observation_id']
+                and coverage.get('observed_at') == observation['observed_at']):
+            return 'confirmed'
+        return 'coverage_unverified'
 
     @staticmethod
-    def _check_attempts(product, head, observation_revision):
-        """Check the selected operation under both its requested and observed card URLs."""
-        from .search.catalogue import CatalogueConflict
-
+    def _check_attempts(product, head, observation_revision, *, after_cancellation: bool = False):
+        """Check selected journals on both URLs, including newer exact contrary settlements."""
         identifier = head['current']['observation_id']
         urls = {head['url'], head['current']['requested_url']}
         current = {}
@@ -180,21 +213,30 @@ class CatalogueBuild:
                     current[kind, attempt['url'], event['operation_id']] = (event, attempt)
         for (kind, _, operation), (event, attempt) in current.items():
             pending = event['state'] == 'pending'
-            if pending and (operation == identifier or attempt['catalogue_attempt_revision'] > observation_revision):
-                raise CatalogueConflict('catalogue_build_capture_unsettled')
+            newer = attempt['catalogue_attempt_revision'] > observation_revision
+            if pending and (operation == identifier or newer):
+                raise _SelectedAttemptConflict('catalogue_build_capture_unsettled')
+            if kind == 'recorded_refresh' and not pending and newer and event['current_id'] == identifier:
+                if (attempt['outcome'] == 'parse_error'
+                        and attempt['reason'] in {'refresh_out_of_stock', 'refresh_identity_unconfirmed'}):
+                    raise _SelectedAttemptConflict('catalogue_offer_current_contradiction')
+                if after_cancellation and attempt['outcome'] == 'unknown':
+                    # The native journal validates any capture receipt against this operation.
+                    # Only a pre-adapter receipt proves that the supplier adapter was never entered.
+                    failure = attempt.get('capture_failure') or {}
+                    if failure.get('stage') != 'pre_supplier_adapter':
+                        raise _SelectedAttemptConflict('catalogue_build_capture_unsettled')
             if operation != identifier:
                 continue
             if kind == 'card_operation' and event['evidence'].get('basis') != 'observation':
-                raise CatalogueConflict('catalogue_build_capture_unsettled')
+                raise _SelectedAttemptConflict('catalogue_build_capture_unsettled')
             if kind == 'recorded_refresh' and (attempt['outcome'] != 'observed'
                                                or attempt['observation_id'] != identifier
                                                or attempt['source_url'] != head['url']):
-                raise CatalogueConflict('catalogue_build_capture_unsettled')
+                raise _SelectedAttemptConflict('catalogue_build_capture_unsettled')
 
     def require_rendered_selection(self, results):
         """Refuse if the final builders would receive different catalogue references."""
-        from .search.catalogue import CatalogueConflict
-
         for index, (_, offers) in self.rows.items():
             expected = tuple(offer.catalogue_ref for offer in offers if offer.catalogue_ref)
             actual = tuple(offer.catalogue_ref for offer in results[index].offers if offer.catalogue_ref)
@@ -205,8 +247,11 @@ class CatalogueBuild:
         """Use verified catalogue evidence, retaining the existing gate for other saved rows."""
         if not self.rows:
             return []
+        from fastapi import HTTPException
+
+        coverage_holds: dict[int, CatalogueOfferRefused] = {}
         with self.store._connection() as db:
-            independently_ready = self._checked_rows(db)
+            independently_ready = self._checked_rows(db, coverage_holds)
         positions = [None] * (max(self.rows) + 1)
         warnings = []
         from .search.catalogue import identity_for_position
@@ -219,7 +264,18 @@ class CatalogueBuild:
                     warnings.append(dict(number=position.number, code='source_coverage_uncertain', reason=notice))
         fallback = self.rows.keys() - independently_ready
         if fallback:
-            warnings.extend(legacy(positions, self.snapshot, fallback, self.store))
+            try:
+                warnings.extend(legacy(positions, self.snapshot, fallback, self.store))
+            except HTTPException as error:
+                # The legacy refusal is aggregate. Attach a proved local gap
+                # only when the legacy gate was checking that one row.
+                if (len(fallback) == 1 and error.status_code == 422 and type(error.detail) is dict
+                        and error.detail.get('code') == 'catalogue_final_not_ready'):
+                    hold = coverage_holds.get(next(iter(fallback)))
+                    if hold is not None:
+                        raise hold from error
+                raise
+        self._independently_ready = independently_ready
         return warnings
 
     @contextmanager
@@ -229,7 +285,8 @@ class CatalogueBuild:
             yield
             return
         with self.store._connection(write=True) as db:
-            self._checked_rows(db)
+            if self._checked_rows(db) != self._independently_ready:
+                raise CatalogueConflict('catalogue_build_readiness_changed')
             yield
 
 
