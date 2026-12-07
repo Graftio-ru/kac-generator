@@ -6,6 +6,7 @@ again, even after control transport or process restart. Native catalogue/cache
 and manual-approval authority never migrate to the website control.
 """
 import base64,hashlib,json,math,os,sqlite3,threading,time
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +27,59 @@ RESEARCH_MIN_WORK_SECONDS=30
 _CONTROL_FAILURE_STAGES=frozenset({'heartbeat_rpc','snapshot_read','checkpoint_rpc','terminal_ownership','terminal_ack'})
 _CONTROL_ERROR_TYPES=frozenset({'RunnerExecutionError','DispatchError','ProtocolError','StoreError','Invalid','Conflict','CatalogueStoreError','CatalogueConflict','ResearchControlError','ResearchProgressError','SearchBudgetExceeded','MethodControlError','MethodUnavailable','HTTPError','URLError','JSONDecodeError','UnicodeDecodeError','ValueError','TypeError','KeyError','OSError','TimeoutError','ConnectionError','ConnectionResetError','BrokenPipeError','SSLError','SSLCertVerificationError','ReadTimeout','ConnectTimeout','ConnectError','ReadError','WriteError','RemoteProtocolError','PoolTimeout','RuntimeError'})
 _RUNNER_ERROR_CODES=frozenset({'runner_lease_lost','runner_native_unsettled','runner_finalization_budget_insufficient','runner_cancelled','runner_result_unacknowledged','runner_control_not_drained','runner_terminal_ownership_invalid'})
+
+_BUILD_DIAGNOSTIC_LIMIT = 64
+
+
+def _build_refusal_diagnostic(error: Exception, requested_positions: list[dict]) -> dict | None:
+    """Copy only proved native preflight facts for positions in the sealed build command."""
+    from fastapi import HTTPException
+    from .final_eligibility import CatalogueAcquisitionRequired, FinalEligibilityRefused
+
+    if type(error) is not HTTPException or error.status_code != 422:
+        return None
+    cause = error.__cause__
+    if type(cause) is FinalEligibilityRefused:
+        diagnostic = FinalEligibilityRefused.diagnostic(cause)
+        positions = diagnostic['positions']
+        if any(row['required'] not in (1, 3) or row['eligible'] >= row['required']
+               for row in positions):
+            return None
+        numbers = [row['position'] for row in positions]
+    elif type(cause) is CatalogueAcquisitionRequired:
+        detail = error.detail
+        if (type(detail) is not dict or set(detail) != {'code', 'reason', 'positions'}
+                or type(detail['code']) is not str or type(detail['reason']) is not str
+                or detail['code'] != 'catalogue_acquisition_required'
+                or type(detail['positions']) is not list):
+            return None
+        numbers = detail['positions']
+        diagnostic = dict(code='catalogue_acquisition_required',
+                          positions=numbers[:_BUILD_DIAGNOSTIC_LIMIT],
+                          truncated=len(numbers) > _BUILD_DIAGNOSTIC_LIMIT)
+    else:
+        return None
+
+    # Rows in one estimate can share a row number across source sheets.
+    # Validate multiplicity without assuming that requested numbers are unique.
+    if not numbers or any(type(number) is not int or abs(number) >= 2**63 for number in numbers):
+        return None
+    requested = Counter(row['number'] for row in requested_positions if type(row.get('number')) is int)
+    if Counter(numbers) - requested:
+        return None
+    return diagnostic
+
+
+def _build_refusal_message(diagnostic: dict) -> str:
+    """Explain a closed diagnostic in the existing UI error field without using exception text."""
+    positions = diagnostic['positions']
+    more = ' и другие' if len(positions) > 3 or diagnostic['truncated'] else ''
+    if diagnostic['code'] == 'catalogue_acquisition_required':
+        numbers = ', '.join(map(str, positions[:3]))
+        return f'Позиций нет в каталоге ({numbers}{more}). Сначала заполните каталог для этих позиций.'
+    counts = ', '.join(f"№{row['position']}: {row['eligible']} из {row['required']}" for row in positions[:3])
+    return f'Недостаточно подтверждённых предложений ({counts}{more}). Проверьте цены и подтверждения поставщиков.'
+
 
 def _catalogue_admission_report(snapshot, positions, job):
  """Require both no-write refusals, confirmed cleanup, and the original uncancelled input row."""
@@ -908,6 +962,10 @@ class NativeResearchRunner:
       sequence[0]+=1;control=self.client.action(job,'heartbeat',token,fence,sequence=sequence[0])
       if control['cancel_requested']or check():raise RunnerExecutionError('runner_lease_lost')
       refusal={'job_id':job,'command':kind,'status':'error','error_code':'runner_build_validation_refused','error':'Сборка отклонена штатными проверками входных данных','outputs':[],'output_names':{},'preflight_refused':True}
+      diagnostic = _build_refusal_diagnostic(error, payload['positions'])
+      if diagnostic is not None:
+       refusal['build_preflight_diagnostic'] = diagnostic
+       refusal['error'] = _build_refusal_message(diagnostic)
       ack=self.client.action(job,'complete',token,fence,manifest=[],public_snapshot=refusal,outcome='error')
       if ack.get('acknowledged')is not True:raise RunnerExecutionError('runner_result_unacknowledged')
      self._state(job,'acknowledged',ack);return ack

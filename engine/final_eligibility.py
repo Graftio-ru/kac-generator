@@ -5,6 +5,10 @@ from .offer_selection import independent_offers, offer_is_comparable
 from .equipment_output_policy import is_graftio_equipment, letter_offers
 
 
+class CatalogueAcquisitionRequired(ValueError):
+    """Mark a native build refusal for requested rows missing from the catalogue."""
+
+
 class FinalEligibilityRefused(ValueError):
     """Expected native refusal; receipt diagnostics never include exception text."""
     code = 'final_document_not_ready'

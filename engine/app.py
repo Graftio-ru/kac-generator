@@ -4556,7 +4556,8 @@ def _build_from_server_snapshot(req,store,snapshot,known,*,_synchronous=False,_b
     from .equipment_output_policy import is_graftio_equipment
     unknown=[p.number for index,p in enumerate(req.positions) if index not in known and not p.is_unique and not is_graftio_equipment(p) and not any(o.price_with_vat>0 for o in p.offers)]
     if unknown:
-        raise HTTPException(422,dict(code='catalogue_acquisition_required',reason='Сначала запустите поиск через /parse или /search_position для неизвестных товаров',positions=unknown))
+        from .final_eligibility import CatalogueAcquisitionRequired
+        raise HTTPException(422,dict(code='catalogue_acquisition_required',reason='Сначала запустите поиск через /parse или /search_position для неизвестных товаров',positions=unknown)) from CatalogueAcquisitionRequired()
     from .source_review import review_pending
     if any(outcome.get('status') != 'done' for outcome in req.source_outcomes):
         raise HTTPException(422, 'Не все исходники обработаны. Итоговые документы нельзя собрать '
