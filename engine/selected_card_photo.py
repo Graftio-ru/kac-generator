@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from contextlib import nullcontext
+from time import time
 from typing import Callable
 from uuid import uuid4
 
@@ -12,10 +13,11 @@ from .llm import job_request_limits
 from .offer_selection import offer_is_comparable
 from .schemas import PositionIn
 from .selected_card_photo_receipt import explicit_authority_receipt, transport_check
-from .search.catalogue import CatalogueConflict, identity_for_position, safe_deferred_check
+from .search.catalogue import CatalogueConflict, SourceObservation, identity_for_position, safe_deferred_check
 from .search.catalogue_producer import CataloguePublicationError, capture_and_publish, point_photo_publication
 from .search.catalogue_projection import catalogue_scope, project_product
 from .search.failure_policy import ResearchControlError, supplier_card_transport_diagnostic
+from .search.http_card import captured_manufacturer_article, rendered_photo_valid
 from .search.known_capture_intent import KnownCaptureRefused
 from .search.selected_proofs import proof_ready
 from .search.session import (
@@ -74,6 +76,8 @@ class SelectedCardPhotoRun:
         self.host = None
         self.grant = None
         self.article = ''
+        self.require_fresh_article = False
+        self.transport_epoch: float | None = None
 
     def receipt(self, reason: str, **facts) -> dict:
         """Serialize known no-send versus unproved delivery without exposing raw errors."""
@@ -101,7 +105,12 @@ class SelectedCardPhotoRun:
         self.host = head['host']
         self.article = head['current']['manufacturer_code'].strip().casefold()
         if not self.article:
-            raise PointRefused('selected_card_unqualified')
+            # Only a stock point anchored to the literal article and maker from
+            # bound native position cells can proceed without a saved article.
+            if self.intent is not None or self.authority_receipt is not None or self.identity.kind != 'article':
+                raise PointRefused('selected_card_unqualified')
+            self.article = self.identity.code.casefold()
+            self.require_fresh_article = True
         with catalogue_scope(self.store, snapshot=product):
             if self.exact_offer(product, self.start) is None:
                 raise PointRefused('selected_card_unqualified')
@@ -136,8 +145,32 @@ class SelectedCardPhotoRun:
             self.intent.check()
         bounded_timeout(0)
         self.entered_transport = True
+        if self.require_fresh_article:
+            self.transport_epoch = time()
 
-    def before_publication(self, observation, found, rendered_source):
+    def confirm_fresh_article(self, facts: dict) -> None:
+        """Require an independently owned manufacturer code on the fresh quote and photo frame.
+
+        The requested identity supplies the comparison only. A missing, foreign
+        or unbound observed code stops publication before the image is retained.
+        """
+        rendered = facts.get('rendered_source')
+        observed_at = facts.get('captured_at')
+        checked_at = time()
+        if (self.transport_epoch is None or type(observed_at) not in (int, float)
+                or not self.transport_epoch <= observed_at <= checked_at or facts.get('http_source') or not rendered
+                or facts.get('url') != self.url or facts.get('requested_url') != self.url
+                or captured_manufacturer_article(facts).strip().casefold() != self.article):
+            raise PointRefused('selected_card_publication_refused')
+        context = facts.get('context_capture_evidence')
+        photo = facts.get('screenshot_context')
+        if (not context or not photo
+                or not rendered_photo_valid(rendered, context, photo, latest_observed_at=checked_at)):
+            raise PointRefused('selected_card_photo_unconfirmed')
+
+    def before_publication(
+        self, observation: SourceObservation, found: bool, rendered_source: dict | None,
+    ) -> tuple[str, Callable[[], None]]:
         """Check exact same-card photo and fresh CONTROL ownership before the native write lock."""
         if (not self.entered_transport or observation.observation_id != self.operation
                 or observation.requested_url != self.url or observation.url != self.url
@@ -190,7 +223,10 @@ class SelectedCardPhotoRun:
                     if self.intent is not None:
                         self.intent.check()
                     with (selected_browser_document(self.url), self.dependencies.browser_factory() as browser,
-                          point_photo_publication(self.url, self.before_publication)):
+                          point_photo_publication(
+                              self.url, self.before_publication,
+                              validate_facts=self.confirm_fresh_article if self.require_fresh_article else None,
+                          )):
                         observed = capture_and_publish(
                             self.store, self.identity, self.position, self.url, browser=browser,
                             image_store=self.dependencies.image_store(), acquisition=self.admission,
@@ -217,8 +253,6 @@ class SelectedCardPhotoRun:
             check = safe_deferred_check(error.check, self.host)
         except (ValueError, TypeError):
             return self.receipt('selected_card_transport_failed')
-        from time import time
-
         value = self.receipt(check['reason_code'], supplier_check=check)
         self.store.record_refresh_attempt(
             self.product, self.host, self.url, attempted_at=time(), outcome='unknown',

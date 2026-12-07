@@ -152,6 +152,11 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
     from .session import bounded_timeout
     from .owned_purchase_row import CONDITIONAL_BASE_REVIEW, from_facts
     bounded_timeout(1)
+    point = _POINT_PHOTO_PUBLICATION.get()
+    if point is not None and point.validate_facts is not None:
+        if not verified_owner:
+            raise CataloguePublicationError('catalogue_owner_unconfirmed')
+        point.validate_facts(facts)
     conditional_base = None
     if type(source_review) is dict and source_review.get('code')==CONDITIONAL_BASE_REVIEW:
         conditional_base = _conditional_snapshot_price(position,facts)
@@ -328,10 +333,8 @@ def publish_facts(store, identity, position, facts, *, image_store, offer=None, 
     price_on_request = bool(quote_only and not identity_reason and observation.state == 'unpriced')
     bounded_timeout(1) # Cancellation after capture/upload forbids publication.
     review = {'source_review': source_review} if source_review is not None else {}
-    point = _POINT_PHOTO_PUBLICATION.get()
     if point is not None:
-        _, point_guard = point
-        expected_head, confirm_locked = point_guard(observation, found, facts.get('rendered_source'))
+        expected_head, confirm_locked = point.guard(observation, found, facts.get('rendered_source'))
         review.update(expected_head=expected_head, confirm_point_locked=confirm_locked)
     store.append_observation(identity.key,observation,acquisition=acquisition,
                              coverage_status='found' if found else 'review',price_on_request=price_on_request, **review)
@@ -632,13 +635,29 @@ def _neutral_facts(record, requested_url, root):
 _NATIVE_SOURCE_PRICE: ContextVar[Literal['ordinary', 'recorded'] | None] = ContextVar(
     'catalogue_native_source_price', default=None,
 )
-_POINT_PHOTO_PUBLICATION: ContextVar[tuple[str, Callable] | None] = ContextVar('catalogue_point_photo_publication', default=None)
+
+
+@dataclass(frozen=True)
+class _PointPhotoPublication:
+    """Carry the exact point URL and checks for pre-image facts and the fenced native append."""
+
+    url: str
+    guard: Callable[[SourceObservation, bool, dict | None], tuple[str, Callable[[], None]]]
+    validate_facts: Callable[[dict], None] | None
+
+
+_POINT_PHOTO_PUBLICATION: ContextVar[_PointPhotoPublication | None] = ContextVar(
+    'catalogue_point_photo_publication', default=None,
+)
 
 
 @contextmanager
-def point_photo_publication(url, guard):
-    """Require the point command's exact photo/price and control checks before native publication."""
-    token = _POINT_PHOTO_PUBLICATION.set((url, guard))
+def point_photo_publication(
+    url: str, guard: Callable[[SourceObservation, bool, dict | None], tuple[str, Callable[[], None]]],
+    *, validate_facts: Callable[[dict], None] | None = None,
+):
+    """Scope point-only capture checks and optionally reject fresh facts before retaining the image."""
+    token = _POINT_PHOTO_PUBLICATION.set(_PointPhotoPublication(url, guard, validate_facts))
     try:
         yield
     finally:
@@ -648,7 +667,7 @@ def point_photo_publication(url, guard):
 def require_point_card_url(actual, requested):
     """Keep redirects outside explicit point mode's exact source before accepting frame or photo."""
     point = _POINT_PHOTO_PUBLICATION.get()
-    if point is not None and (actual != point[0] or requested != point[0]):
+    if point is not None and (actual != point.url or requested != point.url):
         raise CataloguePublicationError('catalogue_source_binding_invalid')
 
 

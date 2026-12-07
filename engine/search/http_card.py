@@ -1329,8 +1329,8 @@ def _retained_photo_scope(capability):
  try:yield
  finally:_RETAINED_PHOTO_INPUT.reset(token)
 
-def rendered_photo_valid(evidence,context,reference):
- """Attachment validity only; missing bytes never erase the financial DOM."""
+def rendered_photo_valid(evidence,context,reference,*,latest_observed_at: float | None = None):
+ """Validate the exact photo and DOM bracket, optionally bounded by the current operation clock."""
  try:
   retained=_read_rendered_source(evidence)
   if not retained:return False
@@ -1338,6 +1338,7 @@ def rendered_photo_valid(evidence,context,reference):
   binding=evidence.get('photo_binding')
   if type(binding) is not dict or set(binding)!={'after_main_facts','context'} or binding['context']!=context:return False
   after=_read_render_frame(binding['after_main_facts'])
+  if latest_observed_at is not None and not after['observed_at']<=latest_observed_at:return False
   if not _read_rendered_source({**after.get('rendered_source',{}),'main_facts':binding['after_main_facts']}):return False
   stamp=record['observed_at']
   if any(after.get(k)!=frame.get(k) for k in _RENDER_FRAME if k!='observed_at') or after.get('rendered_source',{}).get('body_sha256')!=record['body_sha256'] or not stamp<=context['captured_at']<=after['observed_at'] or after['observed_at']-stamp>30:return False
@@ -1413,7 +1414,8 @@ def captured_manufacturer_article(facts):
     """Read an independently owned manufacturer code from the same capture generation.
 
     Return an empty code on incomplete bindings, competing identity roles, or
-    unavailable evidence. The result is only evidence for a rejection gate.
+    unavailable evidence. This verifies identity only; it grants no price or
+    attachment authority.
     """
     try:
         source = facts.get('http_source')

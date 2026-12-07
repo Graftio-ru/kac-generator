@@ -14,14 +14,37 @@ class SelectedProofTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name);self.store=CatalogueStore(self.root/'catalogue.sqlite3');self.p=SpecPosition(number=1,name='Изделие',type_mark='ABC123',unit='шт',qty=12);self.identity=identity_for_position(self.p);self.hosts=[f's{i}.test' for i in range(5)];self.admission=self.store.acquire_unknown(self.identity,self.hosts,owner='fixture');self.sources={}
   self.cache=patch('engine.config.CACHE_DIR',self.root);self.cache.start();self.addCleanup(self.cache.stop)
- def source(self,index,price,*,photo=False):
-  url=f'https://s{index}.test/product/ABC123';stamp=time.time();oid=uuid.uuid4().hex;title='Изделие ABC123';text=f'{title}\nАртикул: ABC123\nЦена {price} руб. с НДС\nза 1 шт'
-  image=ImageEvidence(oid,url,stamp,'missing',error='not_selected_price_observation')
+ def source(self,index,price,*,photo=False,manufacturer_code=None,seller=None):
+  """Publish a synthetic native head with optional manufacturer code and owned seller evidence."""
+  mark = self.p.type_mark
+  url = f'https://s{index}.test/product/{mark}'
+  stamp, oid = time.time(), uuid.uuid4().hex
+  title = ' '.join(filter(None, (self.p.name, self.identity.manufacturer, mark)))
+  article = mark if manufacturer_code is None else manufacturer_code
+  text = f'{title}\nАртикул: {mark}\nЦена {price} руб. с НДС\nза 1 шт'
+  image = ImageEvidence(oid, url, stamp, 'missing', error='not_selected_price_observation')
   if photo:
-   path=self.root/(oid+'.png');Image.new('RGB',(20,10),'white').save(path);raw=path.read_bytes();sha=hashlib.sha256(raw).hexdigest();context=dict(version=1,role='review_context',filename=path.name,sha256=sha,url=url,captured_at=stamp,width=20,height=10,document_width=20,document_height=10,truncated=False)
-   image=ImageEvidence(oid,url,stamp,'captured',local_path=path.name,sha256=sha,size=len(raw),captured_at=stamp,context_evidence=context)
-  source=SourceObservation(oid,self.identity,self.hosts[index],url,url,stamp,'supplier_rendered',title,'ABC123',text,hashlib.sha256(text.encode()).hexdigest(),price,'RUB','included','шт',1,None,'','in_stock','observed',f'Seller {index}',['7707083893','7842224734','7708503727','7812014560','7702070139'][index],image,'catalogue-v1')
-  self.store.append_observation(self.identity.key,source,acquisition=self.admission,coverage_status='found');self.sources[url]=source;return source
+   path = self.root / (oid + '.png')
+   Image.new('RGB', (20, 10), 'white').save(path)
+   data = path.read_bytes()
+   sha = hashlib.sha256(data).hexdigest()
+   context = dict(version=1, role='review_context', filename=path.name, sha256=sha, url=url,
+                  captured_at=stamp, width=20, height=10, document_width=20, document_height=10,
+                  truncated=False)
+   image = ImageEvidence(oid, url, stamp, 'captured', local_path=path.name, sha256=sha,
+                         size=len(data), captured_at=stamp, context_evidence=context)
+  if seller is None:
+   inn = ['7707083893','7842224734','7708503727','7812014560','7702070139'][index]
+   name, evidence = f'Seller {index}', None
+  else:
+   name, inn, evidence = seller(url, stamp)
+  source = SourceObservation(
+   oid, self.identity, self.hosts[index], url, url, stamp, 'supplier_rendered', title, article,
+   text, hashlib.sha256(text.encode()).hexdigest(), price, 'RUB', 'included', 'шт', 1, None,
+   '', 'in_stock', 'observed', name, inn, image, 'catalogue-v1', seller_evidence=evidence)
+  self.store.append_observation(self.identity.key, source, acquisition=self.admission, coverage_status='found')
+  self.sources[url] = source
+  return source
  def result(self):return project_product(self.store,self.identity,self.p)
  def test_price_only_matrix_preserved_and_client_photo_flag_cannot_qualify(self):
   self.source(0,100)

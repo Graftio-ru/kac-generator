@@ -20,6 +20,7 @@ from engine.runner_control import RunnerControl
 from engine.runner_executor import DirectControl, NativeResearchRunner
 from engine.search import agent, http_card, whitelist
 from engine.search.card_batch import CardSnapshot
+from engine.search.catalogue import identity_for_position
 from engine.search.product_identity import rendered_identity
 from engine.search.session import PersistentSupplierHealth, transport_started
 from engine.search.supplier_health_store import Outcome, SupplierHealthStore
@@ -74,14 +75,47 @@ class SelectedCardPhotoTests(TestCase):
                 return await client.request(method, path, json=body, headers={'Idempotency-Key': KEY})
         return asyncio.run(submit())
 
-    def prepare(self, *, kind=None, stop_at=None, pending=False):
+    def prepare(self, *, kind=None, stop_at=None, pending=False, missing_article=False, native_article=False):
         """Set up ephemeral native source, health and dispatch stores under the audit guard."""
         stack = self.enterContext(ExitStack())
         seeds = test_selected_catalogue_proofs.SelectedProofTests()
         seeds.setUp()
         self.addCleanup(seeds.doCleanups)
-        source = seeds.source(0, 130)
-        other = seeds.source(1, 200, photo=True)
+        suppliers = seeds.root / 'suppliers.md'
+        suppliers.write_text(
+            '| ООО Проверочный продавец | | 7707083893 | https://s0.test |\n'
+            '| ООО Второй проверочный продавец | | 7842224734 | https://s1.test |\n'
+            '| ООО Третий проверочный продавец | | 7708503727 | https://s2.test |\n'
+        )
+        stack.enter_context(patch.object(whitelist, 'SUPPLIERS_FILE', suppliers))
+        for name in ('_BY_HOST', '_ACTIVE_HOSTS', '_ACTIVE_SOURCE_SHA', '_PRIMARY_REFERENCE_REVISION'):
+            stack.enter_context(patch.object(whitelist, name, getattr(whitelist, name)))
+        if native_article:
+            self.assertTrue(seeds.store.finish_acquisition(seeds.admission))
+            seeds.p = seeds.p.model_copy(update={
+                'number': 23, 'qty': 14, 'name': 'Лоток перфорированный', 'type_mark': '3526210',
+                'source_evidence': {'reader': 'native_pdf', 'cells': {
+                    'name': 'Лоток перфорированный', 'article': '3526210', 'maker': 'DKC'}},
+            })
+            seeds.identity = identity_for_position(seeds.p)
+            self.assertEqual(seeds.identity.kind, 'article')
+            seeds.admission = seeds.store.acquire_unknown(seeds.identity, seeds.hosts, owner='fixture')
+        def seller(url, stamp):
+            """Freeze the synthetic approved seller entry for the same seeded observation."""
+            from engine.requisites.supplier import captured_seller_evidence, seller_evidence_requisites
+
+            reference = whitelist.capture_seller_reference(url, stamp)
+            evidence = captured_seller_evidence(dict(url=url, captured_at=stamp, seller_reference_snapshot=reference))
+            requisites = seller_evidence_requisites(evidence)
+            self.assertTrue(requisites.inn)
+            return requisites.name, requisites.inn, evidence
+
+        saved_code = '' if missing_article or kind == 'missing_legacy_article' else None
+        seller_fixture = seller if native_article else None
+        source = seeds.source(0, 130, manufacturer_code=saved_code, seller=seller_fixture)
+        other = seeds.source(1, 200, photo=True, seller=seller_fixture)
+        if native_article:
+            seeds.source(2, 220, photo=True, seller=seller_fixture)
         if kind == 'pending' or pending:
             seeds.store.card_operation(seeds.identity.key, 's0.test', source.url,
                                        operation_id='b' * 32, acquisition=seeds.admission)
@@ -105,11 +139,6 @@ class SelectedCardPhotoTests(TestCase):
         stack.enter_context(patch.object(app, 'CACHE_DIR', root))
         stack.enter_context(patch.object(agent, 'CACHE_DIR', root))
         stack.enter_context(patch.object(http_card, 'CACHE_DIR', root))
-        suppliers = root / 'suppliers.md'
-        suppliers.write_text('| ООО Проверочный продавец | | 7707083893 | https://s0.test |\n')
-        stack.enter_context(patch.object(whitelist, 'SUPPLIERS_FILE', suppliers))
-        for name in ('_BY_HOST','_ACTIVE_HOSTS','_ACTIVE_SOURCE_SHA','_PRIMARY_REFERENCE_REVISION'):
-            stack.enter_context(patch.object(whitelist, name, getattr(whitelist, name)))
         self.assertIsNotNone(whitelist.seller_reference_for(source.url))
         stack.enter_context(patch('engine.builders.research_package.CACHE_DIR', root))
         stack.enter_context(patch('engine.search.whitelist.whitelist_hosts', return_value=seeds.hosts))
@@ -703,20 +732,25 @@ class SelectedCardPhotoTests(TestCase):
         self.assertTrue(proof)
         return proof[-1]
 
-    def snapshot(self, seeds, source, *, foreign=False):
+    def snapshot(self, seeds, source, *, foreign=False, article_role='manufacturer',
+                 price=True, stale=False, tampered=False, wrong_photo=False, future_after=False):
         """Generate coherent DOM, dated seller authority and before/after PNG ownership."""
         url = source.url + '/neighbor' if foreign else source.url
-        title = 'Изделие ABC123'
-        html = (
-            '<main itemscope itemtype="https://schema.org/Product"><h1>Изделие ABC123</h1>'
-            '<div>Артикул:<br><span itemprop="mpn">ABC123</span></div><span itemprop="sku">SELLER789</span>'
-            '<p><span>145 руб.</span> / шт</p>'
-            '<input type="number" name="quantity" value="1" data-price="145">'
-            '<button>Купить</button></main>'
-        )
+        mark = seeds.p.type_mark
+        title = source.title
+        manufacturer = '9999999' if article_role == 'foreign' else mark
+        article_html = (f'<div>Артикул производителя:<br><span itemprop="mpn">{manufacturer}</span></div>'
+                        if article_role in {'manufacturer', 'foreign'} else '')
+        sku = mark if article_role == 'seller' else 'SELLER789'
+        purchase = ('<p><span>145 руб.</span> / шт</p>'
+                    '<input type="number" name="quantity" value="1" data-price="145">'
+                    '<button>Купить</button>' if price else '<p>Цена по запросу</p>')
+        html = (f'<main itemscope itemtype="https://schema.org/Product"><h1>{title}</h1>'
+                f'{article_html}<span itemprop="sku">{sku}</span>{purchase}</main>')
         owned = http_card._neutral_owner(html, url)
         self.assertIsNotNone(owned)
-        mark, stamp = seeds.p.type_mark, time.time() - .02
+        offset = -60 if stale else 0
+        stamp = time.time() + offset
 
         def frame(epoch):
             """Persist an immutable simulated DOM observation with its exact frame reference."""
@@ -734,28 +768,197 @@ class SelectedCardPhotoTests(TestCase):
                                sha256=hashlib.sha256(data).hexdigest(), observed_at=epoch)
 
         before, first = frame(stamp)
-        after, second = frame(stamp+.01)
         photo = seeds.root / 'fixture-current.png'
         Image.new('RGB', (32, 24), 'white').save(photo)
         context = dict(version=1, role='review_context', filename=photo.name,
                        sha256=hashlib.sha256(photo.read_bytes()).hexdigest(), url=url,
-                       captured_at=stamp+.005, width=32, height=24, document_width=32,
+                       captured_at=time.time()+offset, width=32, height=24, document_width=32,
                        document_height=24, truncated=False)
+        after, second = frame(time.time()+offset+(20 if future_after else 0))
         rendered = http_card.rendered_source(before, first, after=after, after_facts=second, context=context)
-        self.assertTrue(http_card.rendered_photo_valid(rendered, context, str(photo)))
-        identity = rendered_identity(url, url, title, mark, mark, seeds.p.name,
+        if price:
+            self.assertTrue(http_card.rendered_photo_valid(rendered, context, str(photo)))
+        if tampered:
+            rendered = dict(rendered, record_sha256='0' * 64)
+        if wrong_photo:
+            Image.new('RGB', (32, 24), 'black').save(photo)
+        identity = rendered_identity(url, url, title, owned['article'], mark, seeds.p.name,
                                      source.supplier_host, observed_at=stamp)
         identity['rendered_source'] = rendered
         facts = dict(url=url, requested_url=source.url, supplier_host=source.supplier_host,
                      expected_type_mark=mark, expected_name=seeds.p.name, expected_unit=seeds.p.unit,
                      expected_qty=seeds.p.qty, text=owned['text'], purchase_text='', title=title,
-                     main_title=title, page_article=mark, identity_evidence=identity, adapter={},
+                     main_title=title, page_article=owned['article'], identity_evidence=identity, adapter={},
                      roll_length=None, captured_at=stamp, main_facts=first, rendered_source=rendered,
                      readiness_kind='complete', missing_fields=[], document_body=owned['text'],
                      screenshot_context=str(photo), context_capture_evidence=context,
                      context_capture_review_reason='', capture_transport='rendered',
                      seller_reference_snapshot=whitelist.capture_seller_reference(url, stamp))
         return CardSnapshot.create(facts, time.monotonic()+30)
+
+    def test_stock_missing_saved_article_proves_numeric_article_in_cold_capture(self):
+        """One owned fresh primary numeric article can complete an otherwise comparable stock selection."""
+        seeds, source, control, observer, payload = self.prepare(missing_article=True, native_article=True)
+        self.assertEqual(source.manufacturer_code, '')
+        before = seeds.store.lookup(seeds.identity)
+        self.use_render_fixture(seeds, source)
+        job = self.enqueue(payload)
+        ack = self.execute(seeds, control, observer, job)
+        self.assertEqual(ack['state'], 'done')
+        public, files = self.exports(control, job)
+        row, = public['rows']
+        receipt = row['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], 'selected_card_observed', receipt)
+        self.render.assert_called_once()
+        self.assertEqual(receipt['observation']['amount'], 145)
+        self.assertEqual(receipt['observation']['sale_unit'], 'шт')
+        self.assertEqual([offer['url'] for offer in row['offers']], [source.url])
+        self.assert_export_reason(files, job, receipt)
+        current = seeds.store.lookup(seeds.identity)
+        after_heads = {head['host']: head['current'] for head in current['heads']}
+        for head in before['heads']:
+            if head['host'] != source.supplier_host:
+                self.assertEqual(after_heads[head['host']], head['current'])
+                self.assertEqual(current['coverage'][head['host']], before['coverage'][head['host']])
+        fresh = after_heads[source.supplier_host]
+        self.assertEqual(fresh['manufacturer_code'], '3526210')
+        self.assertEqual(fresh['observation_id'], receipt['operation_id'])
+        self.assertEqual(current['coverage'][source.supplier_host]['observation_id'], receipt['operation_id'])
+        self.assertEqual(current['coverage'][source.supplier_host]['observed_at'], fresh['observed_at'])
+        self.assertEqual(current['coverage'][source.supplier_host]['product_presence'], 'observed')
+        self.assertEqual(current['acquisition']['status'], 'done')
+        photo = next(raw for name, raw in files.items() if name.endswith('.png'))
+        self.assertEqual(hashlib.sha256(photo).hexdigest(), receipt['observation']['image_sha256'])
+        with ZipFile(BytesIO(files['supplier-research-package.zip'])) as archive:
+            packed_workbook = archive.read('supplier-research-summary.xlsx')
+            self.assertTrue(any(archive.read(name) == photo for name in archive.namelist() if name.endswith('.png')))
+        for raw in (files['supplier-research-summary.xlsx'], packed_workbook):
+            book = load_workbook(BytesIO(raw))
+            try:
+                _, saved_offer = list(book['Предложения'].values)
+                self.assertIn(source.url, saved_offer)
+                self.assertEqual((saved_offer[11], saved_offer[12]), ('шт', 145))
+            finally:
+                book.close()
+        self.assert_stock_kac(seeds, payload['position'])
+
+    def assert_stock_kac(self, seeds, position):
+        """Build and download a real final KAC from the newly complete three-offer fixture."""
+        from engine import pipeline
+
+        output = seeds.root / 'build-output'
+        output.mkdir()
+        control = RunnerControl(seeds.root / 'build-control', SEAL, lease_seconds=1800)
+        test_native_photo_checkpoint.NativePhotoCheckpointTests.set_power(control, 'start', 'running')
+        with (patch.object(app, '_runner_store', return_value=control),
+              patch.object(app, 'OUTPUT_DIR', output), patch.object(pipeline, 'OUTPUT_DIR', output)):
+            response = self.http('POST', '/build', dict(object_name='Проверка точного артикула',
+                                 use_tsn=False, skip_search=True, positions=[position]))
+            self.assertEqual(response.status_code, 200, response.text)
+            job = response.json()['job_id']
+            claim = control.claim('fixture-runner', SEAL)
+            self.assertEqual(claim['job_id'], job)
+            runner = NativeResearchRunner(seeds.root / 'build-runner', DirectControl(control), app, heartbeat_seconds=1000)
+            ack = runner.execute(claim, SEAL)
+            self.assertEqual(ack['state'], 'done', control.public(job))
+        test_native_photo_checkpoint.NativePhotoCheckpointTests.set_power(control, 'stop', 'stopped')
+        cold = RunnerControl(control.root, SEAL)
+        with (patch.object(app, '_catalogue_store', side_effect=AssertionError('cold catalogue access')),
+              patch.object(app, '_runner_store', return_value=cold)):
+            state = self.http('GET', f'/jobs/{job}').json()
+            self.assertEqual(state['status'], 'done', state)
+            self.assertEqual(len(state['downloads']), 4)
+            artifact = self.http('GET', f'/jobs/{job}/download/kac')
+            self.assertEqual(artifact.status_code, 200)
+        book = load_workbook(BytesIO(artifact.content))
+        try:
+            content = {str(cell.value) for sheet in book for row in sheet for cell in row}
+            self.assertTrue(all(any(inn in value for value in content)
+                                for inn in ('7707083893', '7842224734', '7708503727')))
+        finally:
+            book.close()
+        self.render.assert_called_once()
+
+    def missing_article_rejection(self, *, role='manufacturer', price=True, wrong_url=False,
+                                  stale=False, tampered=False, wrong_photo=False, future_after=False):
+        """Assert no new head, coverage, or exported price/photo after this exact render refuses."""
+        seeds, source, control, observer, payload = self.prepare(missing_article=True, native_article=True)
+        before = seeds.store.lookup(seeds.identity)
+        self.use_render_fixture(seeds, source, foreign=wrong_url, article_role=role, price=price,
+                                stale=stale, tampered=tampered, wrong_photo=wrong_photo, future_after=future_after)
+        job = self.enqueue(payload)
+        self.execute(seeds, control, observer, job)
+        self.render.assert_called_once()
+        public, files = self.exports(control, job)
+        row, = public['rows']
+        receipt = row['selected_card_photo']
+        self.assertIn(receipt['reason_code'], {'selected_card_publication_refused',
+                                              'selected_card_photo_unconfirmed'})
+        self.assertIsNone(receipt['request_sent'])
+        self.assertIsNotNone(receipt['operation_id'])
+        self.assertEqual(row['offers'], [])
+        self.assertFalse(any(name.endswith('.png') for name in files))
+        after = seeds.store.lookup(seeds.identity)
+        self.assertEqual(after['heads'], before['heads'])
+        self.assertEqual(after['coverage'], before['coverage'])
+        self.assert_export_reason(files, job, receipt)
+
+    def test_title_only_numeric_article_cannot_replace_current(self):
+        """The right code in the main title and URL is insufficient without manufacturer ownership."""
+        self.missing_article_rejection(role='title')
+
+    def test_seller_numeric_sku_cannot_replace_current(self):
+        """The manufacturer role cannot be inferred from an equal shop SKU."""
+        self.missing_article_rejection(role='seller')
+
+    def test_foreign_manufacturer_article_cannot_replace_current(self):
+        """A foreign explicit manufacturer article wins over an exact-looking title."""
+        self.missing_article_rejection(role='foreign')
+
+    def test_foreign_source_cannot_confirm_missing_saved_article(self):
+        """Correct manufacturer identity on a different document cannot update the selected URL."""
+        self.missing_article_rejection(wrong_url=True)
+
+    def test_previous_matching_capture_cannot_supply_fresh_article(self):
+        """Matching owned bytes before the fenced navigation cannot qualify this new operation."""
+        self.missing_article_rejection(stale=True)
+
+    def test_unverified_owner_bytes_cannot_supply_fresh_article(self):
+        """Valid-looking catalogue facts without their exact retained DOM cannot be published."""
+        self.missing_article_rejection(tampered=True)
+
+    def test_future_photo_bracket_cannot_supply_fresh_article(self):
+        """An otherwise credible PNG cannot bind to a frame from after the operation's present."""
+        self.missing_article_rejection(future_after=True)
+
+    def test_changed_png_cannot_replace_current_when_article_is_confirmed(self):
+        """A matching owned article never authorizes retaining pixels different from their source hash."""
+        self.missing_article_rejection(wrong_photo=True)
+
+    def test_missing_price_cannot_replace_current_when_article_is_confirmed(self):
+        """Manufacturer identity and pixels cannot overwrite the saved amount with quote-only evidence."""
+        self.missing_article_rejection(price=False)
+
+    def test_missing_saved_article_requires_native_article_identity(self):
+        """The former legacy type mark is insufficient to start a new missing-article capture."""
+        self.refusal('missing_legacy_article', 'selected_card_unqualified')
+
+    def test_explicit_new_route_still_refuses_missing_saved_article(self):
+        """An explicit typed parent grant does not authorize the stock missing-article path."""
+        seeds, source, control, observer, payload = self.prepare(
+            missing_article=True, native_article=True, pending=True)
+        issued = self.enqueue_explicit(self.explicit_request(payload))
+        self.execute(seeds, control, observer, issued['job_id'])
+        public, files = self.exports(control, issued['job_id'])
+        receipt = public['rows'][0]['selected_card_photo']
+        self.assertEqual(receipt['reason_code'], 'selected_card_unqualified')
+        self.assertIsNone(receipt['operation_id'])
+        self.assertIs(receipt['request_sent'], False)
+        self.browser.assert_not_called()
+        self.render.assert_not_called()
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32)['state'], 'pending')
+        self.assertIsNotNone(seeds.store.current_recorded_product(seeds.identity.key, source.observation_id))
+        self.assert_export_reason(files, issued['job_id'], receipt)
 
     def test_exact_capture_and_png_reach_both_cold_workbooks(self):
         """Capture a changed current price by the native producer and report only that exact card."""
@@ -836,12 +1039,15 @@ class SelectedCardPhotoTests(TestCase):
             return append(*args, **{**kwargs, 'confirm_point_locked': changed_control})
         self.enterContext(patch.object(seeds.store, 'append_observation', side_effect=interrupt))
 
-    def use_render_fixture(self, seeds, source, *, foreign=False):
+    def use_render_fixture(self, seeds, source, *, foreign=False, article_role='manufacturer',
+                           price=True, stale=False, tampered=False, wrong_photo=False, future_after=False):
         """Deliver an exact native transport callback and synthetic same-generation page content."""
         def render(_browser, url, *_args, **_kwargs):
             """Use the production transport callback before returning fixture render bytes."""
             transport_started('supplier_navigation', url)
-            return self.snapshot(seeds, source, foreign=foreign)
+            return self.snapshot(seeds, source, foreign=foreign, article_role=article_role,
+                                 price=price, stale=stale, tampered=tampered,
+                                 wrong_photo=wrong_photo, future_after=future_after)
         self.render.side_effect = render
 
     def test_foreign_redirect_cannot_publish_new_head(self):
@@ -861,9 +1067,18 @@ class SelectedCardPhotoTests(TestCase):
 
     def test_unknown_checkpoint_ack_never_opens_browser_or_replays(self):
         """A lost ACK can leave a reserved receipt, never transport or a second dispatch."""
+        self.assert_lost_checkpoint_is_unknown()
+
+    def test_missing_saved_article_lost_ack_never_opens_browser(self):
+        """A newly admitted missing-article command cannot replay a lost reservation ACK."""
+        self.assert_lost_checkpoint_is_unknown(missing_article=True)
+
+    def assert_lost_checkpoint_is_unknown(self, *, missing_article=False):
+        """Prove the ownership journal holds a pending operation and reopens cold without a quote."""
         from engine.selected_card_photo import PointCheckpointFailed
 
-        seeds, _source, control, observer, payload = self.prepare(stop_at='lost_ack')
+        seeds, _source, control, observer, payload = self.prepare(
+            stop_at='lost_ack', missing_article=missing_article, native_article=missing_article)
         job = self.enqueue(payload)
         with self.assertRaises(PointCheckpointFailed):
             self.execute(seeds, control, observer, job)
