@@ -802,11 +802,14 @@ class NativeResearchRunner:
   except BaseException:self._state(job,'uncertain');raise
 
  def _execute_document_command(self,claim,seal,envelope):
+  """Run one document command and publish a fenced, immutable CONTROL result."""
   import asyncio
+  from contextlib import ExitStack
   from io import BytesIO
   from zipfile import ZipFile,is_zipfile,BadZipFile
   from starlette.datastructures import UploadFile
   from .schemas import BuildRequest
+  from .search.catalogue import CatalogueStoreError
   from .search.session import research_session
   native=self.native;job=claim['job_id'];token=claim['lease_token'];fence=claim['fence'];kind=envelope['kind'];payload=envelope['payload']
   with sqlite3.connect(self.path)as db:
@@ -827,7 +830,7 @@ class NativeResearchRunner:
   try:
    self.client.action(job,'begin',token,fence);self._state(job,'started')
    worker=threading.Thread(target=heartbeat,daemon=True);worker.start()
-   deadline=time.monotonic()+max(0,claim['deadline']-self.clock());artifacts=[]
+   deadline=time.monotonic()+max(0,claim['deadline']-self.clock());artifacts=[];catalogue_build=None
    with research_session(deadline=deadline,cancelled=check):
     if check():raise RunnerExecutionError('runner_lease_lost')
     if kind=='parse':
@@ -851,9 +854,12 @@ class NativeResearchRunner:
     else:
      req=BuildRequest.model_validate(payload)
      # Source evidence is path-bound on the SAME persistent runner volume.
-     def before_pipeline():
+     def before_pipeline(guard):
+      """Retain the private catalogue fence only for this execution and check the claim."""
+      nonlocal catalogue_build
       if check():raise RunnerExecutionError('runner_lease_lost')
       pipeline_started[0]=True
+      catalogue_build=guard
      result=native._build_native(req,_synchronous=True,_before_pipeline=before_pipeline)
      state=native.JOBS[result['job_id']]
      snapshot.update(status=state.status,step=state.step,progress=state.progress,log=state.log[-50:],error=state.error,coverage_warnings=state.coverage_warnings,outputs=list(state.outputs),output_names={})
@@ -876,7 +882,16 @@ class NativeResearchRunner:
     sequence[0]+=1;r=self.client.action(job,'heartbeat',token,fence,sequence=sequence[0])
     if r['cancel_requested']:raise RunnerExecutionError('runner_cancelled')
     outcome=snapshot['status']if snapshot['status']in {'done','error','cancelled'}else'uncertain'
-    ack=self.client.action(job,'complete',token,fence,manifest=entries,public_snapshot=snapshot,outcome=outcome)
+    with ExitStack() as publication:
+     if catalogue_build is not None and outcome=='done':
+      try:publication.enter_context(catalogue_build.publication())
+      except CatalogueStoreError:
+       entries=[];outcome='error'
+       snapshot.update(status='error',outputs=[],output_names={},log=[],
+                       error_code='runner_build_catalogue_changed',
+                       error='Состояние каталога изменилось до публикации документов')
+     if check():raise RunnerExecutionError('runner_lease_lost')
+     ack=self.client.action(job,'complete',token,fence,manifest=entries,public_snapshot=snapshot,outcome=outcome)
    if ack.get('acknowledged')is not True:raise RunnerExecutionError('runner_result_unacknowledged')
    self._state(job,'acknowledged',ack);return ack
   except BaseException as error:

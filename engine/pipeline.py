@@ -16,6 +16,7 @@ import threading
 import tempfile
 import os
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -25,6 +26,7 @@ from .builders.tkp_pdf import build_tkp
 from .builders.tsn_xlsx import build_tsn
 from .config import OUTPUT_DIR
 from .models import PositionResult
+from .final_eligibility import CatalogueBuild
 
 
 @dataclass
@@ -59,6 +61,7 @@ class JobInputs:
     catalogue_store: object = None
     catalogue_snapshot: dict | None = None
     catalogue_known_indices: set[int] = field(default_factory=set)
+    catalogue_build: CatalogueBuild | None = None
 
 
 def run_pipeline(job: JobState, inputs: JobInputs, browser_factory) -> None:
@@ -163,9 +166,13 @@ def _run_pipeline_scoped(job: JobState, inputs: JobInputs, browser_factory) -> N
         from .search.selected_proofs import final_result
         results=[final_result(result) for result in results]
         prepare_final_results(results)
+        catalogue_build=inputs.catalogue_build
+        if catalogue_build is not None:
+            catalogue_build.require_rendered_selection(results)
         if inputs.catalogue_store is not None:
             from .app import _catalogue_final_preflight,_catalogue_export_snapshot
-            job.coverage_warnings=_catalogue_final_preflight([r.position for r in results],inputs.catalogue_snapshot,inputs.catalogue_known_indices,inputs.catalogue_store)
+            job.coverage_warnings=(catalogue_build.preflight(_catalogue_final_preflight) if catalogue_build is not None
+                                   else _catalogue_final_preflight([r.position for r in results],inputs.catalogue_snapshot,inputs.catalogue_known_indices,inputs.catalogue_store))
             for warning in job.coverage_warnings:job.say(f"№{warning['number']}: {warning['reason']}")
             # The same server-projected research report accompanies final documents.
             # Actual supplier outcomes remain review/error/incomplete, never absence.
@@ -242,19 +249,24 @@ def _run_pipeline_scoped(job: JobState, inputs: JobInputs, browser_factory) -> N
         check_output_control()
         if inputs.catalogue_store is not None:
             from .app import _catalogue_final_preflight
-            _catalogue_final_preflight([r.position for r in results],inputs.catalogue_snapshot,inputs.catalogue_known_indices,inputs.catalogue_store)
-        final_outputs={}
-        for kind,value in staged_outputs.items():
-            check_output_control();source=Path(value);destination=output_root/source.name
-            os.link(source,destination);published.append((source,destination))
-            check_output_control();final_outputs[kind]=str(destination)
-        check_output_control()
-        job.step = ""
-        summary = financial_summary(results)
-        job.say((f"Документы готовы. Известная часть стоимости: {summary['known_subtotal']:.2f} ₽; полная стоимость не определена: {MISSING_PRICE}." if summary['missing_positions'] else "Готово."), 1.0)
-        check_output_control()
-        job.outputs=final_outputs
-        job.status = "done"  # Publication commit; later cancellation is not retroactive.
+            if catalogue_build is None:
+                _catalogue_final_preflight([r.position for r in results],inputs.catalogue_snapshot,inputs.catalogue_known_indices,inputs.catalogue_store)
+            else:
+                catalogue_build.preflight(_catalogue_final_preflight)
+        publication = catalogue_build.publication() if catalogue_build is not None else nullcontext()
+        with publication:
+            final_outputs={}
+            for kind,value in staged_outputs.items():
+                check_output_control();source=Path(value);destination=output_root/source.name
+                os.link(source,destination);published.append((source,destination))
+                check_output_control();final_outputs[kind]=str(destination)
+            check_output_control()
+            job.step = ""
+            summary = financial_summary(results)
+            job.say((f"Документы готовы. Известная часть стоимости: {summary['known_subtotal']:.2f} ₽; полная стоимость не определена: {MISSING_PRICE}." if summary['missing_positions'] else "Готово."), 1.0)
+            check_output_control()
+            job.outputs=final_outputs
+            job.status = "done"  # Publication commit; later cancellation is not retroactive.
     except Exception as e:  # pragma: no cover
         job.outputs.clear()
         for source,destination in published:

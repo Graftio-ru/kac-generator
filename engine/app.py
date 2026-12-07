@@ -4634,12 +4634,21 @@ def _build_from_server_snapshot(req,store,snapshot,known,*,_synchronous=False,_b
         product=snapshot['products'][identity_for_position(req.positions[index]).key]
         results[index].catalogue_product_id=product['product_id']
         results[index].catalogue_revision=snapshot['revision']
-    from .final_eligibility import prepare_final_results
+    from .final_eligibility import CatalogueBuild, prepare_final_results
     try:
         prepare_final_results(results if req.skip_search else [r for index,r in enumerate(results) if index in known or r.offers])
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    warnings=_catalogue_final_preflight(req.positions,snapshot,known,store)
+    from .search.document_context import active_document_operation
+    from .search.catalogue import CatalogueStoreError
+    operation=active_document_operation()
+    catalogue_build=CatalogueBuild(store,snapshot,results,known) if operation is None else None
+    try:
+        warnings=(catalogue_build.preflight(_catalogue_final_preflight) if catalogue_build is not None
+                  else _catalogue_final_preflight(req.positions,snapshot,known,store))
+    except CatalogueStoreError as error:
+        raise HTTPException(422,dict(code='catalogue_final_not_ready',
+            reason='Доказательства по выбранным ценам каталога ещё не подтверждены или изменились')) from error
     job_id = uuid.uuid4().hex[:12]
     job = JobState(job_id=job_id, object_name=req.object_name)
     job.coverage_warnings=warnings
@@ -4653,12 +4662,11 @@ def _build_from_server_snapshot(req,store,snapshot,known,*,_synchronous=False,_b
         object_name=req.object_name, spec_results=results, use_tsn=req.use_tsn,
         fix_date=req.fix_date, skip_search=req.skip_search,
         tsn_work_kind=req.tsn_work_kind, manual_tsn=manual_tsn,
-        catalogue_store=store,catalogue_snapshot=snapshot,catalogue_known_indices=known)
-    from .search.document_context import active_document_operation
-    operation=active_document_operation()
+        catalogue_store=store,catalogue_snapshot=snapshot,catalogue_known_indices=known,
+        catalogue_build=catalogue_build)
     if operation is not None:operation.expect_job(job)
     if _synchronous:
-        if _before_pipeline is not None:_before_pipeline()
+        if _before_pipeline is not None:_before_pipeline(catalogue_build)
         from .pipeline import run_pipeline
         run_pipeline(job,inputs,_browser_factory)
     else:run_pipeline_async(job, inputs, _browser_factory)

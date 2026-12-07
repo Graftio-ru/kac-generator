@@ -1,4 +1,6 @@
 """One final-document boundary: contextual admissibility and three independent sellers."""
+from contextlib import contextmanager
+
 from .offer_selection import independent_offers, offer_is_comparable
 from .equipment_output_policy import is_graftio_equipment, letter_offers
 
@@ -83,6 +85,148 @@ def coverage_notice(product):
     return ('Полнота проверки всех источников не подтверждена. Документы формируются только '
             'по проверенным предложениям; ошибки, неопределённые и непроверенные источники '
             'сохранены в сводке. Неизвестные причины не восстановлены.')
+
+
+class CatalogueBuild:
+    """Keep the ordinary build's server-selected observations tied to one native snapshot."""
+
+    def __init__(self, store, snapshot, results, known):
+        """Freeze only known market rows after the native final offer selection."""
+        self.store = store
+        self.snapshot = snapshot
+        self.rows = {
+            index: (result.position.model_copy(deep=True),
+                    tuple(offer.model_copy(deep=True) for offer in result.offers))
+            for index, result in enumerate(results)
+            if index in known and not result.position.is_unique and not is_graftio_equipment(result.position)
+        }
+
+    def _checked_rows(self, db):
+        """Recheck the native revision, current heads, proof bytes and selected operation states."""
+        from .search.catalogue import CatalogueConflict, identity_for_position
+        from .search.catalogue_projection import catalogue_scope
+        from .search.selected_proofs import proof_ready
+        from .search.session import bounded_timeout
+
+        bounded_timeout(0)
+        revision = db.execute('SELECT revision FROM meta WHERE id=1').fetchone()[0]
+        if revision != self.snapshot['revision']:
+            raise CatalogueConflict('catalogue_build_revision_changed')
+        independently_ready = set()
+        with catalogue_scope(self.store, snapshot=self.snapshot):
+            for index, (position, offers) in self.rows.items():
+                identity = identity_for_position(position)
+                product = self.snapshot['products'][identity.key]
+                matches = self.store._identity_candidates(db, identity)
+                if len(matches) != 1 or matches[0]['id'] != product['product_id']:
+                    raise CatalogueConflict('catalogue_build_identity_changed')
+                selected = [offer for offer in offers if offer.catalogue_ref]
+                confirmed = [
+                    self._check_observation(db, product, offer, proof_ready(offer, position))
+                    for offer in selected
+                ]
+                allocation = product.get('acquisition') or {}
+                if len(confirmed) == 3 and all(confirmed) and allocation.get('status') in (None, 'done') and not allocation.get('error'):
+                    independently_ready.add(index)
+        bounded_timeout(0)
+        return independently_ready
+
+    @staticmethod
+    def _check_observation(db, product, offer, proof):
+        """Require one exact current record and never count an unresolved selected capture."""
+        from .search.catalogue import CatalogueConflict
+
+        reference = offer.catalogue_ref
+        heads = [head for head in product['heads']
+                 if head['current']['observation_id'] == reference['observation_id']]
+        if not proof or reference['product_id'] != product['product_id'] or len(heads) != 1:
+            raise CatalogueConflict('catalogue_build_proof_changed')
+        head, = heads
+        observation = head['current']
+        row = db.execute(
+            'SELECT o.revision FROM heads h JOIN observations o ON o.id=h.current_id '
+            'WHERE h.product_id=? AND h.host=? AND h.url=? AND h.current_id=?',
+            (product['product_id'], head['host'], head['url'], observation['observation_id']),
+        ).fetchone()
+        if row is None:
+            raise CatalogueConflict('catalogue_build_head_changed')
+        CatalogueBuild._check_attempts(product, head, row['revision'])
+        coverage = product['coverage'].get(head['host'], {})
+        return (
+            observation['state'] == 'observed' and bool(observation.get('seller_evidence'))
+            and coverage.get('status') == 'found' and coverage.get('product_presence') == 'observed'
+            and coverage.get('observation_id') == observation['observation_id']
+            and coverage.get('observed_at') == observation['observed_at']
+        )
+
+    @staticmethod
+    def _check_attempts(product, head, observation_revision):
+        """Check the selected operation under both its requested and observed card URLs."""
+        from .search.catalogue import CatalogueConflict
+
+        identifier = head['current']['observation_id']
+        urls = {head['url'], head['current']['requested_url']}
+        current = {}
+        for attempt in sorted(product['refresh_attempts'], key=lambda item: item['catalogue_attempt_revision']):
+            if attempt['host'] != head['host'] or attempt['url'] not in urls:
+                continue
+            for kind in ('card_operation', 'recorded_refresh'):
+                event = attempt.get(kind)
+                if event is not None:
+                    current[kind, attempt['url'], event['operation_id']] = (event, attempt)
+        for (kind, _, operation), (event, attempt) in current.items():
+            pending = event['state'] == 'pending'
+            if pending and (operation == identifier or attempt['catalogue_attempt_revision'] > observation_revision):
+                raise CatalogueConflict('catalogue_build_capture_unsettled')
+            if operation != identifier:
+                continue
+            if kind == 'card_operation' and event['evidence'].get('basis') != 'observation':
+                raise CatalogueConflict('catalogue_build_capture_unsettled')
+            if kind == 'recorded_refresh' and (attempt['outcome'] != 'observed'
+                                               or attempt['observation_id'] != identifier
+                                               or attempt['source_url'] != head['url']):
+                raise CatalogueConflict('catalogue_build_capture_unsettled')
+
+    def require_rendered_selection(self, results):
+        """Refuse if the final builders would receive different catalogue references."""
+        from .search.catalogue import CatalogueConflict
+
+        for index, (_, offers) in self.rows.items():
+            expected = tuple(offer.catalogue_ref for offer in offers if offer.catalogue_ref)
+            actual = tuple(offer.catalogue_ref for offer in results[index].offers if offer.catalogue_ref)
+            if actual != expected:
+                raise CatalogueConflict('catalogue_build_selection_changed')
+
+    def preflight(self, legacy):
+        """Use verified catalogue evidence, retaining the existing gate for other saved rows."""
+        if not self.rows:
+            return []
+        with self.store._connection() as db:
+            independently_ready = self._checked_rows(db)
+        positions = [None] * (max(self.rows) + 1)
+        warnings = []
+        from .search.catalogue import identity_for_position
+
+        for index, (position, _) in self.rows.items():
+            positions[index] = position
+            if index in independently_ready:
+                notice = coverage_notice(self.snapshot['products'][identity_for_position(position).key])
+                if notice:
+                    warnings.append(dict(number=position.number, code='source_coverage_uncertain', reason=notice))
+        fallback = self.rows.keys() - independently_ready
+        if fallback:
+            warnings.extend(legacy(positions, self.snapshot, fallback, self.store))
+        return warnings
+
+    @contextmanager
+    def publication(self):
+        """Hold native writers across the final checked publication; staging stays outside."""
+        if not self.rows:
+            yield
+            return
+        with self.store._connection(write=True) as db:
+            self._checked_rows(db)
+            yield
 
 
 def require_terminal_research(job,*,local_terminals=None):

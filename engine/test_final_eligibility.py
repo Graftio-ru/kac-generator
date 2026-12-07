@@ -14,6 +14,71 @@ from .final_eligibility import prepare_final_results
 from .search.product_identity import rendered_identity
 
 
+class CatalogueBuildBoundaryTests(unittest.TestCase):
+    """Keep ambiguous journals and different builder selections outside final publication."""
+
+    def setUp(self):
+        """Create a closed synthetic subject with an exact requested/final redirect pair."""
+        self.obs_id = 'e' * 32
+        self.head = {
+            'host': 'supplier.example',
+            'url': 'https://supplier.example/final',
+            'current': {'observation_id': self.obs_id, 'requested_url': 'https://supplier.example/requested'},
+        }
+
+    def attempt(self, url, revision, state, *, operation=None, basis=None):
+        """Represent one bounded native journal event for the pure final gate."""
+        return {
+            'host': self.head['host'], 'url': url, 'catalogue_attempt_revision': revision,
+            'card_operation': {
+                'operation_id': operation or self.obs_id, 'state': state,
+                'evidence': {'basis': basis} if basis else {},
+            },
+        }
+
+    def test_redirect_pending_cannot_be_hidden_by_a_final_url_event(self):
+        """A settlement on a second URL cannot mask an unresolved original reservation."""
+        from .final_eligibility import CatalogueBuild
+        from .search.catalogue import CatalogueConflict
+
+        pending = self.attempt(self.head['current']['requested_url'], 1, 'pending')
+        foreign_close = self.attempt(self.head['url'], 3, 'resolved', basis='observation')
+        with self.assertRaisesRegex(CatalogueConflict, 'catalogue_build_capture_unsettled'):
+            CatalogueBuild._check_attempts({'refresh_attempts': [pending, foreign_close]}, self.head, 2)
+
+        own_close = self.attempt(pending['url'], 3, 'resolved', basis='observation')
+        old_other = self.attempt(pending['url'], 1, 'pending', operation='a' * 32)
+        CatalogueBuild._check_attempts({'refresh_attempts': [pending, own_close, old_other]}, self.head, 2)
+        newer = self.attempt(pending['url'], 4, 'pending', operation='b' * 32)
+        with self.assertRaisesRegex(CatalogueConflict, 'catalogue_build_capture_unsettled'):
+            CatalogueBuild._check_attempts({'refresh_attempts': [pending, own_close, newer]}, self.head, 2)
+
+    def test_renderer_cannot_swap_selected_catalogue_reference(self):
+        """Reject a changed observation even when the displayed amount and unit match."""
+        from .final_eligibility import CatalogueBuild
+        from .search.catalogue import CatalogueConflict
+
+        position = SpecPosition(number=1, name='Fixture item', unit='м')
+        offer = PriceOffer(price_with_vat=10, price_unit='м',
+                           catalogue_ref={'product_id': 'a' * 64, 'observation_id': self.obs_id})
+        result = PositionResult(position=position, offers=[offer])
+        guard = CatalogueBuild(None, {}, [result], {0})
+        guard.require_rendered_selection([result])
+        offer.catalogue_ref['observation_id'] = 'f' * 32
+        with self.assertRaisesRegex(CatalogueConflict, 'catalogue_build_selection_changed'):
+            guard.require_rendered_selection([result])
+
+    def test_second_card_from_same_seller_does_not_count_as_third_offer(self):
+        """Retain the three-independent-seller rule even when different sites offer prices."""
+        position = SpecPosition(number=1, name='Fixture item', unit='м')
+        sellers = ('7729108750', '7729108750', '7701677700')
+        offers = [PriceOffer(price_with_vat=10 + index, url=f'https://supplier{index}.example/item',
+                             requisites=Requisites(inn=inn)) for index, inn in enumerate(sellers)]
+        result = PositionResult(position=position, offers=offers)
+        with self.assertRaisesRegex(ValueError, '2 из 3'):
+            prepare_final_results([result])
+
+
 class FinalEligibilityTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.cache=Path(self.tmp.name)

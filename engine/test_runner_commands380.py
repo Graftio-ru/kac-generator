@@ -97,6 +97,57 @@ class BuildRefusal380Tests(unittest.TestCase):
  setUp=Commands380Tests.setUp
  parse_input=Commands380Tests.parse_input
  parse_request=Commands380Tests.parse_request
+ def test_cancel_after_build_upload_never_registers_downloads(self):
+  """Let CONTROL cancellation win when an ordinary build's bytes are already staged."""
+  raw=b'staged fixture workbook'
+  entry=dict(name='kac.xlsx',content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+             bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+  request=dict(version=1,kind='build',payload=dict(positions=[dict(number=1,name='Fixture')]))
+  job=self.control.enqueue(request,'build_cancel_late_123456','ivan')
+  claim=self.control.claim('runner',self.seal)
+  token,fence=claim['lease_token'],claim['fence']
+  self.control.begin(job,token,fence)
+  self.control.put_artifact(job,token,fence,entry,raw)
+  self.control.cancel(job)
+  snapshot=dict(job_id=job,command='build',status='done',outputs=['kac'],output_names={'kac':'kac.xlsx'})
+  ack=self.control.complete(job,token,fence,[entry],snapshot,'done')
+  cold=RunnerControl(self.root/'control',self.seal)
+  self.assertEqual(ack['state'],'cancelled')
+  self.assertEqual(cold.public(job)['downloads'],[])
+  with self.assertRaisesRegex(DispatchError,'runner_artifact_missing'):
+   cold.artifact(job,entry['sha256'])
+
+ def test_build_lease_expiring_during_verification_keeps_manifest_private(self):
+  """Refuse publication if a live claim expires while CONTROL verifies staged bytes."""
+  now=[time.time()]
+  control=RunnerControl(self.root/'short-lease',self.seal,clock=lambda:now[0],lease_seconds=30)
+  with control.lifecycle_fence('fixture-vm','start','short-start') as grant:
+   grant.publish_intent('short-intent')
+   control.reconcile_lifecycle(grant,'running')
+  raw=b'staged fixture workbook'
+  entry=dict(name='kac.xlsx',content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+             bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+  request=dict(version=1,kind='build',payload=dict(positions=[dict(number=1,name='Fixture')]))
+  job=control.enqueue(request,'build-expiry-fixture-123456','ivan')
+  claim=control.claim('runner',self.seal)
+  token,fence=claim['lease_token'],claim['fence']
+  control.begin(job,token,fence)
+  control.put_artifact(job,token,fence,entry,raw)
+  read=Path.read_bytes
+
+  def expiry(path):
+   """Advance only the fixture clock after the exact artifact has been read."""
+   data=read(path)
+   if path.name==entry['sha256']:
+    now[0]+=31
+   return data
+
+  snapshot=dict(job_id=job,command='build',status='done',outputs=['kac'],output_names={'kac':'kac.xlsx'})
+  with patch.object(Path,'read_bytes',expiry):
+   with self.assertRaisesRegex(DispatchError,'runner_fence_lost'):
+    control.complete(job,token,fence,[entry],snapshot,'done')
+  self.assertEqual(control.public(job)['downloads'],[])
+
  def test_native_fake_ready_is_terminal_preflight_error_not_global_queue_lock(self):
   from .search.catalogue import CatalogueStore
   request={'version':1,'kind':'build','payload':{'positions':[{'number':1,'name':'Ordinary fixture','type_mark':'ORD9','qty':1,'unit':'шт','offers':[{'price_with_vat':100,'org_name':'Forged client seller','inn':'7707083893','ready':True}]}],'object_name':'Fixture','skip_search':True,'use_tsn':False}}

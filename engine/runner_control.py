@@ -563,10 +563,14 @@ class RunnerControl:
     if not registered or json.loads(registered[0])!=entry:raise DispatchError('runner_artifact_unregistered')
     path=self.root/'artifacts'/job/entry['sha256']
     if path.is_symlink()or not path.is_file()or path.stat().st_size!=entry['bytes']or hashlib.sha256(path.read_bytes()).hexdigest()!=entry['sha256']:raise DispatchError('runner_artifact_missing')
-   if (catalogue_report or supplier_report or model_report) and self.clock()>=min(row['lease'],row['deadline']):
+   build = snap.get('command') == 'build' and json.loads(row['input']).get('kind') == 'build'
+   if (catalogue_report or supplier_report or model_report or build) and self.clock()>=min(row['lease'],row['deadline']):
     raise DispatchError('runner_fence_lost')
    if row['cancel'] and (outcome=='done' or snap.get('error_code')=='runner_price_refresh_work_budget'):
     outcome='cancelled'
+    if build:
+     entries=[]
+     snap.update(outputs=[],output_names={},log=[])
     if snap.get('error_code')=='runner_price_refresh_work_budget':
      snap.pop('error_code')
    if outcome in {'done','error','cancelled'}:
