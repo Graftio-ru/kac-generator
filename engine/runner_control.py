@@ -353,10 +353,11 @@ class RunnerControl:
     raise ValueError('selected_card_receipt_command_invalid')
    value=require_receipt(envelope,snapshot,job,terminal=True)
    prior=json.loads(request['snapshot']) if request['snapshot'] else None
-   if prior is not None:
-    previous=require_receipt(envelope,prior,job)
-    if previous and previous['operation_id'] is not None and value['operation_id']!=previous['operation_id']:
-     raise ValueError('selected_card_operation_changed')
+   previous=require_receipt(envelope,prior,job) if prior is not None else None
+   if previous and previous['operation_id'] is not None and value['operation_id']!=previous['operation_id']:
+    raise ValueError('selected_card_operation_changed')
+   if 'photo_check' in value and (previous is None or previous['operation_id'] != value['operation_id']):
+    raise ValueError('selected_card_photo_check_unacknowledged')
    if terminal and (not prior or previous!=value or value['reason_code'] in {'awaiting_admission','transport_outcome_unknown'}):
     raise ValueError('selected_card_terminal_checkpoint_invalid')
   except (ValueError,TypeError,KeyError):

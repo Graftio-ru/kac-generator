@@ -51,6 +51,8 @@ class PointControl(DirectControl):
             self.receipts.append(cold['rows'][0]['selected_card_photo'])
             if self.stop_at == 'lost_ack' and receipt['reason_code'] == 'transport_outcome_unknown':
                 raise TimeoutError('synthetic acknowledged delivery loss')
+            if self.stop_at == 'lost_photo_check_ack' and receipt['reason_code'] == 'selected_card_photo_unconfirmed':
+                raise TimeoutError('synthetic terminal checkpoint acknowledgement loss')
         return result
 
 
@@ -206,8 +208,15 @@ class SelectedCardPhotoTests(TestCase):
         cold = RunnerControl(control.root, SEAL)
         with (patch.object(app, '_catalogue_store', side_effect=AssertionError('cold catalogue access')),
               patch.object(app, '_runner_store', return_value=cold)):
-            public = self.http('GET', f'/research/{job}').json()
-            files = {item['name']: self.http('GET', item['url']).content for item in public['downloads']}
+            response = self.http('GET', f'/research/{job}')
+            self.assertEqual(response.status_code, 200)
+            public = response.json()
+            files = {}
+            for item in public['downloads']:
+                response = self.http('GET', item['url'])
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(hashlib.sha256(response.content).hexdigest(), item['sha256'])
+                files[item['name']] = response.content
         return public, files
 
     def assert_export_reason(self, files, job, receipt):
@@ -221,6 +230,9 @@ class SelectedCardPhotoTests(TestCase):
                 self.assertIn(receipt['reason_code'], content)
                 self.assertIn(job, content)
                 self.assertIn(receipt['operation_id'] or 'не выделена', content)
+                if 'photo_check' in receipt:
+                    self.assertIn(receipt['photo_check']['stage'], content)
+                    self.assertIn(receipt['photo_check']['code'], content)
             finally:
                 book.close()
 
@@ -310,6 +322,7 @@ class SelectedCardPhotoTests(TestCase):
         self.assertEqual(receipt['operation_id'], approved['operation_id'])
         self.assertEqual(receipt['observation']['amount'], 145)
         self.assertEqual(receipt['observation']['sale_unit'], 'шт')
+        self.assertNotIn('photo_check', receipt)
         self.assertEqual(receipt['explicit_authority'], dict(
             grant_id=approved['grant_id'], operation_id=approved['operation_id'],
             parent_count=1, parent_pending_sha256=digest(['b' * 32]),
@@ -1107,6 +1120,161 @@ class SelectedCardPhotoTests(TestCase):
         self.assertEqual(after['heads'], before['heads'])
         self.assertEqual(after['coverage'], before['coverage'])
         self.assert_export_reason(files, job, receipt)
+
+    def photo_proof_refusal(self, stage: str, code: str, *, boundary: str,
+                            entered: bool = True, published: bool = False):
+        """Drive one owned child and verify its refusal against the exact native write and cold artifacts."""
+        from engine.search.catalogue_images import CatalogueImageStore
+
+        seeds, source, control, observer, payload = self.prepare(
+            missing_article=True, native_article=True, pending=True)
+        parent = self.last_journal_operation(seeds, 'b' * 32)
+        old = seeds.store.lookup(seeds.identity)
+        self.use_render_fixture(seeds, source, wrong_photo=boundary == 'frame')
+        with ExitStack() as stack:
+            if boundary == 'publication':
+                stack.enter_context(patch.object(
+                    CatalogueImageStore, 'retain', side_effect=OSError('private fixture image fault')))
+            if boundary == 'current_proof':
+                stack.enter_context(patch('engine.selected_card_photo.proof_ready', return_value=False))
+            if boundary == 'capture':
+                def no_result(_browser, url, *_args, **_kwargs):
+                    """Model a renderer with no result, independently of admitted transport."""
+                    if entered:
+                        transport_started('supplier_navigation', url)
+                    return None
+
+                self.render.side_effect = no_result
+            body = self.explicit_request(payload)
+            granted = self.enqueue_explicit(body)
+            job = granted['job_id']
+            self.assertEqual(self.execute(seeds, control, observer, job)['state'], 'done')
+        self.render.assert_called_once()
+        public, files = self.exports(control, job)
+        row, = public['rows']
+        receipt = row['selected_card_photo']
+        self.assertEqual(receipt, observer.receipts[-1])
+        self.assertNotIn('photo_check', observer.receipts[-2])
+        self.assertEqual(receipt['reason_code'], 'selected_card_photo_unconfirmed')
+        self.assertEqual(receipt['operation_id'], granted['operation_id'])
+        self.assertIs(receipt['request_sent'], None if entered else False)
+        self.assertEqual(row['offers'], [])
+        self.assertEqual(row['candidates'], [])
+        self.assertEqual(set(files), {'supplier-research-package.zip', 'supplier-research-summary.xlsx'})
+        self.assertNotIn('private fixture image fault', json.dumps(public))
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32), parent)
+        child = self.last_journal_operation(seeds, granted['operation_id'])
+        new = seeds.store.lookup(seeds.identity)
+        if published:
+            self.assertEqual(child['state'], 'resolved')
+            self.assertIn(granted['operation_id'], {head['current']['observation_id'] for head in new['heads']})
+        else:
+            self.assertEqual(child['state'], 'pending')
+            self.assertEqual(new['heads'], old['heads'])
+            self.assertEqual(new['coverage'], old['coverage'])
+        self.assertEqual(receipt.get('photo_check'), {'stage': stage, 'code': code})
+        self.assert_export_reason(files, job, receipt)
+        self.assert_explicit_workbooks(files, granted)
+        self.assertEqual(self.enqueue_explicit(body), granted)
+        self.assertIsNone(control.claim('fixture-runner', SEAL))
+        return public, control, granted
+
+    def test_failed_fresh_photo_binding_reaches_cold_reports(self):
+        """Keep the exact fresh-frame validation failure and an unresolved native child."""
+        self.photo_proof_refusal('fresh_frame', 'photo_frame_binding_unverified', boundary='frame')
+
+    def test_uncaptured_native_image_reaches_cold_reports(self):
+        """Distinguish a missing native image from valid fresh-frame evidence and a catalogue write."""
+        self.photo_proof_refusal('native_publication', 'photo_native_image_not_captured', boundary='publication')
+
+    def test_no_capture_result_with_admitted_transport_stays_unknown(self):
+        """Retain the no-result boundary with unknown delivery and no native quote."""
+        self.photo_proof_refusal('capture_return', 'photo_capture_result_missing', boundary='capture')
+
+    def test_missing_capture_transport_boundary_has_separate_code(self):
+        """Keep the absent native transport callback separate from an admitted no-result capture."""
+        self.photo_proof_refusal('capture_return', 'photo_capture_transport_unconfirmed',
+                                 boundary='capture', entered=False)
+
+    def test_current_proof_failure_preserves_existing_native_write(self):
+        """Explain the late refusal while preserving the original resolved observation and no cold offer."""
+        self.photo_proof_refusal('current_offer', 'photo_current_proof_unverified',
+                                 boundary='current_proof', published=True)
+
+    def test_photo_check_rejects_mismatched_cold_receipts_and_accepts_legacy(self):
+        """Keep old optional receipts readable and reject unbound or fabricated diagnostics at CONTROL."""
+        from copy import deepcopy
+        from engine.runner_control import DispatchError
+
+        public, control, granted = self.photo_proof_refusal(
+            'capture_return', 'photo_capture_result_missing', boundary='capture')
+        job = granted['job_id']
+        with control.tx() as database:
+            request = dict(database.execute('SELECT input,snapshot FROM dispatch WHERE id=?', (job,)).fetchone())
+        original = json.loads(request['snapshot'])
+        old = deepcopy(original)
+        del old['rows'][0]['selected_card_photo']['photo_check']
+        control._selected_photo_receipt(dict(request, snapshot=json.dumps(old)), old, job, terminal=True)
+        for changes in (
+            {'photo_check': {'stage': 'current_offer', 'code': 'photo_capture_result_missing'}},
+            {'photo_check': {'stage': 'capture_return', 'code': 'private fault detail'}},
+            {'photo_check': {'stage': 'capture_return', 'code': 'photo_capture_result_missing', 'extra': 'invalid'}},
+            {'reason_code': 'selected_card_processing_failed'},
+            {'request_sent': False},
+            {'operation_id': '0' * 32},
+            {'job_id': '0' * 12},
+        ):
+            with self.subTest(changes=changes):
+                forged = deepcopy(original)
+                forged['rows'][0]['selected_card_photo'].update(changes)
+                with self.assertRaises(DispatchError):
+                    control._selected_photo_receipt(request, forged, job)
+        with self.assertRaises(DispatchError):
+            control._selected_photo_receipt(dict(request, snapshot=None), original, job)
+        self.assertEqual(public['job_id'], job)
+
+    def test_saved_photo_check_survives_lost_terminal_checkpoint_ack(self):
+        """Recover the same diagnostic from a genuinely drained checkpoint without rerunning the child."""
+        from engine.runner_partial_publication import recover_drained_report
+        from engine.selected_card_photo import PointCheckpointFailed
+
+        seeds, source, control, observer, payload = self.prepare(
+            missing_article=True, native_article=True, pending=True, stop_at='lost_photo_check_ack')
+        parent = self.last_journal_operation(seeds, 'b' * 32)
+        self.use_render_fixture(seeds, source, wrong_photo=True)
+        body = self.explicit_request(payload)
+        granted = self.enqueue_explicit(body)
+        job = granted['job_id']
+        with self.assertRaises(PointCheckpointFailed):
+            self.execute(seeds, control, observer, job)
+        self.assertEqual(self.enqueue_explicit(body), granted)
+        with control.tx() as database:
+            database.execute('UPDATE dispatch SET lease=0 WHERE id=?', (job,))
+        self.assertEqual(control.public(job)['dispatch_state'], 'uncertain')
+        test_native_photo_checkpoint.NativePhotoCheckpointTests.set_power(control, 'stop', 'stopped')
+        cold = RunnerControl(control.root, SEAL)
+        with patch.object(app, '_catalogue_store', side_effect=AssertionError('cold catalogue access')):
+            recover_drained_report(cold)
+            public, files = self.exports(control, job)
+        self.assertEqual(public['recovered_report_status'], 'ready')
+        self.assertEqual(public['dispatch_state'], 'uncertain')
+        row, = public['rows']
+        receipt = row['selected_card_photo']
+        self.assertEqual(receipt, observer.receipts[-1])
+        self.assertEqual(receipt.get('photo_check'), {
+            'stage': 'fresh_frame', 'code': 'photo_frame_binding_unverified'})
+        self.assertEqual(receipt['operation_id'], granted['operation_id'])
+        self.assertIsNone(receipt['request_sent'])
+        self.assertEqual(set(files),
+                         {'supplier-research-partial-package.zip', 'supplier-research-partial-summary.xlsx'})
+        self.assert_export_reason({
+            'supplier-research-summary.xlsx': files['supplier-research-partial-summary.xlsx'],
+            'supplier-research-package.zip': files['supplier-research-partial-package.zip'],
+        }, job, receipt)
+        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32), parent)
+        self.assertEqual(self.last_journal_operation(seeds, granted['operation_id'])['state'], 'pending')
+        self.assertIsNone(control.claim('fixture-runner', SEAL))
+        self.render.assert_called_once()
 
     def test_title_only_numeric_article_cannot_replace_current(self):
         """The right code in the main title and URL is insufficient without manufacturer ownership."""

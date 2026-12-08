@@ -13,7 +13,7 @@ from .equipment_output_policy import is_graftio_equipment
 from .llm import job_request_limits
 from .offer_selection import offer_is_comparable
 from .schemas import PositionIn
-from .selected_card_photo_receipt import explicit_authority_receipt, transport_check
+from .selected_card_photo_receipt import PhotoCheckCode, explicit_authority_receipt, photo_check, transport_check
 from .search.catalogue import CatalogueConflict, SourceObservation, identity_for_position, safe_deferred_check
 from .search.catalogue_producer import CataloguePublicationError, capture_and_publish, point_photo_publication
 from .search.catalogue_projection import catalogue_scope, project_product
@@ -29,6 +29,15 @@ from .source_review import review_pending
 
 class PointRefused(Exception):
     """Stop one selected-card request without widening its scope or retrying."""
+
+
+class PointPhotoUnconfirmed(PointRefused):
+    """Retain the exact failed check under the existing coarse photo refusal."""
+
+    def __init__(self, check: PhotoCheckCode):
+        """Mark one reached refusal predicate without retaining supplier data."""
+        super().__init__('selected_card_photo_unconfirmed')
+        self.check = check
 
 
 class PointCheckpointFailed(Exception):
@@ -175,9 +184,10 @@ class SelectedCardPhotoRun:
             raise PointRefused('selected_card_publication_refused')
         context = facts.get('context_capture_evidence')
         photo = facts.get('screenshot_context')
-        if (not context or not photo
-                or not rendered_photo_valid(rendered, context, photo, latest_observed_at=checked_at)):
-            raise PointRefused('selected_card_photo_unconfirmed')
+        if not context or not photo:
+            raise PointPhotoUnconfirmed(PhotoCheckCode.FRAME_INPUT_MISSING)
+        if not rendered_photo_valid(rendered, context, photo, latest_observed_at=checked_at):
+            raise PointPhotoUnconfirmed(PhotoCheckCode.FRAME_BINDING_UNVERIFIED)
 
     def before_publication(
         self, observation: SourceObservation, found: bool, rendered_source: dict | None,
@@ -188,8 +198,12 @@ class SelectedCardPhotoRun:
                 or observation.identity != self.identity or observation.supplier_host != self.host
                 or observation.manufacturer_code.strip().casefold() != self.article):
             raise PointRefused('selected_card_publication_refused')
-        if not found or not rendered_source or observation.image.status != 'captured':
-            raise PointRefused('selected_card_photo_unconfirmed')
+        if not found:
+            raise PointPhotoUnconfirmed(PhotoCheckCode.NATIVE_SOURCE_UNQUALIFIED)
+        if not rendered_source:
+            raise PointPhotoUnconfirmed(PhotoCheckCode.NATIVE_RENDERED_SOURCE_MISSING)
+        if observation.image.status != 'captured':
+            raise PointPhotoUnconfirmed(PhotoCheckCode.NATIVE_IMAGE_NOT_CAPTURED)
         self.dependencies.confirm()
         return self.start, self.confirm_publication_locked
 
@@ -250,8 +264,10 @@ class SelectedCardPhotoRun:
                             image_store=self.dependencies.image_store(), acquisition=self.admission,
                             supplier_host=self.host, observation_id=operation, photo_only=True,
                         )
-        if observed is None or not self.entered_transport:
-            raise PointRefused('selected_card_photo_unconfirmed')
+        if not self.entered_transport:
+            raise PointPhotoUnconfirmed(PhotoCheckCode.CAPTURE_TRANSPORT_UNCONFIRMED)
+        if observed is None:
+            raise PointPhotoUnconfirmed(PhotoCheckCode.CAPTURE_RESULT_MISSING)
         if observed.observation_id != operation or observed.url != self.url:
             raise PointRefused('selected_card_publication_refused')
         self.store.card_operation(self.product, self.host, self.url, operation_id=operation,
@@ -259,8 +275,10 @@ class SelectedCardPhotoRun:
         product = self.store.lookup(self.identity)
         with catalogue_scope(self.store, snapshot=product):
             offer = self.exact_offer(product, operation)
-            if offer is None or not proof_ready(offer, self.position):
-                raise PointRefused('selected_card_photo_unconfirmed')
+            if offer is None:
+                raise PointPhotoUnconfirmed(PhotoCheckCode.CURRENT_OFFER_UNVERIFIED)
+            if not proof_ready(offer, self.position):
+                raise PointPhotoUnconfirmed(PhotoCheckCode.CURRENT_PROOF_UNVERIFIED)
             return product, self.dependencies.offer_dict(offer, self.position.type_mark, position=self.position)
 
     def deferral(self, error):
@@ -303,6 +321,11 @@ class SelectedCardPhotoRun:
         except PointCancelled as error:
             cancelled_by_control = True
             result = self.receipt(str(error))
+        except PointPhotoUnconfirmed as error:
+            result = self.receipt(str(error))
+            diagnostic = photo_check(error.check.value, result['request_sent'])
+            if self.operation is not None and diagnostic is not None:
+                result['photo_check'] = diagnostic
         except PointRefused as error:
             result = self.receipt(str(error))
         except KnownCaptureRefused as error:

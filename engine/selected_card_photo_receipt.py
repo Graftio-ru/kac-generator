@@ -1,5 +1,6 @@
 """Closed public receipt and localized workbook text for a point photo command."""
 
+from enum import Enum
 from math import isfinite
 import re
 
@@ -46,6 +47,43 @@ _TRANSPORT_CHECKS = {
     'selected_document_network_name_not_resolved': ('browser_navigation', None),
     'selected_document_not_confirmed': ('browser_document', None),
 }
+
+
+class PhotoCheckCode(str, Enum):
+    """Closed checks that can explain the existing unconfirmed-photo outcome."""
+
+    FRAME_INPUT_MISSING = 'photo_frame_input_missing'
+    FRAME_BINDING_UNVERIFIED = 'photo_frame_binding_unverified'
+    NATIVE_SOURCE_UNQUALIFIED = 'photo_native_source_unqualified'
+    NATIVE_RENDERED_SOURCE_MISSING = 'photo_native_rendered_source_missing'
+    NATIVE_IMAGE_NOT_CAPTURED = 'photo_native_image_not_captured'
+    CAPTURE_RESULT_MISSING = 'photo_capture_result_missing'
+    CAPTURE_TRANSPORT_UNCONFIRMED = 'photo_capture_transport_unconfirmed'
+    CURRENT_OFFER_UNVERIFIED = 'photo_current_offer_unverified'
+    CURRENT_PROOF_UNVERIFIED = 'photo_current_proof_unverified'
+
+
+# These checks report the failing predicate only. For example, a missing
+# capture result does not identify a browser, price or screenshot failure.
+_PHOTO_CHECKS = {
+    PhotoCheckCode.FRAME_INPUT_MISSING: ('fresh_frame', None, 'Отсутствуют данные кадра для проверки снимка'),
+    PhotoCheckCode.FRAME_BINDING_UNVERIFIED: ('fresh_frame', None, 'Снимок не связан со свежим кадром'),
+    PhotoCheckCode.NATIVE_SOURCE_UNQUALIFIED: ('native_publication', None, 'Наблюдение не удовлетворяет условиям записи'),
+    PhotoCheckCode.NATIVE_RENDERED_SOURCE_MISSING: ('native_publication', None, 'Источник кадра отсутствует перед записью'),
+    PhotoCheckCode.NATIVE_IMAGE_NOT_CAPTURED: ('native_publication', None, 'Снимок не получил статус сохранённого'),
+    PhotoCheckCode.CAPTURE_RESULT_MISSING: ('capture_return', None, 'Получение карточки не вернуло наблюдение'),
+    PhotoCheckCode.CAPTURE_TRANSPORT_UNCONFIRMED: ('capture_return', False, 'Вход в штатную навигацию не подтверждён'),
+    PhotoCheckCode.CURRENT_OFFER_UNVERIFIED: ('current_offer', None, 'Сохранённое предложение не прошло повторный отбор'),
+    PhotoCheckCode.CURRENT_PROOF_UNVERIFIED: ('current_offer', None, 'Доказательство сохранённого предложения не прошло проверку'),
+}
+
+
+def photo_check(code: str, request_sent: bool | None) -> dict[str, str] | None:
+    """Construct only a closed stage consistent with the recorded transport boundary."""
+    witness = _PHOTO_CHECKS.get(code)
+    if witness is None or request_sent is not witness[1]:
+        return None
+    return {'stage': witness[0], 'code': code}
 
 
 def transport_check(code: str, request_sent: bool | None, *, navigation: dict | None = None) -> dict | None:
@@ -119,6 +157,10 @@ def receipt_text(receipt: dict) -> str:
             if diagnostic['status'] is not None:
                 text += f" (HTTP {diagnostic['status']})"
             text += '.'
+    if 'photo_check' in receipt:
+        diagnostic = receipt['photo_check']
+        description = _PHOTO_CHECKS[diagnostic['code']][2]
+        text += f" {description} ({diagnostic['stage']}, {diagnostic['code']})."
     if 'supplier_check' in receipt:
         check = receipt['supplier_check']
         if check['failure_code']:
@@ -148,7 +190,7 @@ def require_receipt(envelope: dict, snapshot: dict, job: str, *, terminal: bool 
     required = {'job_id','operation_id','product_id','starting_observation_id','expected_revision',
                 'url','reason_code','request_sent'}
     if (type(value) is not dict or not required <= value.keys()
-            or value.keys() - required - {'observation','supplier_check','transport_check','explicit_authority'}
+            or value.keys() - required - {'observation','supplier_check','transport_check','explicit_authority','photo_check'}
             or snapshot.get('job_id') != job or snapshot.get('business_complete') is not False
             or snapshot.get('partial') is not True or row.get('index') != 0
             or row.get('number') != target['positions'][0]['number']
@@ -213,4 +255,10 @@ def require_receipt(envelope: dict, snapshot: dict, job: str, *, terminal: bool 
                 or diagnostic != transport_check(diagnostic['code'], value['request_sent'],
                                                  navigation=navigation or None)):
             raise ValueError('selected_card_transport_check_invalid')
+    if 'photo_check' in value:
+        diagnostic = value['photo_check']
+        if (operation is None or value['reason_code'] != 'selected_card_photo_unconfirmed'
+                or type(diagnostic) is not dict or type(diagnostic.get('code')) is not str
+                or diagnostic != photo_check(diagnostic['code'], value['request_sent'])):
+            raise ValueError('selected_card_photo_check_invalid')
     return value
