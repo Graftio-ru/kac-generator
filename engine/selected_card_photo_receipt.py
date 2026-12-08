@@ -38,16 +38,52 @@ _TRANSPORT_CHECKS = {
     'selected_document_guard_unavailable': ('browser_guard', False),
     'selected_document_method_unavailable': ('browser_guard', False),
     'selected_document_navigation_failed': ('browser_navigation', None),
+    'selected_document_navigation_timeout': ('browser_navigation', None),
+    'selected_document_navigation_guard_blocked': ('browser_navigation', None),
+    'selected_document_network_connection_closed': ('browser_navigation', None),
+    'selected_document_network_connection_reset': ('browser_navigation', None),
+    'selected_document_network_connection_refused': ('browser_navigation', None),
+    'selected_document_network_name_not_resolved': ('browser_navigation', None),
     'selected_document_not_confirmed': ('browser_document', None),
 }
 
 
-def transport_check(code: str, request_sent: bool | None) -> dict | None:
+def transport_check(code: str, request_sent: bool | None, *, navigation: dict | None = None) -> dict | None:
     """Expose only witnessed browser boundaries consistent with this operation's send state."""
     witnessed = _TRANSPORT_CHECKS.get(code)
     if witnessed is None or request_sent is not witnessed[1]:
         return None
-    return {'stage': witnessed[0], 'code': code}
+    value = {'stage': witnessed[0], 'code': code}
+    if navigation is None:
+        return value
+    if witnessed[0] != 'browser_navigation' or not valid_navigation_facts(navigation, code):
+        return None
+    return dict(value, **navigation)
+
+
+def valid_navigation_facts(facts: dict, code: str) -> bool:
+    """Validate the closed fact set and reject incompatible evidence or classification."""
+    if type(facts) is not dict or set(facts) != {
+            'capture','first_response','status','initial_admission','causal_guard'}:
+        return False
+    capture, first, status = (facts[key] for key in ('capture','first_response','status'))
+    admit, guard = (facts[key] for key in ('initial_admission','causal_guard'))
+    if (capture not in ('bound','incomplete','unavailable') or first not in ('observed','not_observed','unknown')
+            or admit not in ('acknowledged','unknown') or guard not in ('blocked','unknown')
+            or (first == 'unknown') != (capture != 'bound')
+            or capture == 'unavailable' and admit != 'unknown'
+            or capture == 'bound' and admit != 'acknowledged'):
+        return False
+    if first == 'observed':
+        if type(status) is not int or not 100 <= status <= 599:
+            return False
+    elif status is not None:
+        return False
+    from .search.failure_policy import NAVIGATION_REDIRECT_STATUS
+    return ((guard == 'blocked') == (code == 'selected_document_navigation_guard_blocked')
+            and (guard != 'blocked' or (admit == 'acknowledged'
+                 and (first == 'unknown' or first == 'observed' and status in NAVIGATION_REDIRECT_STATUS)))
+            and (first != 'not_observed' or code.startswith('selected_document_network_')))
 
 
 def explicit_authority_receipt(selection: dict) -> dict | None:
@@ -76,6 +112,13 @@ def receipt_text(receipt: dict) -> str:
     if 'transport_check' in receipt:
         diagnostic = receipt['transport_check']
         text += f" Этап: {diagnostic['stage']}, причина: {diagnostic['code']}."
+        if 'capture' in diagnostic:
+            text += (f" Первый документ — полнота: {diagnostic['capture']},"
+                     f" первый ответ: {diagnostic['first_response']}, допуск: {diagnostic['initial_admission']},"
+                     f" блокировка: {diagnostic['causal_guard']}")
+            if diagnostic['status'] is not None:
+                text += f" (HTTP {diagnostic['status']})"
+            text += '.'
     if 'supplier_check' in receipt:
         check = receipt['supplier_check']
         if check['failure_code']:
@@ -163,8 +206,11 @@ def require_receipt(envelope: dict, snapshot: dict, job: str, *, terminal: bool 
     if 'transport_check' in value:
         diagnostic = value['transport_check']
         if (operation is None or value['reason_code'] != 'selected_card_transport_failed'
-                or type(diagnostic) is not dict or set(diagnostic) != {'stage','code'}
-                or type(diagnostic['code']) is not str
-                or diagnostic != transport_check(diagnostic['code'], value['request_sent'])):
+                or type(diagnostic) is not dict or type(diagnostic.get('code')) is not str):
+            raise ValueError('selected_card_transport_check_invalid')
+        navigation = {key: fact for key, fact in diagnostic.items() if key not in ('stage','code')}
+        if ((navigation and approved is None)
+                or diagnostic != transport_check(diagnostic['code'], value['request_sent'],
+                                                 navigation=navigation or None)):
             raise ValueError('selected_card_transport_check_invalid')
     return value

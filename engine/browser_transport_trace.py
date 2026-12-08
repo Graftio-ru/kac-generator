@@ -176,7 +176,7 @@ class ArrivalTrace:
     MAX_POINTS = 64
     MAX_FAILURES = 12
 
-    def __init__(self, requested_url, started=None, *, watch_navigation_timeout=False):
+    def __init__(self, requested_url, started=None, *, watch_navigation_timeout=False, point_goto: bool = False, point_response: bool = False):
         """Initialize bounded diagnostics and private correlation for one owned page."""
         self.started = time.monotonic() if started is None else started
         self.sink = _DIAGNOSTICS.get()
@@ -187,6 +187,12 @@ class ArrivalTrace:
         self._requested_digest = _wire_url_digest(requested_url)
         self.native_goto_active = False
         self._watch_navigation_timeout = watch_navigation_timeout
+        self._point_goto = point_goto
+        self._point_response = point_response
+        self._point_first_response = None
+        self._point_cache_hits = set()
+        self._point_wire_status = {}
+        self._point_provenance_incomplete = False
         self._navigation_capture_ambiguous = False
         self._navigation_response_bound = None
         self.attempt = 0
@@ -215,6 +221,7 @@ class ArrivalTrace:
             self.data['dropped'] += 1
 
     def attach(self, page):
+        """Attach passive observation, including provenance only for owned explicit points."""
         self.page = page
         page._kac_arrival_trace = self
         self.point('page_acquired')
@@ -232,6 +239,9 @@ class ArrivalTrace:
                                    ('Network.loadingFinished', self.finished),
                                    ('Network.loadingFailed', self.failed)]:
                 self.channel.on(event, self.guard(handler))
+            if self._point_response:
+                self.channel.on('Network.requestServedFromCache', self.guard(self._point_cache_event))
+                self.channel.on('Network.responseReceivedExtraInfo', self.guard(self._point_response_extra))
             # Local protocol observation only; no navigation, interception or request.
             self.channel.send('Network.enable')
             self.data['capture'] = 'cdp_network'
@@ -345,7 +355,7 @@ class ArrivalTrace:
         """Refuse negative claims for potentially main events with missing or conflicting requests."""
         frame = params.get('frameId')
         kind = params.get('type')
-        if (not self._watch_navigation_timeout or not self.native_goto_active
+        if (not (self._watch_navigation_timeout or self._point_goto) or not self.native_goto_active
                 or frame not in (self.main_frame, None) or kind not in ('Document', None)):
             return
         if recorded_request is not None:
@@ -356,16 +366,105 @@ class ArrivalTrace:
                 return
         self._navigation_capture_ambiguous = True
 
+    def _navigation_response_matches(self, params, record, native, response):
+        """Match a passive document response to the first requested URL, frame and loader."""
+        return (record['main'] and record.get('generation') == native['generation']
+                and params.get('type') == 'Document' and params.get('loaderId') == native['loader_id']
+                and params.get('frameId') in (native['frame_id'], None)
+                and self._requested_digest is not None
+                and _wire_url_digest(response.get('url')) == self._requested_digest)
+
+
+    def _point_event_id(self, params, known):
+        """Bound provenance events independently of the already witnessed guard decision."""
+        if not self.native_goto_active:
+            return None
+        rid = params.get('requestId') if type(params) is dict else None
+        if type(rid) is not str or not rid or len(rid) > 128 or self._point_provenance_incomplete:
+            self._point_provenance_incomplete = True
+            return None
+        if rid not in known and len(known) >= self.MAX_REQUESTS:
+            self._point_provenance_incomplete = True
+            return None
+        return rid
+
+    def _point_cache_event(self, params):
+        """Invalidate a same-ID response even if the cache event precedes the request or follows the response."""
+        rid = self._point_event_id(params, self._point_cache_hits)
+        if rid is not None:
+            self._point_cache_hits.add(rid)
+
+    def _point_response_extra(self, params):
+        """Record one network-stack status after its tracked request, without storing raw headers."""
+        rid = self._point_event_id(params, self._point_wire_status)
+        if rid is None:
+            return
+        native = self.native_requests.get(rid)
+        if native is None and rid in self.requests:
+            return  # A separately tracked subresource cannot supply this Document's status.
+        code = params.get('statusCode')
+        if rid in self._point_wire_status or native is None or type(code) is not int or not 100 <= code <= 599:
+            self._point_wire_status[rid] = None
+            return
+        self._point_wire_status[rid] = (native['generation'], code)
+
+    def _point_http_status(self, rid: str, response: tuple[int | None, bool], *, blocked: bool) -> int | None:
+        """Accept only a matching same-attempt wire status, with no cache or provenance conflict."""
+        if self._point_provenance_incomplete or rid in self._point_cache_hits:
+            return None
+        status, redirected = response
+        witness = self._point_wire_status.get(rid)
+        if status is None or witness is None:
+            return None
+        generation, wire_status = witness
+        if status != wire_status:
+            return None
+        # Redirect uses the same ID. Late wire metadata can only belong to the
+        # earlier response once the second Document's abort is causally proved.
+        if generation == 1 or (redirected and blocked and generation == 2):
+            return status
+        return None
+
+    def _point_response_event(self, params, record, native, response, *, redirect=False):
+        """Keep a provisional bound response until the matching network-stack event proves its status."""
+        if not self._point_response or not self.native_goto_active:
+            return
+        status = response.get('status')
+        if (self._point_first_response is not None or not native.get('selected_initial')
+                or record['attempt'] != 1 or native['generation'] != 1
+                or params.get('frameId') != native['frame_id']
+                or not self._navigation_response_matches(params, record, native, response)
+                or record['completion'] != 'pending'):
+            self._navigation_capture_ambiguous = True
+            return
+        # A browser-generated redirect can have a numeric status without an HTTP response.
+        address = response.get('remoteIPAddress')
+        if (type(status) is not int or not 100 <= status <= 599
+                or redirect != (status in NAVIGATION_REDIRECT_STATUS)):
+            self._navigation_capture_ambiguous = True
+            return
+        cache_flags = ('fromDiskCache','fromServiceWorker','fromPrefetchCache','fromEarlyHints')
+        copied = (any(response.get(key, False) is not False for key in cache_flags)
+                  or any(key in response for key in ('serviceWorkerResponseSource','cacheStorageCacheName',
+                                                     'serviceWorkerRouterInfo')))
+        has_extra = params.get('redirectHasExtraInfo' if redirect else 'hasExtraInfo') is True
+        observed_http = (has_extra and not copied and type(response.get('connectionReused')) is bool
+                         and response.get('protocol') in ('http/1.0', 'http/1.1', 'h2', 'h3')
+                         and isinstance(address, str) and bool(address)
+                         and response.get('statusText') != 'Internal Redirect')
+        self._point_first_response = (params['requestId'], status if observed_http else None, redirect)
+
     def request(self, params):
         """Track request generations and privately mark an exact, fresh goto document."""
         rid = params.get('requestId')
         if type(rid) is not str or len(rid) > 128:
             self._ambiguous_document_event(params)
             return
-        if self._watch_navigation_timeout:
+        if self._watch_navigation_timeout or self._point_goto:
             if not rid or params.get('frameId') is None or params.get('type') is None:
                 self._ambiguous_document_event(params)
-            if self.native_goto_active and rid in self.native_requests:
+            if self.native_goto_active and rid in self.native_requests and (
+                    self._watch_navigation_timeout or 'redirectResponse' not in params):
                 self._navigation_capture_ambiguous = True
         previous = self.requests.get(rid)
         if previous is None and len(self.requests) >= self.MAX_REQUESTS:
@@ -377,6 +476,9 @@ class ArrivalTrace:
         url = safe_url(raw_url)
         redirect = params.get('redirectResponse')
         if previous and type(redirect) is dict:
+            prior = self.native_requests.get(rid)
+            if prior is not None:
+                self._point_response_event(params, previous, prior, redirect, redirect=True)
             previous.update(response_at=self.elapsed(), status=redirect.get('status') if type(redirect.get('status')) is int else None,
                             completion='redirect', completed_at=self.elapsed(), encoded_bytes=_number(redirect.get('encodedDataLength')))
             if previous['main']:
@@ -394,6 +496,7 @@ class ArrivalTrace:
                 self.data['dropped'] += 1
         self.requests[rid] = record
         if main:
+            prior_native = self.native_requests.get(rid)
             loader = params.get('loaderId')
             if type(loader) is str and loader and len(loader) <= 128:
                 card_request = (
@@ -404,6 +507,19 @@ class ArrivalTrace:
                     frame_id=self.main_frame, loader_id=loader, generation=self.generation,
                     url=None, status=None, failed=False, card_request=card_request,
                 )
+                if self._point_response:
+                    self.native_requests[rid]['selected_initial'] = (
+                        (card_request and params.get('request', {}).get('method') == 'GET')
+                        or (prior_native is not None and prior_native.get('selected_initial') is True
+                            and isinstance(redirect, dict) and prior_native['generation'] == 1
+                            and prior_native['loader_id'] == loader)
+                    )
+                if self._point_goto and self.native_goto_active and prior_native is not None:
+                    self.native_requests[rid]['selected_redirect'] = (
+                        prior_native['card_request'] and not prior_native['failed']
+                        and prior_native['loader_id'] == loader and prior_native['generation'] == 1
+                        and isinstance(redirect, dict) and redirect.get('status') in NAVIGATION_REDIRECT_STATUS
+                    )
             else:
                 self.native_requests.pop(rid, None)
         group = self.data['resources'].setdefault(kind, dict(started=0, completed=0, failed=0,
@@ -417,19 +533,14 @@ class ArrivalTrace:
         if record is None:
             return
         response = params.get('response', {})
-        record.update(response_at=self.elapsed(), status=response.get('status') if type(response.get('status')) is int else None)
         native=self.native_requests.get(params.get('requestId'))
         if native is not None:
+            self._point_response_event(params, record, native, response)
             if self._watch_navigation_timeout and self.native_goto_active:
-                self._navigation_response_bound = (
-                    self._navigation_response_bound is None and record['main']
-                    and record.get('generation') == native['generation']
-                    and params.get('type') == 'Document' and params.get('loaderId') == native['loader_id']
-                    and params.get('frameId') in (native['frame_id'], None)
-                    and self._requested_digest is not None
-                    and _wire_url_digest(response.get('url')) == self._requested_digest
-                )
+                self._navigation_response_bound = (self._navigation_response_bound is None
+                    and self._navigation_response_matches(params, record, native, response))
             native.update(url=response.get('url'),status=response.get('status'))
+        record.update(response_at=self.elapsed(), status=response.get('status') if type(response.get('status')) is int else None)
         if record['main']:
             record['response_url'] = safe_url(response.get('url'))
             record['response_timing_ms'] = _document_response_timing(response)
@@ -468,17 +579,32 @@ class ArrivalTrace:
         if record is None:
             return
         if native is not None:
+            if (self._point_response and self.native_goto_active
+                    and (native['failed'] or params.get('frameId') not in (None, native['frame_id'])
+                         or params.get('loaderId') not in (None, native['loader_id'])
+                         or params.get('type') != 'Document')):
+                self._navigation_capture_ambiguous = True
             token = params.get('errorText')
             eligible = (
                 self.native_goto_active and native['card_request'] and not native['failed']
                 and record['main'] and record.get('generation') == native['generation']
                 and record['completion'] == 'pending' and record['response_at'] is None
                 and params.get('type') == 'Document'
+                and (not self._point_goto or params.get('frameId') in (None, native['frame_id']))
                 and (params.get('canceled') is None or params['canceled'] is False)
                 and 'blockedReason' not in params and 'corsErrorStatus' not in params
                 and type(token) is str and token in _CARD_DOCUMENT_FAILURES
             )
             native['card_failure_code'] = token.removeprefix('net::') if eligible else None
+            if self._point_goto:
+                native['selected_guard_failure'] = (
+                    self.native_goto_active and native.get('selected_redirect') is True and not native['failed']
+                    and record['main'] and record.get('generation') == native['generation']
+                    and record['completion'] == 'pending' and record['response_at'] is None
+                    and params.get('type') == 'Document' and params.get('frameId') in (None, native['frame_id'])
+                    and params.get('canceled') is False and 'corsErrorStatus' not in params
+                    and token == 'net::ERR_BLOCKED_BY_CLIENT' and params.get('blockedReason') == 'inspector'
+                )
             native['failed'] = True
         reason = _reason(params.get('errorText'))
         record.update(completion='failed', completed_at=self.elapsed(), during_cleanup='cleanup_started_at' in self.data, failure_reason=reason)
@@ -489,14 +615,14 @@ class ArrivalTrace:
         else:
             self.data['dropped'] += 1
 
-    def card_document_failure_code(self):
-        """Return only an exact, single main-document failure from this owned goto."""
+    def _bound_document_failure(self, binding_keys: set[str], generation: int):
+        """Find the sole owned main-document failure before cleanup under the exact scope."""
         binding = self.data['operation_binding']
         if (
-            set(binding) != {'job_id', 'product_id', 'task_id', 'operation_id', 'generation', 'position_index'}
-            or binding != _OWNED_BINDING.get() or self.data['capture'] != 'cdp_network'
-            or not self.main_frame or self.data['errors'] or self.data['dropped']
-            or self.attempt != 1 or self.generation != 1 or len(self.native_requests) != 1
+            set(binding) != binding_keys or binding != _OWNED_BINDING.get()
+            or self.data['capture'] != 'cdp_network' or not self.main_frame
+            or self.data['errors'] or self.data['dropped']
+            or self.attempt != 1 or self.generation != generation or len(self.native_requests) != 1
         ):
             return None
         request_id, native = next(iter(self.native_requests.items()))
@@ -507,8 +633,77 @@ class ArrivalTrace:
             and record['completion'] == 'failed' and record['response_at'] is None
             and not record.get('during_cleanup')
         ):
-            return native.get('card_failure_code')
+            return request_id, native
         return None
+
+    def card_document_failure_code(self):
+        """Retain the existing exact, task-bound classification for ordinary acquisition."""
+        witness = self._bound_document_failure(
+            {'job_id', 'product_id', 'task_id', 'operation_id', 'generation', 'position_index'}, 1)
+        return witness[1].get('card_failure_code') if witness is not None else None
+
+    def point_timeout_uncontested(self) -> bool:
+        """Allow an SDK-only timeout unless active CDP events already contest that explanation.
+
+        Missing CDP events are compatible with an SDK timeout. An ambiguous
+        document event, another main document, or a terminal failure of this
+        document must keep the broader navigation failure, even when those
+        events cannot prove a particular network subtype.
+        """
+        return (
+            self._point_goto and self.native_goto_active and 'cleanup_started_at' not in self.data
+            and not self._navigation_capture_ambiguous and self.generation <= 1
+            and not any(document['attempt'] == self.attempt and document['completion'] == 'failed'
+                        for document in self.data['documents'])
+        )
+
+    def point_document_failure(self, guard_network_id: str | None) -> str | None:
+        """Return a point-only document cause, excluding incomplete or competing CDP events."""
+        if (not self._point_goto or not self.native_goto_active or self._navigation_capture_ambiguous
+                or 'cleanup_started_at' in self.data):
+            return None
+        point_keys = {'job_id', 'product_id', 'operation_id', 'generation', 'position_index'}
+        witness = self._bound_document_failure(point_keys, 2 if guard_network_id is not None else 1)
+        if witness is None:
+            return None
+        request_id, native = witness
+        if guard_network_id is not None:
+            if request_id == guard_network_id and native.get('selected_guard_failure') is True:
+                return 'ERR_BLOCKED_BY_CLIENT'
+            return None
+        if (self._point_response and (self._point_provenance_incomplete
+                or request_id in self._point_cache_hits or request_id in self._point_wire_status)):
+            return None
+        return native.get('card_failure_code')
+
+    def explicit_point_response(self, continued_id: str | None, *, blocked: bool, terminal_network: bool) -> dict:
+        """Freeze only owned response evidence present at this goto error, before any cleanup."""
+        facts = dict(capture='incomplete', first_response='unknown', status=None,
+                     initial_admission='unknown', causal_guard='unknown')
+        if self.data['capture'] != 'cdp_network':
+            return dict(facts, capture='unavailable')
+        binding = self.data['operation_binding']
+        if (not self._point_response or not self.native_goto_active or self.attempt != 1
+                or self._navigation_capture_ambiguous or self.data['errors'] or self.data['dropped']
+                or 'cleanup_started_at' in self.data or not self.main_frame
+                or set(binding) != {'job_id','product_id','operation_id','generation','position_index'}
+                or binding != _OWNED_BINDING.get() or len(self.native_requests) != 1 or not continued_id):
+            return facts
+        request = self.native_requests.get(continued_id)
+        if request is None or not request.get('selected_initial'):
+            return facts
+        facts['initial_admission'] = 'acknowledged'
+        if blocked:
+            facts['causal_guard'] = 'blocked'
+        first = self._point_first_response
+        if first is not None and first[0] == continued_id:
+            _, _, redirected = first
+            status = self._point_http_status(continued_id, first[1:], blocked=blocked)
+            if status is not None and self.generation == (2 if redirected else 1):
+                return dict(facts, capture='bound', first_response='observed', status=status)
+        if first is None and terminal_network and self.point_document_failure(None) is not None:
+            return dict(facts, capture='bound', first_response='not_observed')
+        return facts
 
     def facts(self, phase, fields, reference):
         # Only field counts/readiness and owned evidence pointers; never content.

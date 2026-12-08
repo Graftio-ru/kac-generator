@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from . import supplier_methods
 from .browser import SelectedDocumentRefused, selected_browser_document
+from .browser_transport_trace import owned_trace_scope
 from .equipment_output_policy import is_graftio_equipment
 from .llm import job_request_limits
 from .offer_selection import offer_is_comparable
@@ -18,7 +19,7 @@ from .search.catalogue_producer import CataloguePublicationError, capture_and_pu
 from .search.catalogue_projection import catalogue_scope, project_product
 from .search.failure_policy import ResearchControlError, supplier_card_transport_diagnostic
 from .search.http_card import captured_manufacturer_article, rendered_photo_valid
-from .search.known_capture_intent import KnownCaptureRefused
+from .search.known_capture_intent import KnownCaptureRefused, active_intent, is_point_capture
 from .search.selected_proofs import proof_ready
 from .search.session import (
     PersistentSupplierHealth, SupplierDeferred, bounded_timeout, research_deadline,
@@ -89,6 +90,12 @@ class SelectedCardPhotoRun:
                     request_sent=None if self.entered_transport or reason=='transport_outcome_unknown' else False,
                     **facts)
 
+    def owns_point_authority(self) -> bool:
+        """Match the active private intent and exact CONTROL grant for this native job."""
+        return (self.authority_receipt is not None and is_point_capture(self.intent)
+                and self.intent is active_intent() and self.intent.job_id == self.job
+                and self.intent.value == self.target.get('authorization'))
+
     def allocate(self):
         """Require one exact comparable catalogue head before acquiring its native product lease."""
         if (self.identity.key != self.product or self.position.is_unique
@@ -105,10 +112,14 @@ class SelectedCardPhotoRun:
         self.host = head['host']
         self.article = head['current']['manufacturer_code'].strip().casefold()
         if not self.article:
-            # Only a stock point anchored to the literal article and maker from
-            # bound native position cells can proceed without a saved article.
-            if self.intent is not None or self.authority_receipt is not None or self.identity.kind != 'article':
+            # The native article anchors comparison only. An explicit child
+            # also needs its active owned capability from this exact command.
+            if self.identity.kind != 'article':
                 raise PointRefused('selected_card_unqualified')
+            if self.intent is not None or self.authority_receipt is not None:
+                if not self.owns_point_authority():
+                    raise PointRefused('selected_card_authority_refused')
+                self.intent.check()
             self.article = self.identity.code.casefold()
             self.require_fresh_article = True
         with catalogue_scope(self.store, snapshot=product):
@@ -222,7 +233,14 @@ class SelectedCardPhotoRun:
                     bounded_timeout(0)
                     if self.intent is not None:
                         self.intent.check()
-                    with (selected_browser_document(self.url), self.dependencies.browser_factory() as browser,
+                    binding = dict(job_id=self.job, product_id=self.product, operation_id=operation,
+                                   generation=self.admission.generation, position_index=0)
+                    explicit_diagnostic = self.owns_point_authority()
+                    diagnose_goto = self.intent is None or explicit_diagnostic
+                    trace_scope = owned_trace_scope(binding) if diagnose_goto else nullcontext()
+                    with (trace_scope, selected_browser_document(self.url, diagnose_goto=diagnose_goto,
+                                                                 project_goto=explicit_diagnostic),
+                          self.dependencies.browser_factory() as browser,
                           point_photo_publication(
                               self.url, self.before_publication,
                               validate_facts=self.confirm_fresh_article if self.require_fresh_article else None,
@@ -295,7 +313,8 @@ class SelectedCardPhotoRun:
             result = self.receipt(reason)
         except SelectedDocumentRefused as error:
             result = self.receipt('selected_card_transport_failed')
-            diagnostic = transport_check(error.code, result['request_sent'])
+            navigation = error.navigation if self.owns_point_authority() else None
+            diagnostic = transport_check(error.code, result['request_sent'], navigation=navigation)
             if diagnostic is not None:
                 result['transport_check'] = diagnostic
         except SupplierDeferred as error:

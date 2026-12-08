@@ -8,7 +8,7 @@ from uuid import uuid4
 from contextlib import contextmanager, ExitStack
 from io import BytesIO
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from zipfile import ZipFile
 
 from httpx import ASGITransport, AsyncClient
@@ -575,12 +575,78 @@ class SelectedCardPhotoTests(TestCase):
         """A fresh same-fence cancellation is persisted with the allocated ID and cold exports."""
         self.assertIsNotNone(self.refusal(None, 'selected_card_cancelled', stop_at='cancel')['operation_id'])
 
-    def browser_failure(self, boundary):
+    def point_cdp_failure(self, page, passive, cdp, url, boundary):
+        """Generate exact or deliberately unbound SDK and CDP events without a socket."""
+        from playwright.sync_api import Error as PlaywrightError, TimeoutError as NavigationTimeout
+
+        network_id = 'fixture-document'
+        frame = 'fixture-main'
+        redirect = boundary in {'redirect_guard', 'redirect_unacknowledged'}
+        altered_sdk_codes = {'bare_aborted':'ERR_ABORTED', 'mismatched_sdk':'ERR_CONNECTION_RESET'}
+        sdk_code = 'ERR_BLOCKED_BY_CLIENT' if redirect else altered_sdk_codes.get(boundary, 'ERR_NAME_NOT_RESOLVED')
+        cdp.session.send = AsyncMock(return_value={})
+        if boundary == 'redirect_unacknowledged':
+            async def fail_ack(method, _fields):
+                """Leave the guard command result unproved even if CDP later signals a failure."""
+                if method == 'Fetch.failRequest':
+                    raise PlaywrightError('fixture private browser message')
+                return {}
+            cdp.session.send.side_effect = fail_ack
+
+        def emit(event, data):
+            """Send each event only to its real registered passive Network callback."""
+            callbacks = dict(entry.args for entry in passive.on.call_args_list)
+            callbacks[event](data)
+
+        def goto(*_args, **_kwargs):
+            """Complete one admitted document request, with an optional guarded redirect."""
+            paused = cdp.session.on.call_args.args[1]
+            doc = dict(requestId=network_id, frameId=frame, loaderId=network_id, type='Document',
+                       request=dict(url=url, method='GET'))
+            emit('Network.requestWillBeSent', doc)
+            asyncio.run(paused(dict(requestId='fixture-fetch', networkId=network_id, frameId=frame,
+                                    resourceType='Document', request=doc['request'])))
+            if boundary in {'explicit_http', 'explicit_disk_cache'}:
+                # The accepted request and same-ID stack status are identical in both cases.
+                emit('Network.responseReceivedExtraInfo', dict(requestId=network_id, statusCode=403))
+                response = dict(url=url, status=403, connectionReused=False, protocol='h2',
+                                remoteIPAddress='192.0.2.1', fromDiskCache=boundary == 'explicit_disk_cache')
+                emit('Network.responseReceived', dict(requestId=network_id, type='Document',
+                     frameId=frame, loaderId=network_id, response=response, hasExtraInfo=True))
+                raise NavigationTimeout('fixture private browser message')
+            failed = dict(requestId=network_id, type='Document', canceled=False,
+                          errorText='net::ERR_NAME_NOT_RESOLVED')
+            if redirect:
+                target = dict(url=url + '/neighbor', method='GET')
+                emit('Network.requestWillBeSent', dict(doc, request=target, redirectResponse={'status':302}))
+                asyncio.run(paused(dict(requestId='fixture-redirect', networkId=network_id, frameId=frame,
+                    resourceType='Document', redirectedRequestId='fixture-fetch', request=target)))
+                failed.update(errorText='net::ERR_BLOCKED_BY_CLIENT', blockedReason='inspector')
+            if boundary == 'bare_aborted':
+                failed.update(errorText='net::ERR_ABORTED', canceled=True)
+            if boundary == 'wrong_frame':
+                failed['frameId'] = 'another-frame'
+            if boundary in {'ambiguous_event', 'competing_timeout'}:
+                emit('Network.loadingFailed', dict(failed, requestId='unseen'))
+            if boundary == 'cleanup_only':
+                def close(**_kwargs):
+                    """Generate a late exact-looking CDP event only after the goto has failed."""
+                    emit('Network.loadingFailed', failed)
+                page.close.side_effect = close
+            elif boundary != 'clean_timeout':
+                emit('Network.loadingFailed', failed)
+            if boundary in {'clean_timeout', 'competing_timeout'}:
+                raise NavigationTimeout('fixture private browser message')
+            raise PlaywrightError(f'Page.goto: net::{sdk_code} at fixture private browser message')
+
+        page.goto.side_effect = goto
+
+    def browser_failure(self, boundary, *, explicit=False):
         """Run Browser.page through the real dispatcher with a controlled browser SDK boundary."""
         from playwright.sync_api import Error as PlaywrightError
         from engine.browser import Browser
 
-        seeds, source, control, observer, payload = self.prepare()
+        seeds, source, control, observer, payload = self.prepare(pending=explicit)
         context = MagicMock()
         page = context.new_page.return_value
         page.context = context
@@ -593,6 +659,13 @@ class SelectedCardPhotoTests(TestCase):
             context.route.side_effect = failure
         elif boundary == 'goto':
             page.goto.side_effect = failure
+        elif boundary == 'timeout':
+            from playwright.sync_api import TimeoutError as NavigationTimeout
+            page.goto.side_effect = NavigationTimeout('fixture private browser message')
+        elif boundary in {'network', 'wrong_frame', 'mismatched_sdk', 'ambiguous_event', 'cleanup_only',
+                          'bare_aborted', 'redirect_guard', 'redirect_unacknowledged',
+                          'clean_timeout', 'competing_timeout', 'explicit_http', 'explicit_disk_cache'}:
+            self.point_cdp_failure(page, context.new_cdp_session.return_value, cdp, source.url, boundary)
         else:
             response = page.goto.return_value
             response.url = source.url
@@ -613,17 +686,29 @@ class SelectedCardPhotoTests(TestCase):
         self.browser.side_effect = Browser
         self.render.side_effect = render
         stack.enter_context(patch.object(Browser, '_context_for_url', return_value=context))
-        stack.enter_context(patch('engine.browser.ArrivalTrace'))
+        context.new_cdp_session.return_value.send.return_value = cdp.send.return_value
         stack.enter_context(patch('engine.bounded_cdp.page_cdp', return_value=cdp))
-        job = self.enqueue(payload)
+        if explicit:
+            parent = self.last_journal_operation(seeds, 'b' * 32)
+            approved = self.enqueue_explicit(self.explicit_request(payload))
+            job = approved['job_id']
+        else:
+            job = self.enqueue(payload)
         self.execute(seeds, control, observer, job)
+        if explicit:
+            self.assertEqual(self.last_journal_operation(seeds, 'b' * 32), parent)
         public, files = self.exports(control, job)
         row, = public['rows']
         receipt = row['selected_card_photo']
         self.assertEqual(receipt, observer.receipts[-1])
         self.assertEqual(receipt['reason_code'], 'selected_card_transport_failed')
         self.assertIsNotNone(receipt['operation_id'])
+        if explicit:
+            self.assertEqual(receipt['operation_id'], approved['operation_id'])
+            self.assertEqual(receipt['explicit_authority']['grant_id'], approved['grant_id'])
+            self.assert_explicit_workbooks(files, approved)
         self.assertEqual(row['offers'], [])
+        self.assertFalse(any(name.endswith('.png') for name in files))
         self.assertEqual(page.goto.call_count, int(boundary != 'guard'))
         self.assertEqual(self.last_journal_operation(seeds, receipt['operation_id'])['state'], 'pending')
         self.assert_export_reason(files, job, receipt)
@@ -658,6 +743,103 @@ class SelectedCardPhotoTests(TestCase):
         check = {'stage':'browser_navigation', 'code':'selected_document_navigation_failed'}
         self.assertEqual(receipt.get('transport_check'), check)
         self.assert_browser_check_in_exports(files, check)
+
+    def test_selected_sdk_timeout_retains_exact_stage_without_send_claim(self):
+        """Freeze only the SDK timeout subtype through the real cold point receipt and reports."""
+        receipt, files, _ = self.browser_failure('timeout')
+        self.assertIsNone(receipt['request_sent'])
+        check = {'stage':'browser_navigation', 'code':'selected_document_navigation_timeout'}
+        self.assertEqual(receipt.get('transport_check'), check)
+        self.assert_browser_check_in_exports(files, check)
+
+    def test_explicit_timeout_keeps_response_and_delivery_unknown_without_cdp(self):
+        """Keep SDK timeout evidence and the child binding without claiming a response or delivery."""
+        receipt, files, _ = self.browser_failure('timeout', explicit=True)
+        self.assertIsNone(receipt['request_sent'])
+        check = dict(stage='browser_navigation', code='selected_document_navigation_timeout',
+                     capture='incomplete', first_response='unknown', status=None,
+                     initial_admission='unknown', causal_guard='unknown')
+        self.assertEqual(receipt.get('transport_check'), check)
+        self.assert_browser_check_in_exports(files, check)
+
+    def test_explicit_bound_http_status_reaches_both_cold_workbooks(self):
+        """One exact first Document and matching stack event preserve the 403 despite timeout."""
+        self.assert_explicit_response_status('explicit_http', 403)
+
+    def test_explicit_cached_http_status_remains_unknown(self):
+        """Disk cache vetoes an otherwise identical Document status and stack witness."""
+        self.assert_explicit_response_status('explicit_disk_cache', None)
+
+    def assert_explicit_response_status(self, boundary: str, status: int | None):
+        """Check the closed cold receipt and workbook rendering without inferring supplier delivery."""
+        receipt, files, _ = self.browser_failure(boundary, explicit=True)
+        self.assertIsNone(receipt['request_sent'])
+        observed = status is not None
+        check = dict(stage='browser_navigation', code='selected_document_navigation_timeout',
+                     capture='bound' if observed else 'incomplete',
+                     first_response='observed' if observed else 'unknown', status=status,
+                     initial_admission='acknowledged', causal_guard='unknown')
+        self.assertEqual(receipt.get('transport_check'), check)
+        with ZipFile(BytesIO(files['supplier-research-package.zip'])) as archive:
+            packed = archive.read('supplier-research-summary.xlsx')
+        for raw in (files['supplier-research-summary.xlsx'], packed):
+            book = load_workbook(BytesIO(raw))
+            try:
+                context = ' '.join(str(cell.value) for row in book['Позиции'] for cell in row if cell.value)
+                self.assertIn('первый ответ: ' + check['first_response'], context)
+                self.assertEqual('HTTP 403' in context, observed)
+            finally:
+                book.close()
+
+    def assert_cold_navigation_code(self, boundary, expected):
+        """Bind the exact subtype to the unchanged pending operation and both ordinary workbooks."""
+        receipt, files, public = self.browser_failure(boundary)
+        self.assertIsNone(receipt['request_sent'])
+        check = {'stage':'browser_navigation', 'code':expected}
+        self.assertEqual(receipt.get('transport_check'), check)
+        self.assert_browser_check_in_exports(files, check)
+        self.assertNotIn('fixture-document', json.dumps(public))
+        self.assertNotIn('browser_transport_traces', json.dumps(public))
+
+    def test_bound_primary_document_failure_is_typed(self):
+        """One exact first Document DNS failure matching the SDK code reaches cold CONTROL."""
+        self.assert_cold_navigation_code('network', 'selected_document_network_name_not_resolved')
+
+    def test_acknowledged_primary_redirect_abort_is_typed(self):
+        """Correlate the owned main redirect's acknowledged abort and matching inspector failure."""
+        self.assert_cold_navigation_code('redirect_guard', 'selected_document_navigation_guard_blocked')
+
+    def test_unacknowledged_redirect_abort_remains_generic(self):
+        """A blocked-looking CDP event cannot prove that the local guard acknowledged its abort."""
+        self.assert_cold_navigation_code('redirect_unacknowledged', 'selected_document_navigation_failed')
+
+    def test_foreign_frame_failure_remains_generic(self):
+        """A Document event from another frame cannot classify the selected primary request."""
+        self.assert_cold_navigation_code('wrong_frame', 'selected_document_navigation_failed')
+
+    def test_mismatched_sdk_and_cdp_codes_remain_generic(self):
+        """Competing browser observations do not support either subtype."""
+        self.assert_cold_navigation_code('mismatched_sdk', 'selected_document_navigation_failed')
+
+    def test_unbound_competing_document_failure_remains_generic(self):
+        """A second unbound Document failure prevents exact point attribution."""
+        self.assert_cold_navigation_code('ambiguous_event', 'selected_document_navigation_failed')
+
+    def test_competing_document_evidence_keeps_sdk_timeout_generic(self):
+        """An unbound failure and a terminal main-document failure contest the SDK timeout."""
+        self.assert_cold_navigation_code('competing_timeout', 'selected_document_navigation_failed')
+
+    def test_pending_document_does_not_contest_sdk_timeout(self):
+        """Benign CDP request evidence can coexist with a directly witnessed SDK timeout."""
+        self.assert_cold_navigation_code('clean_timeout', 'selected_document_navigation_timeout')
+
+    def test_generic_abort_does_not_prove_a_guard_refusal(self):
+        """An ERR_ABORTED exception may occur without a bound guard decision."""
+        self.assert_cold_navigation_code('bare_aborted', 'selected_document_navigation_failed')
+
+    def test_cleanup_document_failure_remains_generic(self):
+        """A late cleanup failure cannot be attached to a completed SDK goto error."""
+        self.assert_cold_navigation_code('cleanup_only', 'selected_document_navigation_failed')
 
     def test_playwright_error_outside_goto_has_no_goto_diagnostic(self):
         """An unrelated Playwright error remains readable as the existing generic receipt."""
@@ -798,17 +980,40 @@ class SelectedCardPhotoTests(TestCase):
 
     def test_stock_missing_saved_article_proves_numeric_article_in_cold_capture(self):
         """One owned fresh primary numeric article can complete an otherwise comparable stock selection."""
-        seeds, source, control, observer, payload = self.prepare(missing_article=True, native_article=True)
+        self.assert_missing_saved_article_capture(explicit=False)
+
+    def test_explicit_missing_saved_article_proves_numeric_article_in_cold_capture(self):
+        """One scoped child with fresh manufacturer proof can become the current observation and qualify for KAC."""
+        self.assert_missing_saved_article_capture(explicit=True)
+
+    def assert_missing_saved_article_capture(self, *, explicit: bool):
+        """Run the stock or explicit path through cold price, coverage, photo and normal KAC."""
+        seeds, source, control, observer, payload = self.prepare(
+            missing_article=True, native_article=True, pending=explicit)
         self.assertEqual(source.manufacturer_code, '')
         before = seeds.store.lookup(seeds.identity)
         self.use_render_fixture(seeds, source)
-        job = self.enqueue(payload)
+        if explicit:
+            parent = self.last_journal_operation(seeds, 'b' * 32)
+            body = self.explicit_request(payload)
+            approved = self.enqueue_explicit(body)
+            job = approved['job_id']
+        else:
+            job = self.enqueue(payload)
         ack = self.execute(seeds, control, observer, job)
         self.assertEqual(ack['state'], 'done')
         public, files = self.exports(control, job)
         row, = public['rows']
         receipt = row['selected_card_photo']
         self.assertEqual(receipt['reason_code'], 'selected_card_observed', receipt)
+        if explicit:
+            self.assertEqual(receipt['operation_id'], approved['operation_id'])
+            self.assertEqual(receipt['explicit_authority']['grant_id'], approved['grant_id'])
+            self.assertEqual(self.last_journal_operation(seeds, 'b' * 32), parent)
+            self.assertEqual(self.last_journal_operation(seeds, approved['operation_id'])['state'], 'resolved')
+            self.assertEqual(self.enqueue_explicit(body), approved)
+            self.assertIsNone(control.claim('fixture-runner', SEAL))
+            self.assert_explicit_workbooks(files, approved, price=145)
         self.render.assert_called_once()
         self.assertEqual(receipt['observation']['amount'], 145)
         self.assertEqual(receipt['observation']['sale_unit'], 'шт')
@@ -942,23 +1147,6 @@ class SelectedCardPhotoTests(TestCase):
     def test_missing_saved_article_requires_native_article_identity(self):
         """The former legacy type mark is insufficient to start a new missing-article capture."""
         self.refusal('missing_legacy_article', 'selected_card_unqualified')
-
-    def test_explicit_new_route_still_refuses_missing_saved_article(self):
-        """An explicit typed parent grant does not authorize the stock missing-article path."""
-        seeds, source, control, observer, payload = self.prepare(
-            missing_article=True, native_article=True, pending=True)
-        issued = self.enqueue_explicit(self.explicit_request(payload))
-        self.execute(seeds, control, observer, issued['job_id'])
-        public, files = self.exports(control, issued['job_id'])
-        receipt = public['rows'][0]['selected_card_photo']
-        self.assertEqual(receipt['reason_code'], 'selected_card_unqualified')
-        self.assertIsNone(receipt['operation_id'])
-        self.assertIs(receipt['request_sent'], False)
-        self.browser.assert_not_called()
-        self.render.assert_not_called()
-        self.assertEqual(self.last_journal_operation(seeds, 'b' * 32)['state'], 'pending')
-        self.assertIsNotNone(seeds.store.current_recorded_product(seeds.identity.key, source.observation_id))
-        self.assert_export_reason(files, issued['job_id'], receipt)
 
     def test_exact_capture_and_png_reach_both_cold_workbooks(self):
         """Capture a changed current price by the native producer and report only that exact card."""

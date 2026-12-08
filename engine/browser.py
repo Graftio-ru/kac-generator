@@ -43,21 +43,28 @@ _SELECTED_DOCUMENT = ContextVar('selected_card_browser_document', default=None)
 class SelectedDocumentRefused(ResearchControlError):
     """Keep a refused point navigation out of supplier failure and fallback logic."""
 
-    def __init__(self, code: str):
-        """Retain the native refusal code for the scoped point receipt."""
+    def __init__(self, code: str, *, navigation: dict | None = None):
+        """Retain the native refusal code and optional safe facts for the scoped point receipt."""
         super().__init__(code)
         self.code = code
+        self.navigation = navigation
 
 
 class SelectedDocument:
     """Bind one exact main document and refuse new documents on other pages."""
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, *, diagnose_goto: bool = False, project_goto: bool = False):
         """Bind the allowlist to one literal URL and one owned browser page."""
         self.url = url
+        self.diagnose_goto = diagnose_goto
+        self.project_goto = project_goto
         self.attached = False
         self.accepted = False
         self.refused = False
+        self._continued_document: tuple[str, str] | None = None
+        self._blocked_redirect: str | None = None
+        self._main_refusals = 0
+        self._guard_evidence_incomplete = False
 
     def restrict_context(self, page):
         """Stop the first navigation of any other page before Chromium sends it."""
@@ -99,6 +106,7 @@ class SelectedDocument:
                 request_id = event.get('requestId')
                 if not isinstance(request_id, str) or not request_id:
                     self.refused = True
+                    self._guard_evidence_incomplete = True
                     return
                 allow = (not self.accepted and not self.refused and event.get('frameId') == frame
                          and event.get('resourceType') == 'Document' and not event.get('redirectedRequestId')
@@ -108,6 +116,15 @@ class SelectedDocument:
                     self.accepted = True
                 elif event.get('frameId') == frame:
                     self.refused = True
+                    self._main_refusals += 1
+                network_id = event.get('networkId')
+                redirect_from = event.get('redirectedRequestId')
+                linked_redirect = (
+                    self.diagnose_goto and event.get('frameId') == frame and event.get('resourceType') == 'Document'
+                    and isinstance(network_id, str) and bool(network_id)
+                    and isinstance(redirect_from, str) and bool(redirect_from) and redirect_from != request_id
+                    and self._continued_document == (redirect_from, network_id)
+                )
                 method = 'Fetch.continueRequest' if allow else 'Fetch.failRequest'
                 fields = {'requestId': request_id}
                 if not allow:
@@ -115,8 +132,13 @@ class SelectedDocument:
                 try:
                     await guarded_task(lambda: channel.session.send(method, fields),
                                        time.monotonic() + 1, controls=False)
+                    if self.diagnose_goto and allow and isinstance(network_id, str) and network_id:
+                        self._continued_document = (request_id, network_id)
+                    elif linked_redirect:
+                        self._blocked_redirect = network_id
                 except Exception:
                     self.refused = True  # Never disable interception to recover a paused request.
+                    self._guard_evidence_incomplete = True
 
             channel.session.on('Fetch.requestPaused', paused)
             channel.send('Fetch.enable', {'patterns': [
@@ -127,6 +149,48 @@ class SelectedDocument:
         except Exception as error:
             raise SelectedDocumentRefused('selected_document_guard_unavailable') from error
 
+    def goto_failure(self, trace: ArrivalTrace, error: Exception, *, timed_out: bool) -> str:
+        """Classify only this goto's matching pre-cleanup SDK and selected document evidence."""
+        generic = 'selected_document_navigation_failed'
+        if self._guard_evidence_incomplete:
+            return generic
+        if timed_out:
+            if not self.refused and trace.point_timeout_uncontested():
+                return 'selected_document_navigation_timeout'
+            return generic
+        guard_id = self._blocked_redirect if self._main_refusals == 1 else None
+        observed = trace.point_document_failure(guard_id)
+        if not isinstance(observed, str):
+            return generic
+        # The passive protocol event is the authority; the SDK code must agree
+        # because a different failure could have interrupted the same call.
+        match = re.match(r'^Page\.goto: net::(ERR_[A-Z0-9_]+)(?:\s|$)', str(error)[:160])
+        if match is None or match[1] != observed:
+            return generic
+        if guard_id is not None and observed == 'ERR_BLOCKED_BY_CLIENT':
+            return 'selected_document_navigation_guard_blocked'
+        if self.refused or not self.accepted:
+            return generic
+        from .search.failure_policy import STRUCTURAL_CARD_FAILURE_CODES
+        if observed in STRUCTURAL_CARD_FAILURE_CODES:
+            return 'selected_document_network_' + observed.removeprefix('ERR_').lower()
+        return generic
+
+    @staticmethod
+    def unknown_goto_evidence() -> dict:
+        """Represent an explicit diagnostic observer failure without inferring the response or send."""
+        return dict(capture='incomplete', first_response='unknown', status=None,
+                    initial_admission='unknown', causal_guard='unknown')
+
+    def goto_evidence(self, trace: ArrivalTrace, code: str) -> dict:
+        """Bind the acknowledged Fetch admission and causal refusal to the passive first document."""
+        continued = self._continued_document
+        return trace.explicit_point_response(
+            continued[1] if continued is not None else None,
+            blocked=code == 'selected_document_navigation_guard_blocked',
+            terminal_network=code.startswith('selected_document_network_'),
+        )
+
     def verify(self, actual: str):
         """Require one admitted document and no refused main navigation through capture."""
         if not self.accepted or self.refused or actual != self.url:
@@ -134,9 +198,10 @@ class SelectedDocument:
 
 
 @contextmanager
-def selected_browser_document(url: str):
+def selected_browser_document(url: str, *, diagnose_goto: bool = False, project_goto: bool = False):
     """Limit only the current point capture; ordinary Browser callers retain existing behavior."""
-    token = _SELECTED_DOCUMENT.set(SelectedDocument(url))
+    token = _SELECTED_DOCUMENT.set(SelectedDocument(url, diagnose_goto=diagnose_goto,
+                                                     project_goto=project_goto))
     try:
         yield
     finally:
@@ -655,7 +720,9 @@ class Browser:
         ready = False
         page_timeout = max(1, int(bounded_timeout(20, minimum=3) * 1000))
         watch_navigation_timeout = supplier_timeout_active()
-        trace = ArrivalTrace(url, started, watch_navigation_timeout=watch_navigation_timeout)
+        trace = ArrivalTrace(url, started, watch_navigation_timeout=watch_navigation_timeout,
+                             point_goto=point is not None and point.diagnose_goto,
+                             point_response=point is not None and point.project_goto)
         trace.point('acquisition_start')
         try:
             with observe_recorded_capture_failure('pre_supplier_adapter', url):
@@ -714,6 +781,8 @@ class Browser:
             recovered_native = None
             document_url = ''
             point_goto_error = None
+            point_goto_code = 'selected_document_navigation_failed'
+            point_goto_facts = None
             try:
                 from .search.session import transport_started
                 bounded_timeout(10, minimum=3)
@@ -733,6 +802,20 @@ class Browser:
                             response = page.goto(url, wait_until="commit", timeout=goto_timeout)
                         except PlaywrightError as error:
                             point_goto_error = error
+                            if point is not None and point.diagnose_goto:
+                                try:
+                                    point_goto_code = point.goto_failure(
+                                        trace, error, timed_out=isinstance(error, NavigationTimeout))
+                                    if point.project_goto:
+                                        point_goto_facts = point.goto_evidence(trace, point_goto_code)
+                                        if (point_goto_code == 'selected_document_navigation_guard_blocked'
+                                                and point_goto_facts['causal_guard'] != 'blocked'):
+                                            point_goto_code = 'selected_document_navigation_failed'
+                                except Exception:
+                                    # Diagnostic projection never replaces the actual navigation error.
+                                    if point.project_goto:
+                                        point_goto_code = 'selected_document_navigation_failed'
+                                        point_goto_facts = point.unknown_goto_evidence()
                             raise
                         diagnostic_outcome = "committed"
                 except PlaywrightError as error:
@@ -753,7 +836,7 @@ class Browser:
                 trace.attempt_error(error)
                 if point is not None:
                     if error is point_goto_error:
-                        raise SelectedDocumentRefused('selected_document_navigation_failed') from error
+                        raise SelectedDocumentRefused(point_goto_code, navigation=point_goto_facts) from error
                     raise SelectedDocumentRefused('selected_document_transport_unconfirmed') from error
                 if watch_navigation_timeout and error is failed_goto and isinstance(error, NavigationTimeout):
                     note_navigation_timeout_document(error, trace.navigation_timeout_document(url))
