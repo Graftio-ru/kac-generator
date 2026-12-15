@@ -554,8 +554,9 @@ def _write_catalogue_journal(wb, positions):
 def build_research_report(
     request: ResearchReportRequest, screenshot_links=None, context_links=None, *,
     interruption_reason=None, navigation_timings: list[tuple[int, int, float, int]] | None = None,
+    saved_pending_cards: dict[int, set[tuple[str, str | None]]] | None = None,
 ) -> bytes:
-    """Build native workbooks with bound quote requests, raw-only prices and navigation."""
+    """Build native workbooks, including optional cards bound to a drained CONTROL checkpoint."""
     from ..source_quote import bound_price_on_request_url
     # A retained browser draft cannot bypass a newer server-known refusal.
     # This is review projection, not the final minimum-three admission gate.
@@ -636,7 +637,7 @@ def build_research_report(
     journal=_write_catalogue_journal(wb,request.positions)
     position_row = offer_row = matrix_row = diagnostic_row = 2
 
-    for position in request.positions:
+    for index, position in enumerate(request.positions):
         good_offers = _evidence(position)
         from ..search.selected_proofs import selected_for_report
         selected = {_offer_key(o) for o in selected_for_report(position.offers, position)
@@ -728,6 +729,7 @@ def build_research_report(
 
         no_search = is_graftio_equipment(position)
         pending_cards = _pending_catalogue_cards(position, identity)
+        saved_cards = (saved_pending_cards or {}).get(index, set())
         by_host = {}
         for offer in good_offers:
             if offer.url or no_search:
@@ -743,7 +745,8 @@ def build_research_report(
                 issues_by_host.setdefault(host, []).append(issue)
         checks = {c.get('host'): c for c in position.source_checks}
         hosts = list(dict.fromkeys(configured + list(by_host) + list(issues_by_host)
-                                   + [host for host in checks if host]))
+                                   + [host for host in checks if host]
+                                   + sorted({host for host, _ in saved_cards})))
         if no_search:
             hosts = list(by_host) or ['']
         check_labels = {'pending':'Ожидает проверки','running':'Проверяется','incomplete':'Проверка не завершена',
@@ -751,14 +754,28 @@ def build_research_report(
                         'error':'Ошибка проверки','review':'Требует проверки','found':'Цена найдена'}
         for host in hosts:
             bucket = by_host.get(host, [])
+            site_check = checks.get(host, {})
+            quote_source = bound_price_on_request_url(site_check) if site_check.get('code') == 'price_on_request' else ''
+            site_url = quote_source or next((issue.url for issue in issues_by_host.get(host, []) if issue.url), "")
+            saved_urls = sorted(url for saved_host, url in saved_cards if saved_host == host and url is not None
+                                and all(offer.url != url for offer in bucket))
+            matrix_cards = [(offer, '') for offer in bucket]
+            matrix_cards.extend((None, url) for url in saved_urls)
+            if (host, None) in saved_cards:
+                matrix_cards.append((None, None))
+            if not bucket and site_url and site_url not in saved_urls:
+                matrix_cards.insert(0, (None, ''))
             group = "Поиск не нужен" if no_search else "Единый согласованный" if host in primary else "Найденный ресурс"
-            for offer in bucket or [None]:
+            for offer, saved_url in matrix_cards or [(None, '')]:
                 chosen = offer is not None and _offer_key(offer) in selected
-                check = checks.get(host, {})
-                quote_source = ""
+                # A separately saved exact card can share the host with an unrelated site result.
+                saved_row = saved_url != ''
+                check = {} if saved_row else site_check
                 if offer is not None:
                     status = "Цена найдена" if offer_is_comparable(offer, position) else "Цена требует проверки"
                     coverage_reason = check.get('reason', '')
+                    if (host, offer.url) in saved_cards and check.get('code') == 'catalogue_unchecked':
+                        coverage_reason = ''
                     if _conditional_base_only(offer):
                         status = "Базовая цена требует проверки"
                         if coverage_reason == offer.unit_review_reason:
@@ -772,9 +789,8 @@ def build_research_report(
                             "Проверено: " + datetime.fromtimestamp(offer.refresh_checked_at,timezone.utc).isoformat() if offer.refresh_checked_at else "",
                             coverage_reason,
                             *[i.reason for i in issues_by_host.get(host, []) if i.reason]]))
-                    if host in checks and (checks[host].get('errors') or checks[host].get('card_errors')
-                                           or checks[host].get('deferred_check')
-                                           or checks[host].get('status') in {'incomplete', 'review', 'error'}):
+                    if (check.get('errors') or check.get('card_errors') or check.get('deferred_check')
+                            or check.get('status') in {'incomplete', 'review', 'error'}):
                         reason = '; '.join(filter(None,[reason,coverage_reason]))
                     if not host and not no_search:
                         status = "Некорректная ссылка"
@@ -785,17 +801,19 @@ def build_research_report(
                     shot = screenshot_links.get(offer.screenshot_product, "")
                     if not shot:
                         reason = "; ".join(filter(None, [reason, ("Нет доступного файла скриншота" if packaged else "Скриншот не приложен к этому Excel; скачайте пакет") if offer.screenshot_product else "Скриншот не получен"]))
+                elif saved_row:
+                    status, reason = "Проверка не завершена", ""
+                    shot = ""
                 else:
                     status, reason = _site_status(position, issues_by_host.get(host, []))
                     if host in checks:
                         check = checks[host]
                         status = check_labels.get(check.get('status'), 'Проверка не завершена')
                         reason = check.get('reason','')
-                        quote_source = bound_price_on_request_url(check) if check.get('code') == 'price_on_request' else ''
                         if quote_source:
                             status = 'На карточке цена по запросу'
                     shot = ""
-                attempt = _latest_catalogue_attempt(position, host, offer)
+                attempt = {} if saved_row else _latest_catalogue_attempt(position, host, offer)
                 attempt_text = '; '.join(filter(None, [attempt.get('outcome'), attempt.get('reason')]))
                 if _attempt_kept_source_price(position, offer, check, attempt):
                     attempt_text = 'Исходная цена сохранена для проверки'
@@ -804,11 +822,17 @@ def build_research_report(
                     reason = '; '.join(filter(None, [reason,
                         'Последнее обновление не дало новых данных; показана сохранённая цена' if offer else 'Последнее обновление не дало новых данных',
                         attempt.get('reason') or attempt.get('outcome')]))
-                card_url = offer.url if offer else quote_source or next(
-                    (issue.url for issue in issues_by_host.get(host, []) if issue.url), "")
+                card_url = offer.url if offer else saved_url if saved_row else site_url
                 if (host, card_url) in pending_cards:
                     reason = '\n'.join(filter(None, [
                         'Исход предыдущей проверки не подтверждён. Автоматический повтор заблокирован',
+                        reason,
+                    ]))
+                if saved_row or (host, card_url) in saved_cards:
+                    reason = '\n'.join(filter(None, [
+                        'На момент сохранения исход проверки этой карточки был неизвестен. '
+                        'Автоматический повтор сохранённой операции не выполняется',
+                        'Адрес карточки не показан в отчёте' if saved_url is None else '',
                         reason,
                     ]))
                 if offer is not None and _matrix_unit_pending(offer):

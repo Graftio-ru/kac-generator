@@ -1302,6 +1302,24 @@ class CatalogueStore:
    payload=dict(outcome='unknown',reason='Native card operation '+value['state'],observation_id=None,source_url=None,card_operation=value)
    db.execute('INSERT INTO attempts(product_id,host,url,attempted_at,payload,revision) VALUES(?,?,?,?,?,?)',(product_id,host,url,stamp,_json(payload),revision))
    return dict(allowed=True,pending=[])
+ def ordinary_card_checkpoint_product(self,identity,admission,*,owner,host,url,operation_id):
+  """Resolve the original row and verify its exact reservation in one live read snapshot."""
+  url=_url(url)
+  with self._connection() as db:
+   candidates=self._identity_candidates(db,identity)
+   if len(candidates)!=1 or not self._current_acquisition(db,admission,owner=owner):
+    raise CatalogueConflict('Ordinary card checkpoint has no current catalogue owner')
+   product_id=candidates[0]['id']
+   if product_id!=admission.product_id:
+    raise CatalogueConflict('Ordinary card checkpoint product differs from row identity')
+   row=db.execute("""SELECT * FROM attempts
+      WHERE product_id=? AND host=? AND url=? AND json_extract(payload,'$.card_operation.operation_id')=?
+      ORDER BY id DESC LIMIT 1""",(product_id,host,url,operation_id)).fetchone()
+   expected=dict(version=1,operation_id=operation_id,state='pending',
+                 evidence=dict(job_id=owner,generation=admission.generation))
+   if row is None or self._stored_attempt(row).get('card_operation')!=expected:
+    raise CatalogueConflict('Ordinary card checkpoint reservation differs')
+   return product_id
  def _card_head_matches(self, db, product_id, host, url, observation_id):
   """Check the exact canonical head using the caller's existing transaction."""
   return db.execute('SELECT 1 FROM heads WHERE product_id=? AND host=? AND url=? AND current_id=?',

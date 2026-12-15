@@ -16,6 +16,7 @@ from .runner_protocol import canonical,digest,manifest,command,ProtocolError,MAX
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REASON, SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
 from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR, SELECTED_CARD_PHOTO
+from .runner_protocol import ORDINARY_CARD_CHECKPOINTS, report_card_url
 from .runner_saved_reports import saved_candidates as _saved_catalogue_candidates, saved_selected_photo_fields
 class RunnerExecutionError(ValueError):pass
 
@@ -26,7 +27,8 @@ RESEARCH_MIN_WORK_SECONDS=30
 
 _CONTROL_FAILURE_STAGES=frozenset({'heartbeat_rpc','snapshot_read','checkpoint_rpc','terminal_ownership','terminal_ack'})
 _CONTROL_ERROR_TYPES=frozenset({'RunnerExecutionError','DispatchError','ProtocolError','StoreError','Invalid','Conflict','CatalogueStoreError','CatalogueConflict','ResearchControlError','ResearchProgressError','SearchBudgetExceeded','MethodControlError','MethodUnavailable','HTTPError','URLError','JSONDecodeError','UnicodeDecodeError','ValueError','TypeError','KeyError','OSError','TimeoutError','ConnectionError','ConnectionResetError','BrokenPipeError','SSLError','SSLCertVerificationError','ReadTimeout','ConnectTimeout','ConnectError','ReadError','WriteError','RemoteProtocolError','PoolTimeout','RuntimeError'})
-_RUNNER_ERROR_CODES=frozenset({'runner_lease_lost','runner_native_unsettled','runner_finalization_budget_insufficient','runner_cancelled','runner_result_unacknowledged','runner_control_not_drained','runner_terminal_ownership_invalid'})
+_RUNNER_ERROR_CODES=frozenset({'runner_lease_lost','runner_native_unsettled','runner_finalization_budget_insufficient','runner_cancelled','runner_result_unacknowledged','runner_control_not_drained','runner_terminal_ownership_invalid',
+                             'runner_card_checkpoint_too_large','runner_card_checkpoint_unacknowledged'})
 
 _BUILD_DIAGNOSTIC_LIMIT = 64
 
@@ -266,7 +268,7 @@ class NativeResearchRunner:
   as bounded local evidence alongside its existing failure classification.
   """
   from .schemas import PositionIn,ResearchReportRequest
-  from .search.session import research_session
+  from .search.session import research_session, SearchBudgetExceeded
   native=self.native;job=claim['job_id'];token=claim['lease_token'];fence=claim['fence'];request=claim['request']
   if claim['source_seal']!=seal or digest(request)!=claim['input_sha256']:raise RunnerExecutionError('runner_claim_changed')
   from .supplier_methods import bind_remote
@@ -302,6 +304,8 @@ class NativeResearchRunner:
   execution_uncertain = False
   archive_transfer = None
   checkpoint_lock = threading.Lock()
+  pending_cards = {}
+  card_checkpoint_failed = threading.Event()
   progress_stop = threading.Event()
   frozen_partial_snapshot = None
   point_store = point_view = None
@@ -363,12 +367,24 @@ class NativeResearchRunner:
     return proof
    renewal_sequence+=1
    return self.client.action(job,'renew',token,fence,sequence=renewal_sequence)
-  def publish(snapshot):
-   """Publish a new ordered checkpoint without granting more execution time."""
+  def with_card_checkpoints(snapshot):
+   """Project the original pending set without allowing older native progress to replace it."""
+   if pending_cards:
+    return dict(snapshot, **{ORDINARY_CARD_CHECKPOINTS:list(pending_cards.values())})
+   if ORDINARY_CARD_CHECKPOINTS in snapshot:
+    snapshot=dict(snapshot)
+    snapshot.pop(ORDINARY_CARD_CHECKPOINTS)
+   return snapshot
+
+  def publish(snapshot, *, card_admission=False):
+   """Publish an ordered checkpoint, enforcing the existing RPC limit at card admission."""
    nonlocal checkpoint_sequence
+   snapshot=with_card_checkpoints(snapshot)
    checkpoint_sequence+=1
-   return self.client.action(job,'checkpoint',token,fence,sequence=checkpoint_sequence,
-                             public_snapshot=snapshot,renew_lease=bounded_card)
+   fields=dict(sequence=checkpoint_sequence,public_snapshot=snapshot,renew_lease=bounded_card)
+   if card_admission and len(canonical(dict(lease_token=token,fence=fence,**fields)))>MAX_JSON:
+    raise RunnerExecutionError('runner_card_checkpoint_too_large')
+   return self.client.action(job,'checkpoint',token,fence,**fields)
   def validate_terminal_proof(proof):
    """Validate the established fence reply and the point command's granted lease fields."""
    keys={'owned','cancel_requested','deadline'}
@@ -389,7 +405,8 @@ class NativeResearchRunner:
     try:proof=renew()
     except Exception as error:control_failure('terminal_ownership',error);raise
    validate_terminal_proof(proof)
-   failed=dict(snapshot,business_complete=False,report_unavailable=True,runner_terminal_ownership_confirmed=True,runner_acquisition_interrupted=lost.is_set())
+   failed=with_card_checkpoints(dict(snapshot,business_complete=False,report_unavailable=True,
+    runner_terminal_ownership_confirmed=True,runner_acquisition_interrupted=lost.is_set()))
    if first_control_failure[0]is not None:
     public_failure = dict(first_control_failure[0])
     public_failure.pop('heartbeat_timing', None)
@@ -426,6 +443,45 @@ class NativeResearchRunner:
    saved=publish(snapshot)
    if type(saved)is not dict or saved.get('persisted')is not True:
     raise RunnerExecutionError('runner_result_unacknowledged')
+
+  def card_checkpoint(operation, index, generation, *, pending):
+   """Fence the registered card before I/O, and retire only native-settled operations."""
+   operation_id=operation['operation_id']
+   with checkpoint_lock:
+    if not pending:
+     pending_cards.pop(operation_id,None)
+     return
+    if native_check():
+     raise SearchBudgetExceeded('Задание остановлено до проверки карточки')
+    stage='snapshot_read'
+    try:
+     if operation_id in pending_cards:
+      raise RunnerExecutionError('runner_card_checkpoint_replayed')
+     url=operation['url']
+     host=operation['host']
+     pending_cards[operation_id]=dict(
+      version=1,job_id=job,fence=fence,position_index=index,position_number=positions[index].number,
+      generation=generation,product_id=operation['product_id'],operation_id=operation_id,host=host,
+      url=report_card_url(url,host),url_sha256=hashlib.sha256(url.encode()).hexdigest())
+     snapshot=native._research_store().public(job)
+     if native_check():
+      raise SearchBudgetExceeded('Задание остановлено до проверки карточки')
+     stage='checkpoint_rpc'
+     saved=publish(snapshot,card_admission=True)
+     if type(saved)is not dict or saved.get('persisted')is not True or type(saved.get('cancel_requested'))is not bool:
+      raise RunnerExecutionError('runner_card_checkpoint_unacknowledged')
+     if saved['cancel_requested']:
+      external_cancel.set()
+      native.RESEARCH_JOBS[job]['cancel_requested']=True
+    except SearchBudgetExceeded:
+     raise
+    except Exception as error:
+     card_checkpoint_failed.set()
+     stop_on_control_loss()
+     control_failure(stage,error)
+     raise
+    if native_check():
+     raise SearchBudgetExceeded('Задание остановлено до проверки карточки')
 
   def point_ack(callback, stage):
    """Require one fresh acknowledged CONTROL fence without retrying an ambiguous response."""
@@ -603,15 +659,19 @@ class NativeResearchRunner:
      from .config import settings
      from .runner_capture_transfer import RunnerCaptureTransfer
      from .search.acquisition_source_archive import archive_control_session
+     from .search.committed_acquisition import ordinary_card_checkpoint_scope
      if settings.s3_capture_source_archive_enabled and settings.s3_capture_source_archive_via_control:
       archive_transfer = RunnerCaptureTransfer(self.client, job, token, fence)
-     with archive_control_session(archive_transfer):
+     with archive_control_session(archive_transfer), ordinary_card_checkpoint_scope(
+         card_checkpoint if acquisition_mode == 'missing_data' else None):
       native._run_research_job(job)  # Actual current native calculation entry.
    finalization_phase='freeze_snapshot'
    try:snapshot=native._research_store().public(job)
    except Exception as error:control_failure('snapshot_read',error);raise
    if type(snapshot)is not dict or snapshot.get('job_id')!=job or snapshot.get('status')not in {'done','error','cancelled'}:raise RunnerExecutionError('runner_native_unsettled')
    native_snapshot_persisted = True
+   if card_checkpoint_failed.is_set():
+    raise RunnerExecutionError('runner_card_checkpoint_unacknowledged')
    if known_cards and snapshot['status'] == 'done':
     # Joining the heartbeat precedes one fresh same-fence terminal proof. Local
     # cancellation is checked on both sides of that RPC; unknown ACK is not retried.
@@ -690,6 +750,7 @@ class NativeResearchRunner:
     with checkpoint_lock:
      if ownership_lost():
       raise RunnerExecutionError('runner_lease_lost')
+     snapshot = with_card_checkpoints(snapshot)
      try:
       saved = publish(snapshot)
      except Exception as error:

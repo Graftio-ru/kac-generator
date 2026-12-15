@@ -7,6 +7,7 @@ Published values are immutable runner snapshots, never freshly checked prices.
 """
 import hashlib,json,re
 from pathlib import PurePosixPath
+from types import SimpleNamespace
 from typing import TypedDict, cast
 from urllib.parse import urlsplit
 CATALOGUE_ADMISSION_REPORT='catalogue_admission_snapshot_changed'
@@ -19,7 +20,92 @@ MAX_JSON=16*1024*1024
 MAX_ARTIFACT=64*1024*1024
 MAX_TOTAL=256*1024*1024
 MAX_MEMBERS=128
+ORDINARY_CARD_CHECKPOINTS = 'ordinary_card_checkpoints'
 class ProtocolError(ValueError):pass
+
+
+def report_card_url(url: str, host: str) -> str | None:
+ """Disclose an exact public card URL only when it carries no credentials or query."""
+ if type(url) is not str or len(url)>2048 or re.search(r'[\\\x00-\x20\x7f?#]',url):
+  return None
+ try:
+  parts=urlsplit(url)
+  name=(parts.hostname or '').removeprefix('www.')
+  if (parts.scheme not in {'http','https'} or parts.username is not None or parts.password is not None
+      or parts.port not in (None,80 if parts.scheme=='http' else 443)
+      or not (name==host or name.endswith('.'+host))):
+   return None
+ except ValueError:
+  return None
+ return url
+
+
+def _ordinary_market_position(position: dict) -> bool:
+ """Apply the shared own-equipment rule to the sealed row's display and source evidence."""
+ from .equipment_output_policy import is_graftio_equipment
+
+ name=position.get('name')
+ type_mark=position.get('type_mark','')
+ if position.get('is_unique',False) is not False or type(name) is not str or type(type_mark) is not str:
+  return False
+ return not is_graftio_equipment(SimpleNamespace(
+  number=position['number'], name=name, type_mark=type_mark, source_evidence=position.get('source_evidence')))
+
+
+def ordinary_card_checkpoints(snapshot: dict, envelope: dict, fence: int, *, previous: dict | None = None) -> list[dict]:
+ """Validate same-fence reservations and keep any retained operation's selector immutable."""
+ if ORDINARY_CARD_CHECKPOINTS not in snapshot:
+  return []
+ records=snapshot[ORDINARY_CARD_CHECKPOINTS]
+ if (envelope['kind']!='research' or envelope['payload'].get('acquisition_mode')!='missing_data'
+     or type(records) is not list):
+  raise ProtocolError('runner_card_checkpoint_invalid')
+ positions=envelope['payload'].get('positions')
+ rows=snapshot.get('rows')
+ hosts=snapshot.get('configured_hosts')
+ if (type(positions) is not list or type(rows) is not list or type(hosts) is not list
+     or type(fence) is not int or fence<=0):
+  raise ProtocolError('runner_card_checkpoint_invalid')
+ seen_operations=set()
+ seen_selectors=set()
+ checked_rows=set()
+ prior={item['operation_id']:item for item in ordinary_card_checkpoints(previous,envelope,fence)} if previous else {}
+ for record in records:
+  if type(record) is not dict or set(record)!={
+      'version','job_id','fence','position_index','position_number','generation',
+      'product_id','operation_id','host','url','url_sha256'}:
+   raise ProtocolError('runner_card_checkpoint_invalid')
+  index=record['position_index']
+  host=record['host']
+  if (type(record['version']) is not int or record['version']!=1
+      or record['job_id']!=snapshot.get('job_id') or type(record['fence']) is not int or record['fence']!=fence
+      or type(index) is not int or not 0<=index<len(positions) or type(positions[index]) is not dict
+      or type(positions[index].get('number')) is not int
+      or type(record['position_number']) is not int or record['position_number']!=positions[index].get('number')
+      or type(record['generation']) is not int or record['generation']<=0
+      or type(host) is not str or host not in hosts or not re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,252}',host)
+      or any(type(record[key]) is not str or not re.fullmatch(r'[a-f0-9]{'+str(size)+r'}',record[key])
+             for key,size in (('product_id',64),('operation_id',32),('url_sha256',64)))):
+   raise ProtocolError('runner_card_checkpoint_invalid')
+  url=record['url']
+  row=rows[index] if index<len(rows) else None
+  selector=(record['product_id'],host,record['url_sha256'])
+  if (record['operation_id'] in seen_operations or selector in seen_selectors
+      or (record['operation_id'] in prior and prior[record['operation_id']]!=record)
+      or type(row) is not dict or type(row.get('index')) is not int or row['index']!=index
+      or type(row.get('number')) is not int or row['number']!=record['position_number']
+      or row.get('catalogue_product_id')!=record['product_id']
+      or (url is not None and (type(url) is not str or report_card_url(url,host)!=url
+          or hashlib.sha256(url.encode()).hexdigest()!=record['url_sha256']))):
+   raise ProtocolError('runner_card_checkpoint_invalid')
+  if index not in checked_rows:
+   if not _ordinary_market_position(positions[index]):
+    raise ProtocolError('runner_card_checkpoint_invalid')
+   checked_rows.add(index)
+  seen_operations.add(record['operation_id'])
+  seen_selectors.add(selector)
+ return records
+
 
 def model_stop_report_reason(snapshot: dict) -> str | None:
  """Recognize an uncancelled global model stop from its saved typed diagnostic."""

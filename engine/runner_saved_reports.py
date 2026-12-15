@@ -9,7 +9,7 @@ from copy import deepcopy
 import math
 import re
 
-from .runner_protocol import MAX_JSON, SELECTED_CARD_PHOTO, bounded, canonical, command
+from .runner_protocol import MAX_JSON, SELECTED_CARD_PHOTO, bounded, canonical, command, ordinary_card_checkpoints
 
 LEASE_LOSS_REASON = (
     'Проверка прервана: выполнение задания на рабочем узле не подтверждено. '
@@ -156,8 +156,16 @@ def saved_selected_photo_fields(row, job_id):
     return dict(catalogue_product_id=product, catalogue_revision=revision, catalogue_refresh_attempts=kept)
 
 
+def _saved_ordinary_cards(request: dict, snapshot: dict, fence: int) -> dict[int, set[tuple[str, str | None]]]:
+    """Project only validated, exact card reservations for saved-only report builders."""
+    pending: dict[int, set[tuple[str, str | None]]] = {}
+    for item in ordinary_card_checkpoints(snapshot, request, fence):
+        pending.setdefault(item['position_index'], set()).add((item['host'], item['url']))
+    return pending
+
+
 def build_lease_loss_reports(
-    request: dict[str, object], snapshot: dict[str, object],
+    request: dict[str, object], snapshot: dict[str, object], *, fence: int | None = None,
 ) -> list[tuple[str, str, bytes]]:
     """Build native XLSX/ZIP for a lost-lease snapshot, preserving original row order.
 
@@ -191,6 +199,7 @@ def build_lease_loss_reports(
              'saved_report_quantity_invalid')
     positions = [PositionIn.model_validate(position) for position in originals]
     _require(type(snapshot) is dict, 'saved_report_snapshot_invalid')
+    pending_cards = _saved_ordinary_cards(envelope, snapshot, fence) if fence is not None else {}
     stored_rows = snapshot.get('rows', [])
     _require(type(stored_rows) is list and len(stored_rows) <= len(positions),
              'saved_report_rows_invalid')
@@ -231,7 +240,7 @@ def build_lease_loss_reports(
     if navigation_timings:
         options['navigation_timings'] = navigation_timings
     with saved_catalogue_report_scope():
-        workbook = build_research_report(report, **options)
+        workbook = build_research_report(report, saved_pending_cards=pending_cards, **options)
         # All saved-candidate image locators were cleared above, so the package
         # can safely reuse this exact workbook without any attachment lookup.
         package = build_research_package(report, standalone_workbook=workbook, **options)

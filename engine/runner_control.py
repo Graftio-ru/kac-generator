@@ -11,6 +11,7 @@ from .runner_protocol import bounded,canonical,digest,identifier,manifest,public
 from .runner_protocol import MODEL_STOP_REPORT, catalogue_admission_stop_valid, model_stop_report_reason
 from .runner_protocol import SUPPLIER_HOLD_REPORT, supplier_hold_report_valid
 from .runner_protocol import CATALOGUE_PRICE_REFRESH, CATALOGUE_REFRESH_ACTOR, PriceRefreshTarget, has_refresh_progress, SELECTED_CARD_PHOTO
+from .runner_protocol import ORDINARY_CARD_CHECKPOINTS, ordinary_card_checkpoints
 class DispatchError(ValueError):pass
 
 SCHEDULED_REFRESH_PREFIX = 'scheduled-price-refresh-'
@@ -332,10 +333,15 @@ class RunnerControl:
   if has_refresh_progress(snapshot):raise DispatchError('runner_refresh_progress_terminal_only')
   if type(snapshot) is dict and ('network_diagnostic' in snapshot or type(snapshot.get('canary')) is dict and 'network_diagnostic' in snapshot['canary']):
    raise DispatchError('runner_network_diagnostic_terminal_only')
-  raw=canonical(public_snapshot(snapshot,job)).decode()
+  trusted=public_snapshot(snapshot,job)
+  raw=canonical(trusted).decode()
   with self.tx()as db:
    row=self._owned(db,job,token,fence,compact=True)
    if row['state']!='started'or type(sequence)is not int or sequence<=row['sequence']:raise DispatchError('runner_sequence_invalid')
+   if ORDINARY_CARD_CHECKPOINTS in trusted:
+    request=db.execute('SELECT input,snapshot FROM dispatch WHERE id=?',(job,)).fetchone()
+    ordinary_card_checkpoints(trusted,command(json.loads(request['input'])),fence,
+                              previous=json.loads(request['snapshot']) if request['snapshot'] else None)
    if renew_lease or snapshot.get('command') == SELECTED_CARD_PHOTO:
     request=db.execute('SELECT input,snapshot FROM dispatch WHERE id=?',(job,)).fetchone()
     if snapshot.get('command') == SELECTED_CARD_PHOTO or json.loads(request['input']).get('kind')==SELECTED_CARD_PHOTO:
@@ -574,6 +580,9 @@ class RunnerControl:
      snap.update(outputs=[],output_names={},log=[])
     if snap.get('error_code')=='runner_price_refresh_work_budget':
      snap.pop('error_code')
+   if ORDINARY_CARD_CHECKPOINTS in snap:
+    ordinary_card_checkpoints(snap,command(json.loads(row['input'])),fence,
+                              previous=json.loads(row['snapshot']) if row['snapshot'] else None)
    if outcome in {'done','error','cancelled'}:
     snap['native_snapshot_status']=snap.get('status');snap['status']=outcome
    db.execute('UPDATE dispatch SET state=?,snapshot=?,manifest=?,outcome=? WHERE id=?',(outcome,canonical(snap).decode(),canonical(entries).decode(),outcome,job))

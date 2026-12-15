@@ -2032,6 +2032,7 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
     from .search.session import research_session,bounded_timeout,research_deadline,SearchBudgetExceeded,SupplierDeferred,ResearchProgressError
     from .search.source_registry import host_for
     from .search.catalogue_projection import project_product,catalogue_scope
+    from .search.committed_acquisition import ordinary_card_checkpoint
     from .research_publication import SUPPLIER_CARD_TRANSPORTS
     from .search.session import observe_transport_started, supplier_transport
     def discovery_hosts(task,selected):
@@ -2046,6 +2047,7 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
 
             start_evidence = None
             transport_seen = False
+            card_checkpoint = ordinary_card_checkpoint()
 
             def on_transport(source, url):
                 """Consider only this card's first matched native transport callback."""
@@ -2057,8 +2059,8 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
             check()
             with _catalogue_operation_metrics(job_id,indices[0],check) as metrics:
                 if kind in ('discovery','own_discovery','proof'):return function(None)
-                from .search.catalogue import definitely_presend
-                reserved = False
+                from .search.catalogue import _url, definitely_presend
+                transport_admitted = False
                 supplier_scope = supplier_transport(card_operation['url']) if card_operation is not None else nullcontext()
                 observer = observe_transport_started(on_transport) if attribution is not None and card_operation is not None else nullcontext()
                 try:
@@ -2072,17 +2074,31 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                                 evidence=dict(job_id=job_id, generation=admission.generation))
                             if not admitted['allowed']:
                                 raise RetainedCardUncertain()
-                            reserved = True
+                            if card_checkpoint is not None:
+                                # Bind the same canonical selector stored by card_operation(), including its query digest.
+                                journal_key = dict(card_operation, url=_url(card_operation['url']))
+                                bound_product = store.ordinary_card_checkpoint_product(
+                                    identity, admission, owner=job_id, host=journal_key['host'],
+                                    url=journal_key['url'], operation_id=journal_key['operation_id'])
+                                # The first card may precede derived row progress. Commit only its
+                                # native identity, leaving saved prices and other row fields intact.
+                                _research_publisher(job_id).publish(
+                                    indices[0], row_patch={'catalogue_product_id': bound_product}, force=True)
+                                card_checkpoint(journal_key, indices[0], admission.generation, pending=True)
+                                check()
+                            transport_admitted = True
                         with owned_trace_scope(diagnostic_binding), _browser_factory() as owned_browser, observer, (commit_receipts.capture(store,admission,card_operation) if commit_receipts is not None else nullcontext()):
                             result = function(owned_browser)
                 except BaseException:
-                    if reserved and definitely_presend(metrics.events):
+                    if transport_admitted and definitely_presend(metrics.events):
                         check()
                         # A pre-send model failure may follow a completed supplier capture.
                         retained = store.pending_acquisition_input(
                             admission, owner=job_id, host=card_operation['host'], url=card_operation['url'])
                         if retained is None:
                             store.card_operation(**card_operation,acquisition=admission,resolve=True,evidence=dict(basis='proven_presend',events=[v for v in metrics.events if v.get('stage')=='provider_transport']))
+                            if card_checkpoint is not None:
+                                card_checkpoint(card_operation, indices[0], admission.generation, pending=False)
                     raise
                 finally:
                     # Attribution must not take a slot from the operation's ordinary telemetry.
@@ -2090,6 +2106,8 @@ def _catalogue_product_steps(job_id, store, identity, indices, admission, guard,
                         metrics.add(start_evidence)
                 if card_operation is not None and store.resolve_observation(product_id,card_operation['operation_id']) is not None:
                     check();store.card_operation(**card_operation,acquisition=admission,resolve=True,evidence=dict(basis='observation'))
+                    if card_checkpoint is not None:
+                        card_checkpoint(card_operation, indices[0], admission.generation, pending=False)
                 return result
         if urgent_progress:publish()  # Durable errors precede the next external operation.
         return Operation(kind,tuple(hosts),run,before=lambda:not park_slice())

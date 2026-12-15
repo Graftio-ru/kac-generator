@@ -1,4 +1,4 @@
-"""Ephemeral same-job commit acknowledgements for pre-freeze model-stop publication.
+"""Native acquisition scopes for CONTROL progress and model-stop receipt transfer.
 
 This is not recovery authority. A lost process or ambiguous acknowledgement has
 no receipt. Only the active reserved card scope can observe a new native append;
@@ -14,7 +14,7 @@ import copy
 import hashlib
 import json
 import logging
-from typing import Callable, Iterator, TYPE_CHECKING, TypedDict
+from typing import Callable, Iterator, Protocol, TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from ..llm import LLMRequestGuard
@@ -29,8 +29,31 @@ class CardOperation(TypedDict):
     host: str
     url: str
 
+class CardCheckpoint(Protocol):
+    """A runner-owned callback that publishes or clears an exact native reservation."""
+
+    def __call__(self, operation: CardOperation, index: int, generation: int, *, pending: bool) -> None:
+        """Publish the admission before I/O, or retire it after native settlement."""
+
+
 _ACTIVE: ContextVar[tuple | None] = ContextVar('owned_observation_commit', default=None)
+_CARD_CHECKPOINT: ContextVar[CardCheckpoint | None] = ContextVar('owned_card_checkpoint', default=None)
 _MAX_RECEIPTS = 4096
+
+
+@contextmanager
+def ordinary_card_checkpoint_scope(callback: CardCheckpoint | None) -> Iterator[None]:
+    """Share the missing-data executor's fenced progress callback with native workers."""
+    token = _CARD_CHECKPOINT.set(callback)
+    try:
+        yield
+    finally:
+        _CARD_CHECKPOINT.reset(token)
+
+
+def ordinary_card_checkpoint() -> CardCheckpoint | None:
+    """Return the current executor callback without extending authority to other entry points."""
+    return _CARD_CHECKPOINT.get()
 
 
 def material(value: dict) -> str:

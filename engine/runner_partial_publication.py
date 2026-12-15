@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 
-from .runner_protocol import CATALOGUE_REFRESH_ACTOR, canonical, command, digest, identifier, manifest
+from .runner_protocol import CATALOGUE_REFRESH_ACTOR, ORDINARY_CARD_CHECKPOINTS, canonical, command, digest, identifier, manifest
 
 _REPORT_NAMES = {
     "supplier-research-summary.xlsx": "supplier-research-partial-summary.xlsx",
@@ -182,7 +182,8 @@ def recover_drained_report(control):
 
         try:
             request, snapshot = _eligible_snapshot(checkpoint)
-            entries, blobs = _report_blobs(build_lease_loss_reports(request, snapshot))
+            report_authority = {'fence': checkpoint.fence} if ORDINARY_CARD_CHECKPOINTS in snapshot else {}
+            entries, blobs = _report_blobs(build_lease_loss_reports(request, snapshot, **report_authority))
         except (ValueError, TypeError, KeyError, OverflowError):
             _publish(control, checkpoint, [], [])
             return
