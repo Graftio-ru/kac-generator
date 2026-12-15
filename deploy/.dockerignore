@@ -135,6 +135,7 @@
 !public/web/common.js
 !public/web/index.html
 !public/web/runtime-config.js
+!public/web/static/card-status.js
 !public/web/static/research-status.js
 !public/web/styles.css
 !public/Поставщики.md
@@ -144,3 +145,5 @@
 !public/engine/browser_network_diagnostic.py
 !public/engine/browser_netlog_summary.py
 !public/engine/search/committed_acquisition.py
+
+!public/engine/ordinary_card_reconciliation.py

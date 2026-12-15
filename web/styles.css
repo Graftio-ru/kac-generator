@@ -322,6 +322,10 @@ a, a.link { color:var(--acc); }
 .position-workspace .position-offer-table :is(td[colspan], td:has([data-f="url"])) { grid-column:1 / -1; }
 .position-workspace .position-offer-table input:not([type="checkbox"]) { width:100% !important; min-width:0; }
 .workflow-copy { margin-top:5px; }
+.workflow-card-status { display:grid; gap:12px; list-style:none; padding:0; }
+.workflow-card-status > li { display:grid; justify-items:start; gap:0; }
+.workflow-card-status [role="status"] { margin:0; }
+.workflow-card-status > li > button { margin:6px 0; }
 .workflow-artifacts { display:grid; gap:8px; margin-top:8px; }
 .workflow-artifacts:empty { margin:0; }
 .workflow-artifact {

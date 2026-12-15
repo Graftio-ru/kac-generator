@@ -4073,6 +4073,52 @@ def create_known_cards(req: OrdinaryKnownCardsRequest, request: Request) -> dict
         raise HTTPException(409, str(error)) from None
 
 
+def _ordinary_pending_action(origin_job_id: str, operation_id: str | None = None, *, enqueue: bool = False):
+    """Authorize the original human before reading or queuing exact historical evidence."""
+    from .server_auth import approval_actor
+    import sqlite3
+    from .ordinary_card_reconciliation import cards
+    from .runner_control import DispatchError
+    from .runner_protocol import ProtocolError
+    if not _remote_control():
+        raise HTTPException(409, 'remote_execution_required')
+    try:
+        store = _runner_store() if enqueue else OUTPUT_DIR/'runner_control'/'dispatch.sqlite3'
+        return cards(store, origin_job_id, approval_actor(), operation_id, enqueue=enqueue)
+    except DispatchError as error:
+        code = str(error)
+        raise HTTPException(404 if code == 'ordinary_card_not_found' else 409, code) from None
+    except ProtocolError:
+        raise HTTPException(409, 'ordinary_card_binding_invalid') from None
+    except (OSError, ValueError, sqlite3.Error):
+        raise HTTPException(409, 'ordinary_card_evidence_unavailable') from None
+
+
+@app.get('/research/{origin_job_id}/pending-cards')
+def ordinary_pending_cards(origin_job_id: str):
+    """List safe original pending selectors without enqueuing work or waking RUNNER."""
+    return _ordinary_pending_action(origin_job_id)
+
+
+@app.get('/research/{origin_job_id}/pending-cards/{operation_id}/reconcile')
+def ordinary_pending_status(origin_job_id: str, operation_id: str):
+    """Reconcile a lost click acknowledgement by the same server-derived identity."""
+    return _ordinary_pending_action(origin_job_id, operation_id)
+
+
+@app.post('/research/{origin_job_id}/pending-cards/{operation_id}/reconcile')
+async def ordinary_pending_reconcile(origin_job_id: str, operation_id: str, request: Request):
+    """Queue only a read-only journal lookup; caller payload grants no card authority."""
+    raw = bytearray()
+    async for part in request.stream():
+        if len(raw) + len(part) > 32:
+            raise HTTPException(422, 'ordinary_card_body_invalid')
+        raw.extend(part)
+    if len(raw) > 32 or raw.strip() not in (b'', b'{}'):
+        raise HTTPException(422, 'ordinary_card_body_invalid')
+    return _ordinary_pending_action(origin_job_id, operation_id, enqueue=True)
+
+
 @app.post('/research')
 def create_research(req: ResearchCreateRequest, request: Request) -> dict:
     """Explicit active collection requires missing_data; existing reads default unchanged."""

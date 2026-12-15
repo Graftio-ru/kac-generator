@@ -170,6 +170,7 @@ class RunnerControl:
  def _enqueue(self,value,key,actor,*,work_seconds,service):
   """Validate ordinary/manual admission and preserve prior idempotency receipts."""
   value=bounded(value);envelope=command(value)
+  if envelope['kind']=='ordinary_card_reconciliation':raise DispatchError('ordinary_card_sealed_intake_required')
   price_refresh = envelope['kind'] == CATALOGUE_PRICE_REFRESH
   service_actor = actor == CATALOGUE_REFRESH_ACTOR
   if price_refresh != service or service_actor != service:
@@ -338,6 +339,8 @@ class RunnerControl:
   with self.tx()as db:
    row=self._owned(db,job,token,fence,compact=True)
    if row['state']!='started'or type(sequence)is not int or sequence<=row['sequence']:raise DispatchError('runner_sequence_invalid')
+   if db.execute("SELECT json_extract(input,'$.kind') FROM dispatch WHERE id=?",(job,)).fetchone()[0]=='ordinary_card_reconciliation':
+    raise DispatchError('ordinary_card_terminal_only')
    if ORDINARY_CARD_CHECKPOINTS in trusted:
     request=db.execute('SELECT input,snapshot FROM dispatch WHERE id=?',(job,)).fetchone()
     ordinary_card_checkpoints(trusted,command(json.loads(request['input'])),fence,
@@ -554,6 +557,22 @@ class RunnerControl:
       raise DispatchError('runner_selected_card_photo_artifact_invalid')
     if {entry['name']:entry['content_type'] for entry in entries}!=required:
      raise DispatchError('runner_selected_card_manifest_invalid')
+   if json.loads(row['input']).get('kind')=='ordinary_card_reconciliation':
+    from .ordinary_card_reconciliation import validate_result,KIND
+    expected={'job_id','command','status','runner_snapshot','runner_snapshot_current_validation'}
+    expected.add('result' if outcome=='done' else 'error_code')
+    if set(snap)!=expected or snap.get('command')!=KIND or snap.get('status')!=outcome or entries:
+     raise DispatchError('ordinary_card_completion_invalid')
+    if outcome=='done':
+     validate_result(snap.get('result'),json.loads(row['input'])['payload'])
+    elif outcome!='cancelled' or snap.get('error_code')!='ordinary_card_cancelled' or 'result' in snap:
+     raise DispatchError('ordinary_card_completion_invalid')
+    if row['cancel'] and outcome=='done':
+     # A cancellation after the worker heartbeat must not retain its read result.
+     # Normalize under this same ownership/terminal transaction, not in a later view.
+     outcome='cancelled'
+     snap=dict(job_id=job,command=KIND,status='cancelled',error_code='ordinary_card_cancelled',
+               runner_snapshot=True,runner_snapshot_current_validation=False)
    self._check_price_refresh_target(row, snap, outcome)
    if entries and snap.get('network_diagnostic') is not None and json.loads(row['input'])['kind']=='known_cards':
     raise DispatchError('runner_network_diagnostic_binding_invalid')
@@ -684,7 +703,9 @@ class RunnerControl:
 
   A ready ordinary report records that the exact drained execution was recovered
   after STOPPED. Keep its uncertainty and fence in history without blocking
-  independent work. Missing or stale evidence still blocks as before.
+  independent work. The sealed read-only reconciliation command can also stop
+  after lease expiry: it has no external/capture/catalogue writes and remains
+  uncertain without replay. All other missing drain evidence still blocks.
   """
   return db.execute("""
    SELECT COUNT(*),
@@ -692,6 +713,8 @@ class RunnerControl:
    FROM dispatch AS d
    LEFT JOIN runner_drained_work AS proof ON proof.job=d.id AND proof.fence=d.fence
    WHERE d.state IN ('claimed','started','uncertain')
+     AND NOT EXISTS (SELECT 1 WHERE d.state='uncertain' AND d.source_seal=? AND d.lease<=?
+              AND json_extract(d.input,'$.kind')='ordinary_card_reconciliation')
      AND NOT EXISTS (
          SELECT 1 FROM runner_lease_reports AS recovered
          WHERE d.state='uncertain' AND d.outcome='runner_lease_lost'
@@ -704,7 +727,7 @@ class RunnerControl:
            AND recovered.job=d.id AND recovered.fence=d.fence
            AND recovered.sequence=d.sequence AND recovered.status='ready'
      )
-  """, (self.seal,)).fetchone()
+  """, (self.seal,self.clock(),self.seal)).fetchone()
 
  def power_demand(self):
   """Read power demand and shutdown eligibility in the lease-expiry transaction."""

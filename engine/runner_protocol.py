@@ -288,7 +288,7 @@ def command(value: object) -> dict:
   if set(value)!={'positions','acquisition_mode'}:raise ProtocolError('runner_command_invalid')
   return {'version':1,'kind':'research','payload':value}
  supported_kinds = {
-  'parse', 'research', 'known_cards', 'known_cards_new_capture', 'build', SELECTED_CARD_PHOTO,
+  'parse', 'research', 'known_cards', 'known_cards_new_capture', 'build', SELECTED_CARD_PHOTO, 'ordinary_card_reconciliation',
   'candidate_review', 'candidate_confirm', 'candidate_revoke', CATALOGUE_PRICE_REFRESH,
  }
  if (
@@ -315,6 +315,9 @@ def command(value: object) -> dict:
   known_cards_payload(value['payload'])
  if value['kind'] == 'known_cards_new_capture':
   new_capture_payload(value['payload'])
+ if value['kind'] == 'ordinary_card_reconciliation':
+  from .ordinary_card_reconciliation import validate_selection
+  validate_selection(value['payload'])
  if value['kind'] == SELECTED_CARD_PHOTO:
   selected_card_photo_payload(value['payload'],sealed=True)
  if value['kind'].startswith('candidate_'):

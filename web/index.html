@@ -250,6 +250,10 @@
               <button type="button" class="workflow-button" id="researchReportBtn">Скачать сводку ZIP</button>
             </div>
             <p id="researchReportStatus" role="status"></p>
+            <section id="resultCardStatus" aria-labelledby="resultCardStatusTitle" hidden>
+              <h3 id="resultCardStatusTitle">Незавершённые проверки карточек</h3>
+              <ul id="resultCardStatusItems" class="workflow-card-status"></ul>
+            </section>
           </aside>
         </div>
       </div>
@@ -261,6 +265,7 @@
 <script>window.POS = { showSearch: true, showTsn: false, baseBadge: true };</script>
 <script src="runtime-config.js"></script>
 <script src="static/research-status.js"></script>
+<script src="static/card-status.js"></script>
 <script src="common.js"></script>
 <script src="app.js"></script>
 </body>

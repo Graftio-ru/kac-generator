@@ -80,6 +80,7 @@ function attachResearch(jobId, submittedRows = positions) {
   reportTransfer?.abort();
   reportTransfer = null;
   reportTransferError = "";
+  cardStatusView.clear();
   const coverage = $("researchWorkDetails");
   if (coverage) {
     coverage.hidden = true;
@@ -116,7 +117,7 @@ function applyResearchDownload(jobId, job) {
   const phase = interrupted ? "interrupted" : job.status === "done" ? "complete"
     : job.dispatch_state === "queued" ? "queued" : deferred ? "deferred" : "searching";
   researchView = { jobId, state: zip ? "ready" : waiting ? "waiting" : "unavailable",
-    zip, partial: interrupted, phase,
+    zip, partial: interrupted, phase, hasCardChecks: researchView.jobId === jobId && researchView.hasCardChecks,
     detail: [interrupted ? nativeInterruptionReason(job) : "", count,
       phaseReportMessage(zip, waiting, interrupted)].filter(Boolean).join(" ") };
   renderWorkflow();
@@ -169,7 +170,7 @@ function bindResearchReport(button, status) {
 function stageAvailable(stage) {
   if (stage === "start") return true;
   if (stage === "review") return positions.length > 0 || sourceOutcomes.length > 0;
-  return stage === "result" && (buildState !== "idle" || researchView.state === "ready");
+  return stage === "result" && (buildState !== "idle" || researchView.state === "ready" || researchView.hasCardChecks);
 }
 
 /** Present only known search progress; alternate states retain their distinct next action. */
@@ -279,6 +280,14 @@ document.querySelectorAll("[data-stage-target]").forEach((button) => {
   button.addEventListener("click", () => showWorkflowStage(button.dataset.stageTarget));
 });
 
+/** Expose card reconciliation in the still-open result when its protected list arrives. */
+async function loadCardStatusForResult(jobId, epoch) {
+  const available = await cardStatusView.load(jobId);
+  if (!available || researchView.jobId !== jobId || researchEpoch !== epoch || researchView.hasCardChecks) return;
+  researchView.hasCardChecks = true;
+  renderWorkflow();
+}
+
 /** Poll only the active job; allow a bounded wait for its saved recovery downloads. */
 async function pollResearch(jobId, recoveryUntil = 0, epoch = researchEpoch) {
   // Same-ID draft restoration also invalidates a prior in-flight read.
@@ -288,6 +297,7 @@ async function pollResearch(jobId, recoveryUntil = 0, epoch = researchEpoch) {
     const response = await fetch(`${engineUrl()}/research/${jobId}`, { signal: AbortSignal.timeout(20000) });
     if (!current()) return;
     if (response.status === 404) {
+      cardStatusView.clear();
       renderResearchContinuation(jobId, null);
       activeResearchJob = "";
       researchView = { jobId, zip: null, state: "unavailable", phase: "interrupted",
@@ -312,7 +322,10 @@ async function pollResearch(jobId, recoveryUntil = 0, epoch = researchEpoch) {
     if (!current()) return;
     if (job?.job_id !== jobId || !Array.isArray(job.rows)) throw new Error("Ответ относится к другому заданию");
     renderResearchContinuation(jobId, job);
-    if (remoteCommands()) applyResearchDownload(jobId, job);
+    if (remoteCommands()) {
+      applyResearchDownload(jobId, job);
+      if (["done", "error", "cancelled"].includes(job.status)) loadCardStatusForResult(jobId, epoch);
+    }
     let updated = false;
     const currentRows = new Set(positions);
     job.rows.forEach((row, index) => {

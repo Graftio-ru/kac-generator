@@ -26,6 +26,7 @@ class StagePublicContextTests(unittest.TestCase):
         self.files = {
             name: name.encode() for name in REQUIRED_FILES | ROOT_RESOURCES | {
                 'engine/run_spec_research.py', 'web/static/research-status.js',
+                'engine/ordinary_card_reconciliation.py', 'web/static/card-status.js',
                 'deploy/compose.yaml',
             }
         }

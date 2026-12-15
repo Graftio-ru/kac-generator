@@ -284,6 +284,8 @@ class NativeResearchRunner:
    return execute_price_refresh(self, claim, canary=payload.get('canary') is True, target=payload.get('target'),
                                 network_diagnostic=payload.get('network_diagnostic') is True,
                                 scheduled=payload.get('scheduled') is True)
+  if envelope['kind']=='ordinary_card_reconciliation':
+   return self._execute_ordinary_reconciliation(claim, envelope)
   if envelope['kind'].startswith('candidate_'):return self._execute_approval_command(claim,seal,envelope)
   if envelope['kind'] not in {'research', 'known_cards', 'known_cards_new_capture', SELECTED_CARD_PHOTO}:
    return self._execute_document_command(claim, seal, envelope)
@@ -897,6 +899,40 @@ class NativeResearchRunner:
      self.client.action(job, 'work-drained', token, fence)
     except Exception:
      pass
+
+ def _execute_ordinary_reconciliation(self, claim, envelope):
+  """Read one exact native reservation under the normal one-shot fenced queue.
+
+  No native app entry, supplier adapter, CatalogueStore or catalogue writer is
+  invoked. Unknown begin/complete acknowledgements stay uncertain, never replay.
+  """
+  from .ordinary_card_reconciliation import read_catalogue, KIND
+  from .config import BASE_DIR
+  job=claim['job_id'];token=claim['lease_token'];fence=claim['fence']
+  with sqlite3.connect(self.path) as db:
+   try:db.execute("INSERT INTO executions VALUES(?,?,'begin_pending',?,NULL)",(job,claim['input_sha256'],job))
+   except sqlite3.IntegrityError:raise RunnerExecutionError('runner_execution_already_attempted') from None
+  try:
+   self.client.action(job,'begin',token,fence)
+   self._state(job,'started')
+   try:
+    result=read_catalogue(Path(BASE_DIR)/'catalogue.sqlite3',envelope['payload'])
+   except (OSError,sqlite3.Error,ValueError,KeyError,TypeError):
+    selection=envelope['payload']
+    result=dict(origin_job_id=selection['job_id'],operation_id=selection['operation_id'],outcome='evidence_unavailable',observation_id=None)
+   if self.clock()>=claim['deadline']:raise RunnerExecutionError('runner_deadline_exceeded')
+   renewed=self.client.action(job,'heartbeat',token,fence,sequence=1)
+   if type(renewed.get('cancel_requested')) is not bool:raise RunnerExecutionError('runner_result_unacknowledged')
+   outcome='cancelled' if renewed['cancel_requested'] else 'done'
+   snapshot=(dict(job_id=job,command=KIND,status=outcome,error_code='ordinary_card_cancelled')
+             if outcome=='cancelled' else dict(job_id=job,command=KIND,status='done',result=result))
+   ack=self.client.action(job,'complete',token,fence,manifest=[],public_snapshot=snapshot,outcome=outcome)
+   if ack.get('acknowledged') is not True:raise RunnerExecutionError('runner_result_unacknowledged')
+   self._state(job,'acknowledged',ack)
+   return ack
+  except BaseException:
+   self._state(job,'uncertain')
+   raise
 
  def _approval_artifacts(self,job,token,fence,result):
   entries=[];offer=result.get('offer',{})if isinstance(result,dict)else{}
