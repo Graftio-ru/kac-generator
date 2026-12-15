@@ -3861,12 +3861,15 @@ def _start_research_job(positions: list[PositionIn], *, acquisition_slice_second
     return job_id
 
 
-def _run_known_cards_job(job_id: str, targets: list[KnownCardTarget], *, extract: bool) -> None:
+def _run_known_cards_job(
+    job_id: str, targets: list[KnownCardTarget], *, extract: bool, network_diagnostic: bool = False,
+) -> dict | None:
     """Bind native app adapters to one bounded card job, preserving runner control.
 
     The service validates targets and parent authority before opening storage.
     It persists native rows or explicit refusal/UNKNOWN/error states; it never
     searches, retries unknown sends, or grants full business/report readiness.
+    An opted-in transport summary is returned separately from native checkpoints.
     """
     from .known_card_runner import KnownCardDependencies, KnownCardRun
 
@@ -3879,9 +3882,9 @@ def _run_known_cards_job(job_id: str, targets: list[KnownCardTarget], *, extract
         publish_row=_publish_catalogue_row,
         uncertain_completion=_catalogue_uncertain_card_completion,
     )
-    KnownCardRun(
+    return KnownCardRun(
         job_id, _RESEARCH_INPUTS[job_id], RESEARCH_JOBS[job_id], targets,
-        extract=extract, dependencies=dependencies,
+        extract=extract, dependencies=dependencies, network_diagnostic=network_diagnostic,
     ).run()
 
 
@@ -3906,6 +3909,12 @@ class KnownCardsCreateRequest(BaseModel):
     positions: list[PositionIn] = Field(min_length=1, max_length=2)
     targets: list[KnownCardTargetRequest] = Field(min_length=1, max_length=2)
     extract: bool = Field(strict=True)
+
+
+class OrdinaryKnownCardsRequest(KnownCardsCreateRequest):
+    """Opt in to passive diagnostics only for the ordinary known-card command."""
+
+    network_diagnostic: bool = Field(default=False, strict=True)
 
 
 class KnownPendingRequest(BaseModel):
@@ -4031,12 +4040,13 @@ def create_new_known_capture(req: KnownNewCaptureRequest, request: Request) -> d
 
 
 @app.post('/research/cards')
-def create_known_cards(req: KnownCardsCreateRequest, request: Request) -> dict[str, str]:
+def create_known_cards(req: OrdinaryKnownCardsRequest, request: Request) -> dict[str, str]:
     """Queue an authenticated, idempotent known-card command on CONTROL only.
 
     Native business data and browser work stay on RUNNER. A closed-payload
     refusal is HTTP422; unavailable dispatch or a local-only server is HTTP409.
-    The existing middleware supplies the authenticated human actor.
+    The existing middleware supplies the authenticated human actor. Omit an
+    absent diagnostic flag so legacy request identity remains byte-compatible.
     """
     if not _remote_control():
         raise HTTPException(409, 'remote_execution_required')
@@ -4048,7 +4058,10 @@ def create_known_cards(req: KnownCardsCreateRequest, request: Request) -> dict[s
         envelope = command({
             'version': 1,
             'kind': 'known_cards',
-            'payload': req.model_dump(mode='json'),
+            'payload': req.model_dump(
+                mode='json',
+                exclude={'network_diagnostic'} - req.model_fields_set,
+            ),
         })
         job_id = _runner_store().enqueue(
             envelope, request.headers.get('Idempotency-Key'), approval_actor(),

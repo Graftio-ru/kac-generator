@@ -468,7 +468,8 @@ class RunnerControl:
   diagnostic = snapshot.get('network_diagnostic')
   if type(snapshot.get('canary')) is dict and 'network_diagnostic' in snapshot['canary']:
    raise DispatchError('runner_network_diagnostic_invalid')
-  payload = command(json.loads(row['input']))['payload']
+  envelope = command(json.loads(row['input']))
+  payload = envelope['payload']
   if has_refresh_progress(snapshot) and (
       row['actor']!=CATALOGUE_REFRESH_ACTOR or payload.get('scheduled') is not True
       or outcome not in {'done','error','cancelled'} or snapshot.get('status')!=outcome
@@ -482,6 +483,9 @@ class RunnerControl:
     validate_diagnostic(diagnostic)
    except (ValueError, TypeError):
     raise DispatchError('runner_network_diagnostic_invalid') from None
+   if envelope['kind'] == 'known_cards':
+    self._check_known_card_diagnostic(row, snapshot, outcome, payload, diagnostic)
+    return
    prior = json.loads(row['snapshot']) if row['snapshot'] else {}
    nomination = prior.get('canary')
    card = snapshot.get('canary')
@@ -506,6 +510,29 @@ class RunnerControl:
       or (card.get('admitted') is True and any(field not in card for field in target))):
    raise DispatchError('runner_price_refresh_target_receipt_mismatch')
 
+ def _check_known_card_diagnostic(self, row, snapshot, outcome, payload, diagnostic):
+  """Bind the closed ordinary-card summary to the terminal job and sealed target."""
+  from .runner_protocol import known_card_diagnostic_operation
+
+  if (payload.get('network_diagnostic') is not True or diagnostic['job_id'] != row['id']
+      or row['source_seal'] != self.seal or row['cancel']
+      or outcome != 'done' or snapshot.get('status') != 'done'
+      or snapshot.get('known_cards_scope_complete') is not True
+      or snapshot.get('business_complete') is not False
+      or snapshot.get('report_unavailable') is not True):
+   raise DispatchError('runner_network_diagnostic_binding_invalid')
+  target, = payload['targets']
+  rows = snapshot.get('rows')
+  if type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict:
+   raise DispatchError('runner_network_diagnostic_binding_invalid')
+  result = rows[0].get('known_card_result')
+  operation = known_card_diagnostic_operation(row['id'], target['url'])
+  if (type(rows[0].get('index')) is not int or rows[0]['index'] != target['index']
+      or type(result) is not dict or result.get('url') != target['url']
+      or diagnostic['operation_id'] != operation
+      or result.get('observation_id') not in (None, operation)):
+   raise DispatchError('runner_network_diagnostic_binding_invalid')
+
  def complete(self,job,token,fence,entries,snapshot,outcome):
   """Publish under the live fence and bind scoped interrupted reports to their saved proof."""
   entries=manifest(entries);snap=public_snapshot(snapshot,job,entries)
@@ -528,6 +555,8 @@ class RunnerControl:
     if {entry['name']:entry['content_type'] for entry in entries}!=required:
      raise DispatchError('runner_selected_card_manifest_invalid')
    self._check_price_refresh_target(row, snap, outcome)
+   if entries and snap.get('network_diagnostic') is not None and json.loads(row['input'])['kind']=='known_cards':
+    raise DispatchError('runner_network_diagnostic_binding_invalid')
    catalogue_report=bool(entries) and snap.get('finalization_reason')==CATALOGUE_ADMISSION_REPORT
    supplier_report=bool(entries) and snap.get('finalization_reason')==SUPPLIER_HOLD_REPORT
    model_reason=model_stop_report_reason(snap) if entries else None

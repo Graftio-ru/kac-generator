@@ -8,7 +8,7 @@ Published values are immutable runner snapshots, never freshly checked prices.
 import hashlib,json,re
 from pathlib import PurePosixPath
 from types import SimpleNamespace
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 CATALOGUE_ADMISSION_REPORT='catalogue_admission_snapshot_changed'
 SUPPLIER_HOLD_REPORT='supplier_checks_deferred'
@@ -357,6 +357,7 @@ class KnownCardsPayload(TypedDict):
     positions: list[dict]
     targets: list[KnownCardTarget]
     extract: bool
+    network_diagnostic: NotRequired[bool]
 
 
 MAX_KNOWN_CARD_TARGETS = 2
@@ -371,7 +372,8 @@ def known_cards_payload(value: object) -> KnownCardsPayload:
     final cast follows runtime validation of every declared structural field;
     native PositionIn validation remains the executor's separate responsibility.
     """
-    if type(value) is not dict or set(value) != {"positions", "targets", "extract"}:
+    fields = {"positions", "targets", "extract"}
+    if type(value) is not dict or set(value) not in (fields, fields | {"network_diagnostic"}):
         raise ProtocolError("runner_known_cards_invalid")
     positions = value["positions"]
     targets = value["targets"]
@@ -384,6 +386,10 @@ def known_cards_payload(value: object) -> KnownCardsPayload:
         or type(value["extract"]) is not bool
     ):
         raise ProtocolError("runner_known_cards_invalid")
+    if "network_diagnostic" in value and (
+        value["network_diagnostic"] is not True or len(targets) != 1 or value["extract"]
+    ):
+        raise ProtocolError("runner_known_cards_diagnostic_invalid")
     seen_indices: set[int] = set()
     seen_urls: set[str] = set()
     for target in targets:
@@ -419,6 +425,15 @@ def known_cards_payload(value: object) -> KnownCardsPayload:
         seen_indices.add(target["index"])
         seen_urls.add(url)
     return cast(KnownCardsPayload, value)
+
+
+def known_card_diagnostic_operation(job: str, url: str) -> str:
+    """Derive the opted-in native operation ID from a job and its sealed exact target.
+
+    CONTROL can verify the same binding without introducing another request
+    or treating a diagnostic as authority to repeat a card operation.
+    """
+    return digest(["known-card-netlog-v1", identifier(job), url])[:32]
 
 
 def new_capture_payload(value: object) -> dict:

@@ -1,6 +1,6 @@
 """Private, one-navigation NetLog lifecycle; never expose or persist raw trace bytes.
 
-The caller owns one canary Browser instance. Only the closed summary crosses
+The caller owns one diagnostic Browser instance. Only the closed summary crosses
 CONTROL; Chromium's private tmpfs trace is removed after browser shutdown.
 """
 from __future__ import annotations
@@ -19,8 +19,9 @@ from .browser_netlog_summary import MAX_BYTES, classify, receipt, validate
 class NetworkDiagnostic:
     """Observe one native goto without changing its settings or recovery behavior."""
 
-    def __init__(self) -> None:
-        """Initialize an inactive observer; allocation happens only at browser launch."""
+    def __init__(self, *, expected_url: str | None = None) -> None:
+        """Initialize an inactive observer, optionally pinned to one admitted target URL."""
+        self.expected_url = expected_url
         self.directory: Path | None = None
         self.path: Path | None = None
         self.loaded = False
@@ -64,7 +65,10 @@ class NetworkDiagnostic:
         if not compatible:
             # A separate persistent context did not apply this Browser storage-state file.
             self.loaded = False
-        self.incompatible |= not compatible or not self.context_confirmed or self.navigation_count != 1
+        self.incompatible |= (
+            not compatible or not self.context_confirmed or self.navigation_count != 1
+            or (self.expected_url is not None and url != self.expected_url)
+        )
         self.url = url
         self.started = int(time.monotonic() * 1000)
         self.cutoff = self.started + min(timeout_ms, 30000)

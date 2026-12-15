@@ -303,6 +303,7 @@ class NativeResearchRunner:
   native_snapshot_persisted = False
   execution_uncertain = False
   archive_transfer = None
+  known_card_diagnostic = None
   checkpoint_lock = threading.Lock()
   pending_cards = {}
   card_checkpoint_failed = threading.Event()
@@ -654,7 +655,10 @@ class NativeResearchRunner:
            error='Разрешение нового захвата недействительно; повтор автоматически не выполняется')
        native._save_research_job(job)
      else:
-      native._run_known_cards_job(job, request['targets'], extract=request['extract'])
+      known_card_diagnostic = native._run_known_cards_job(
+       job, request['targets'], extract=request['extract'],
+       network_diagnostic=request.get('network_diagnostic') is True,
+      )
     else:
      from .config import settings
      from .runner_capture_transfer import RunnerCaptureTransfer
@@ -693,6 +697,10 @@ class NativeResearchRunner:
      snapshot, business_complete=False, report_unavailable=True,
      known_cards_scope_complete=True,
     )
+    # The observer result is separate from native progress and only this live
+    # fence may publish it after Chromium and the heartbeat have closed.
+    if known_card_diagnostic is not None:
+     snapshot['network_diagnostic'] = known_card_diagnostic
     finalization_phase = 'terminal_ack'
     try:
      ack = self.client.action(

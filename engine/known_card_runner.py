@@ -6,7 +6,7 @@ qualification remain in the existing capture and catalogue components.
 """
 
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from operator import itemgetter
@@ -15,11 +15,13 @@ import time
 import uuid
 from typing import Literal, NotRequired, Protocol, TypedDict
 
+from .browser import Browser
+from .browser_network_diagnostic import NetworkDiagnostic
 from .equipment_output_policy import is_graftio_equipment
 from .llm import LLMRequestGuard, job_request_limits
 from .models import SpecPosition
 from .offer_selection import offer_is_comparable, seller_review_reason
-from .runner_protocol import KnownCardTarget, known_cards_payload
+from .runner_protocol import KnownCardTarget, known_card_diagnostic_operation, known_cards_payload
 from .schemas import PositionIn
 from .search.acquisition_lease import AcquisitionLeaseKeeper
 from .search.agent import capture_card_diagnostics
@@ -87,7 +89,7 @@ class KnownCardDependencies:
 
     store_factory: Callable[[], CatalogueStore]
     cache_dir: Path
-    browser_factory: Callable[[], AbstractContextManager[object]]
+    browser_factory: Callable[[], Browser]
     save_job: Callable[[str], bool]
     build_row: KnownRowBuilder
     publish_row: Callable[[str, int, dict], None]
@@ -98,8 +100,8 @@ class _UnknownSupplier(ValueError):
     """The fixed supplier-method registry has no entry for the submitted URL."""
 
 
-class _NewCaptureBrowserRequired(ValueError):
-    """Explicit retained-input authority currently supports the selected browser route only."""
+class _BrowserRequired(ValueError):
+    """An explicit capture or diagnostic cannot silently select the HTTP adapter."""
 
 
 class KnownCardRun:
@@ -114,6 +116,7 @@ class KnownCardRun:
         *,
         extract: bool,
         dependencies: KnownCardDependencies,
+        network_diagnostic: bool = False,
     ) -> None:
         """Validate the frontier and capture parent authority before opening storage.
 
@@ -121,12 +124,14 @@ class KnownCardRun:
         callback is also used by the lease thread, which has no parent ContextVars.
         Native job/storage records retain their existing runtime validation.
         Only an executor-issued private context enables a distinct capture; its
-        expiry also shortens the existing request deadline and never extends it.
+        expiry also shortens the existing request deadline. Optional diagnostics
+        apply only to the ordinary one-target non-model command.
         """
         known_cards_payload({
             "positions": [position.model_dump(mode="json") for position in positions],
             "targets": targets,
             "extract": extract,
+            **({"network_diagnostic": True} if network_diagnostic else {}),
         })
         deadline = research_deadline()
         parent_cancelled = _CANCELLED.get()
@@ -143,6 +148,10 @@ class KnownCardRun:
         self.store = dependencies.store_factory()
         from .search.known_capture_intent import active_intent
         self.new_capture_intent = active_intent()
+        if network_diagnostic and self.new_capture_intent is not None:
+            raise ValueError("known_card_diagnostic_requires_ordinary_command")
+        self.network_diagnostic = network_diagnostic
+        self.diagnostic: NetworkDiagnostic | None = None
         if self.new_capture_intent is not None:
             remaining = self.new_capture_intent.value["expires_at"] - time.time()
             self.deadline = min(self.deadline, time.monotonic() + max(0, remaining))
@@ -175,12 +184,13 @@ class KnownCardRun:
         completion = self.dependencies.uncertain_completion([], error)
         return completion["evidence"]["error_type"]
 
-    def run(self) -> None:
+    def run(self) -> dict | None:
         """Persist each target outcome and always stop/revoke the owned lease keeper.
 
         Native failures become explicit error/cancelled job states; saved card
         intents remain durable. DONE covers only this frontier, not business
         readiness. Keeper-stop or persistence failure propagates to the executor.
+        Return the closed transport summary separately, after browser shutdown.
         """
         self.job.update(
             status="running", known_cards=True,
@@ -224,6 +234,11 @@ class KnownCardRun:
             if self.keeper is not None:
                 self.keeper.stop(revoke=True, reason="Обработка заданных карточек завершена")
             self.dependencies.save_job(self.job_id)
+
+        if self.job["status"] == "done" and self.diagnostic is not None:
+            operation = known_card_diagnostic_operation(self.job_id, self.targets[0]["url"])
+            return self.diagnostic.result(self.job_id, operation)
+        return None
 
     def allocate(self, position: PositionIn, keeper: AcquisitionLeaseKeeper) -> Acquisition:
         """Acquire the same missing-data rights as native research, or refuse.
@@ -279,13 +294,15 @@ class KnownCardRun:
             if grant is None:
                 raise _UnknownSupplier()
             host = grant["host"]
-            if self.new_capture_intent is not None and grant["method"] != "browser":
-                raise _NewCaptureBrowserRequired()
+            if (self.new_capture_intent is not None or self.network_diagnostic) and grant["method"] != "browser":
+                raise _BrowserRequired()
             keeper.begin(admission)
-            operation = (
-                self.new_capture_intent.operation_id(url)
-                if self.new_capture_intent is not None else uuid.uuid4().hex
-            )
+            if self.network_diagnostic:
+                operation = known_card_diagnostic_operation(self.job_id, url)
+            elif self.new_capture_intent is not None:
+                operation = self.new_capture_intent.operation_id(url)
+            else:
+                operation = uuid.uuid4().hex
             target_scope = (
                 self.new_capture_intent.bind_target(
                     self.store, admission.product_id, host, url, admission,
@@ -304,18 +321,18 @@ class KnownCardRun:
                 else:
                     if self.new_capture_intent is not None:
                         self.new_capture_intent.check()
-                    browser_scope = (
-                        self.dependencies.browser_factory()
-                        if grant["method"] == "browser" else nullcontext(None)
-                    )
-                    with browser_scope as browser, capture_card_diagnostics() as diagnostics:
+                    browser = self.dependencies.browser_factory() if grant["method"] == "browser" else None
+                    if self.network_diagnostic and browser is not None:
+                        self.diagnostic = NetworkDiagnostic(expected_url=url)
+                        browser.network_diagnostic = self.diagnostic
+                    with (browser if browser is not None else nullcontext()) as active_browser, capture_card_diagnostics() as diagnostics:
                         keeper.check(admission)
                         if self.new_capture_intent is not None:
                             self.new_capture_intent.check()
                         observation = capture_and_publish(
                             self.store, identity_for_position(position_input),
                             position,
-                            url, browser=browser, image_store=self.images,
+                            url, browser=active_browser, image_store=self.images,
                             capture=partial(collect_current, extract=self.extract),
                             acquisition=admission, supplier_host=host, observation_id=operation,
                         )
@@ -333,8 +350,9 @@ class KnownCardRun:
                         completion = self.dependencies.uncertain_completion(diagnostics)
                         result["reason_code"] = completion["evidence"]["code"]
                         allocation_error = "card_outcome_unknown"
-        except _NewCaptureBrowserRequired:
-            result.update(status="refused", reason_code="new_capture_requires_browser")
+        except _BrowserRequired:
+            reason = "known_card_diagnostic_requires_browser" if self.network_diagnostic else "new_capture_requires_browser"
+            result.update(status="refused", reason_code=reason)
             allocation_error = result["reason_code"]
         except _UnknownSupplier:
             result.update(status="refused", reason_code="supplier_not_configured")
