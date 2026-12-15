@@ -11,7 +11,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from ..schemas import ResearchReportPositionIn, ResearchReportRequest
+from ..schemas import OfferIn, ResearchReportPositionIn, ResearchReportRequest
 from ..models import PriceOffer, SpecPosition
 from ..region_policy import region_notice, region_admission_label
 from ..coverage import annotate_coverage
@@ -130,9 +130,11 @@ def _evidence(position):
 
 
 def _reportable_offer(offer, position):
-    """Include raw conditional cash only when bound to durable native source evidence."""
+    """Keep raw-only review rows without granting financial or selection authority."""
     if not _conditional_base_only(offer):
-        return math.isfinite(offer.price_with_vat) and offer.price_with_vat>0
+        if math.isfinite(offer.price_with_vat) and offer.price_with_vat > 0:
+            return True
+        return _matrix_unit_pending(offer) and _report_source_quote(offer, position)[0] is not None
     amount=offer.listed_price_with_vat
     if amount is None or not math.isfinite(amount) or amount<=0:
         return False
@@ -289,6 +291,58 @@ def _display_price(offer, position):
                                          else 'Не подтверждена')
     return offer.price_with_vat, ('Не подтверждена' if unit_review_pending(offer)
                                  else offer.normalized_price_unit or position.unit)
+
+
+def _matrix_unit_pending(offer: OfferIn) -> bool:
+    """Identify a website offer that needs a denomination or package review."""
+    return bool(offer.url and not offer.from_letter and (
+        unit_review_pending(offer)
+        or (offer.price_unit.strip().casefold() in {'unknown', 'не указана', 'не подтверждена'}
+            and offer.listed_price_with_vat is not None)
+    ))
+
+
+def _report_source_quote(offer: OfferIn, position: ResearchReportPositionIn) -> tuple[float | None, str]:
+    """Read the exact offer's raw fields without treating them as a converted price."""
+    from ..search.catalogue_projection import catalogue_raw_facts, saved_catalogue_report
+
+    reference = offer.catalogue_ref
+    if not reference:
+        return None, 'Не подтверждена' if offer.price_unit.strip() else 'Не указана'
+    amount, sale_unit = offer.listed_price_with_vat, offer.price_unit.strip()
+    if saved_catalogue_report():
+        if (set(reference) != {'product_id', 'observation_id'}
+                or not isinstance(reference['product_id'], str)
+                or not isinstance(reference['observation_id'], str)
+                or not re.fullmatch('[a-f0-9]{64}', reference['product_id'])
+                or not re.fullmatch('[a-f0-9]{32}', reference['observation_id'])):
+            return None, 'Не подтверждена'
+    else:
+        facts = catalogue_raw_facts(offer, position)
+        if facts is None:
+            return None, 'Не подтверждена'
+        amount, sale_unit = facts['raw_amount'], facts['sale_unit'].strip()
+    if amount is None or not math.isfinite(amount) or amount <= 0:
+        amount = None
+    if _conditional_base_only(offer):
+        sale_unit = 'Не подтверждена'
+    elif not sale_unit or sale_unit.casefold() == 'не указана':
+        sale_unit = 'Не указана'
+    elif sale_unit.casefold() in {'unknown', 'не подтверждена'}:
+        sale_unit = 'Не подтверждена'
+    return amount, sale_unit
+
+
+def _matrix_unit_notice(offer: OfferIn, position: ResearchReportPositionIn) -> str:
+    """Put the source amount, both units and the review warning in one visible cell."""
+    amount, sale_unit = _report_source_quote(offer, position)
+    amount_text = 'Не подтверждена'
+    if amount is not None:
+        amount_text = f'{amount:,.2f}'.replace(',', ' ').replace('.', ',') + ' ₽'
+    return (
+        'Требуется проверка единицы/комплектации\n'
+        f'Цена на сайте: {amount_text} · Ед. сайта: {sale_unit} · Ед. сметы: {position.unit}'
+    )
 
 
 def _latest_catalogue_attempt(position, host, offer):
@@ -690,7 +744,11 @@ def build_research_report(
                     reason = '; '.join(filter(None, [reason,
                         'Последнее обновление не дало новых данных; показана сохранённая цена' if offer else 'Последнее обновление не дало новых данных',
                         attempt.get('reason') or attempt.get('outcome')]))
-                displayed_price, displayed_unit = _display_price(offer, position) if offer else (None, '')
+                if offer is not None and _matrix_unit_pending(offer):
+                    displayed_price, displayed_unit = None, 'Не подтверждена'
+                    reason = '\n'.join(filter(None, [_matrix_unit_notice(offer, position), reason]))
+                else:
+                    displayed_price, displayed_unit = _display_price(offer, position) if offer else (None, '')
                 values = [position.number, position.name, position.type_mark, host, group, status,
                           displayed_price, displayed_unit,
                           "Выбрано предварительно" if chosen else "Нет",
@@ -751,8 +809,9 @@ def build_research_report(
                            or (sheet == diagnostics and cell.column in {2, 3, 4, 5}))
                 cell.alignment = Alignment(vertical="top", wrap_text=wrapped)
             if sheet in {positions, matrix, offers, diagnostics, journal, interruption}:
-                lines = max((math.ceil(len(str(c.value or "")) /
-                             (sheet.column_dimensions[c.column_letter].width * 0.85))
+                lines = max((sum(max(1, math.ceil(len(line) /
+                                 (sheet.column_dimensions[c.column_letter].width * 0.85)))
+                                 for line in str(c.value or "").split('\n'))
                              for c in row if c.alignment.wrap_text), default=1)
                 sheet.row_dimensions[row[0].row].height = min(409, max(30, lines * 15))
 
