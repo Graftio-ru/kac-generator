@@ -433,6 +433,79 @@ def _context_key(offer):
     values=(offer.screenshot_context,offer.url,offer.context_capture_evidence.get('sha256'))
     return values if all(type(v) is str for v in values) else None
 
+def _catalogue_card_operation(event):
+    """Read the exact journal key and state of a native card operation."""
+    operation = event.get('card_operation')
+    if (type(operation) is not dict or operation.get('version') != 1
+            or operation.get('state') not in {'pending', 'resolved'}
+            or not re.fullmatch('[a-f0-9]{32}', str(operation.get('operation_id', '')))):
+        return None, None
+    return (event.get('host'), event.get('url'), operation['operation_id']), operation
+
+
+def _ordered_catalogue_events(position, product):
+    """Use native append order only when the frozen product matches this report row."""
+    from operator import itemgetter
+    from ..search.catalogue_projection import _SCOPED_STORE
+
+    events = position.catalogue_refresh_attempts
+    if (_SCOPED_STORE.get() is None or type(product) is not dict
+            or product.get('product_id') != position.catalogue_product_id
+            or product.get('revision') != position.catalogue_revision
+            or product.get('refresh_attempts') != events):
+        return None
+    ids = [event.get('catalogue_attempt_id') for event in events]
+    if not all(type(value) is int and value > 0 for value in ids) or len(set(ids)) != len(ids):
+        return None
+    return sorted(events, key=itemgetter('catalogue_attempt_id'))
+
+
+def _current_card_operations(events):
+    """Keep the last event per exact operation, including independent pending parents."""
+    latest = {}
+    for event in events:
+        key, operation = _catalogue_card_operation(event)
+        if key is not None:
+            latest[key] = (event['catalogue_attempt_id'], operation)
+    return latest
+
+
+def _card_may_be_in_progress(operation, product, now):
+    """Withhold retrospective wording while the reservation may belong to a live lease."""
+    acquisition = product.get('acquisition')
+    if not acquisition or acquisition['status'] != 'running' or acquisition['lease_until'] <= now:
+        return False
+    evidence = operation.get('evidence')
+    if type(evidence) is not dict:
+        return True
+    owner = evidence.get('job_id') or evidence.get('selected_photo_job_id')
+    generation = evidence.get('generation')
+    # Unattributed reservations cannot be distinguished from work under this live lease.
+    return (type(owner) is not str or not owner or type(generation) is not int or generation <= 0
+            or (owner, generation) == (product.get('acquisition_owner'), acquisition['generation']))
+
+
+def _pending_catalogue_cards(position, identity):
+    """Return exact blocked host and URL pairs from the position's trusted snapshot."""
+    from ..search.catalogue_projection import _SCOPED_SNAPSHOT
+
+    frozen = _SCOPED_SNAPSHOT.get()
+    if not position.catalogue_refresh_attempts or type(frozen) is not dict:
+        return set()
+    if 'products' in frozen:
+        # The snapshot is indexed by the requested identity, including native aliases.
+        product = frozen['products'].get(identity.key)
+    else:
+        product = frozen if frozen.get('product_id') == identity.key else None
+    ordered = _ordered_catalogue_events(position, product)
+    if not ordered:
+        return set()
+    now = datetime.now(timezone.utc).timestamp()
+    return {(host, url) for (host, url, _), (_, operation) in _current_card_operations(ordered).items()
+            if host and url and operation['state'] == 'pending'
+            and not _card_may_be_in_progress(operation, product, now)}
+
+
 def _write_catalogue_journal(wb, positions):
     """Every retained event; current operation state uses native append order.
 
@@ -452,29 +525,15 @@ def _write_catalogue_journal(wb, positions):
     row=2
     for position in positions:
         events=position.catalogue_refresh_attempts
-        ids=[a.get('catalogue_attempt_id') for a in events]
-        from ..search.catalogue_projection import _SCOPED_STORE,_SCOPED_SNAPSHOT
-        frozen=_SCOPED_SNAPSHOT.get()
-        product=(frozen.get('products',{}).get(position.catalogue_product_id)if 'products'in frozen else frozen)if type(frozen)is dict else None
-        bound=(_SCOPED_STORE.get()is not None and type(product)is dict
-               and product.get('product_id')==position.catalogue_product_id
-               and product.get('revision')==position.catalogue_revision
-               and product.get('refresh_attempts')==events)
-        ordered=bound and all(type(v)is int and v>0 for v in ids) and len(set(ids))==len(ids)
-        latest={}
-        def operation(a):
-            value=a.get('card_operation')
-            if (type(value)is not dict or value.get('version')!=1
-                or value.get('state')not in {'pending','resolved'}
-                or not re.fullmatch('[a-f0-9]{32}',str(value.get('operation_id','')))):
-                return None,None
-            return (a.get('host'),a.get('url'),value['operation_id']),value
-        if ordered:
-            for event in sorted(events,key=lambda a:a['catalogue_attempt_id']):
-                key,value=operation(event)
-                if key is not None:latest[key]=(event['catalogue_attempt_id'],value['state'])
-        for event in sorted(events,key=lambda a:a['catalogue_attempt_id']) if ordered else events:
-            key,value=operation(event);current=latest.get(key)
+        from ..search.catalogue_projection import _SCOPED_SNAPSHOT
+        frozen = _SCOPED_SNAPSHOT.get()
+        product = (frozen.get('products', {}).get(position.catalogue_product_id)
+                   if 'products' in frozen else frozen) if type(frozen) is dict else None
+        ordered = _ordered_catalogue_events(position, product)
+        latest = _current_card_operations(ordered or ())
+        for event in ordered if ordered is not None else events:
+            key, value = _catalogue_card_operation(event)
+            current = latest.get(key)
             evidence=value.get('evidence',{}) if value else {}
             basis=evidence.get('basis','') if type(evidence)is dict else ''
             values=[position.number,position.catalogue_product_id,position.catalogue_revision,
@@ -482,7 +541,7 @@ def _write_catalogue_journal(wb, positions):
                 event.get('catalogue_attempt_id',''),event.get('catalogue_attempt_revision',''),
                 _checked_date(event.get('attempted_at')),event.get('outcome',''),event.get('reason',''),
                 value['operation_id']if value else '',value['state']if value else '',
-                current[1]if current else 'Не установлено',
+                current[1]['state']if current else 'Не установлено',
                 'Да'if current and current[0]==event['catalogue_attempt_id']else 'Нет'if current else 'Не установлено',
                 event.get('observation_id')or event.get('source_url',''),basis]
             if any(len(str(v or ''))>32767 for v in values):
@@ -668,6 +727,7 @@ def build_research_report(
             offers.cell(row, 7).number_format = '#,##0.00'
 
         no_search = is_graftio_equipment(position)
+        pending_cards = _pending_catalogue_cards(position, identity)
         by_host = {}
         for offer in good_offers:
             if offer.url or no_search:
@@ -744,6 +804,13 @@ def build_research_report(
                     reason = '; '.join(filter(None, [reason,
                         'Последнее обновление не дало новых данных; показана сохранённая цена' if offer else 'Последнее обновление не дало новых данных',
                         attempt.get('reason') or attempt.get('outcome')]))
+                card_url = offer.url if offer else quote_source or next(
+                    (issue.url for issue in issues_by_host.get(host, []) if issue.url), "")
+                if (host, card_url) in pending_cards:
+                    reason = '\n'.join(filter(None, [
+                        'Исход предыдущей проверки не подтверждён. Автоматический повтор заблокирован',
+                        reason,
+                    ]))
                 if offer is not None and _matrix_unit_pending(offer):
                     displayed_price, displayed_unit = None, 'Не подтверждена'
                     reason = '\n'.join(filter(None, [_matrix_unit_notice(offer, position), reason]))
@@ -752,7 +819,7 @@ def build_research_report(
                 values = [position.number, position.name, position.type_mark, host, group, status,
                           displayed_price, displayed_unit,
                           "Выбрано предварительно" if chosen else "Нет",
-                          offer.url if offer else quote_source or next((i.url for i in issues_by_host.get(host, []) if i.url), ""),
+                          card_url,
                           shot or (("Нет доступного файла скриншота" if packaged else "В пакете со скриншотами") if offer and offer.screenshot_product else ""),
                           "; ".join(filter(None, [reason, _seller_origin_notice(offer)])), position.review_issue if position.needs_review and not position.review_accepted else "",
                           _matrix_check_date(check, position),

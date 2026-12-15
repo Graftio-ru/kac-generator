@@ -14,9 +14,10 @@ from .builders.research_package import build_research_package
 
 class CatalogueJournalTests(unittest.TestCase):
  def setUp(self):
+  """Create an isolated catalogue with one active acquisition for the fixture product."""
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
   self.position=SpecPosition(number=1,name='Изделие',type_mark='ABC123',unit='шт',qty=1)
-  self.identity=identity_for_position(self.position);self.store=CatalogueStore(self.root/'catalogue.sqlite3');self.store.acquire_unknown(self.identity,['shop.test'],owner='fixture')
+  self.identity=identity_for_position(self.position);self.store=CatalogueStore(self.root/'catalogue.sqlite3');self.admission=self.store.acquire_unknown(self.identity,['shop.test'],owner='fixture')
  def request(self):
   product=self.store.lookup(self.identity)
   return ResearchReportRequest(positions=[dict(self.position.model_dump(),catalogue_product_id=self.identity.key,catalogue_revision=product['revision'],catalogue_refresh_attempts=product['refresh_attempts'],source_checks=[dict(host='shop.test',**product['coverage']['shop.test'])])])
@@ -73,3 +74,55 @@ class CatalogueJournalTests(unittest.TestCase):
   with catalogue_scope(self.store,snapshot=self.store.read_snapshot([self.identity])):
    changed=load_workbook(BytesIO(build_research_report(request)))
   self.assertEqual(changed['Журнал источников']['M2'].value,'Не установлено')
+
+ def test_matrix_warning_requires_the_exact_displayed_card_from_native_snapshot(self):
+  """Show the blocked repeat in both exports for the exact URL without an offer."""
+  pending_url = 'https://shop.test/first'
+  other_url = 'https://shop.test/second'
+  notice = 'Исход предыдущей проверки не подтверждён. Автоматический повтор заблокирован'
+  self.store.card_operation(self.identity.key, 'shop.test', pending_url, operation_id=uuid.uuid4().hex,
+                            acquisition=self.admission,
+                            evidence={'job_id': 'fixture', 'generation': self.admission.generation})
+  self.store.record_refresh_attempt(self.identity.key, 'shop.test', other_url,
+                                    attempted_at=time.time(), outcome='unknown', reason='No new facts')
+  position = self.request().positions[0]
+
+  def row_for(number, url):
+   """Keep one native row and set only the diagnostic that supplies the matrix link."""
+   issues = [{'code': 'review', 'url': url}] if url else []
+   return {**position.model_dump(), 'number': number, 'diagnostics': issues}
+
+  def source_rows(content):
+   """Read the exact source's URL and warning cell for each report position."""
+   with BytesIO(content) as buffer:
+    workbook = load_workbook(buffer)
+    try:
+     matrix = workbook['Позиции × сайты']
+     return {row[0]: (row[9], row[11] or '') for row in list(matrix.values)[1:]
+             if row[3] == 'shop.test'}
+    finally:
+     workbook.close()
+
+  active_request = ResearchReportRequest(positions=[row_for(1, pending_url)])
+  with catalogue_scope(self.store, snapshot=self.store.read_snapshot([self.identity])):
+   self.assertNotIn(notice, source_rows(build_research_report(active_request))[1][1])
+  self.assertTrue(self.store.finish_acquisition(self.admission))
+  position = self.request().positions[0]
+  request = ResearchReportRequest(positions=[
+   row_for(1, pending_url),
+   row_for(2, other_url),
+   row_for(3, ''),
+  ])
+  with catalogue_scope(self.store, snapshot=self.store.read_snapshot([self.identity])):
+   standalone = build_research_report(request)
+   package = build_research_package(request)
+  with ZipFile(BytesIO(package)) as archive:
+   packed = archive.read('supplier-research-summary.xlsx')
+  for content in (standalone, packed):
+   rows = source_rows(content)
+   self.assertEqual(rows[1][0], pending_url)
+   self.assertIn(notice, rows[1][1])
+   self.assertEqual(rows[2][0], other_url)
+   self.assertNotIn(notice, rows[2][1])
+   self.assertFalse(rows[3][0])
+   self.assertNotIn(notice, rows[3][1])
