@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -249,6 +250,44 @@ class DrainedReportTests(TestCase):
             builder.assert_not_called()
         self.assertEqual(self.original(), before)
         self.assertIsNone(self.cold_control().claim("runner", self.control.seal))
+
+    def test_ready_drained_research_unblocks_a_new_claim_without_reclaiming_history(self):
+        """Reuse only a ready report and matching same-fence drain after STOPPED."""
+        self.expire()
+        self.drain_and_stop()
+        before = self.original()
+        self.supervisor.tick()
+        self.downloads().close()
+        queued = self.control.enqueue(REQUEST, "another_saved_report_test", "fixture")
+        self.assertEqual(self.control.power_demand()["blockers"], 0)
+
+        # A report tied to a different sequence cannot release the old blocker.
+        with self.control.tx() as database:
+            database.execute("UPDATE runner_lease_reports SET sequence=sequence+1 WHERE job=?", (self.job,))
+        self.assertEqual(self.control.power_demand()["blockers"], 1)
+        self.power("start", "running")
+        self.assertIsNone(self.cold_control().claim("runner", self.control.seal))
+        self.power("stop", "stopped")
+        self.assertEqual(self.supervisor.tick()["state"], "stopped")
+        with self.control.tx() as database:
+            database.execute("UPDATE runner_lease_reports SET sequence=sequence-1 WHERE job=?", (self.job,))
+
+        def start_fixture(request_id, *, deadline):
+            """Provide the supervisor with a confirmed local cloud transition."""
+            self.assertGreater(deadline, 0)
+            with self.control.lifecycle_fence("vm-fixture", "start", request_id) as grant:
+                grant.publish_intent("confirmed-restart-fixture")
+                self.control.reconcile_lifecycle(grant, "running")
+            return SimpleNamespace(pending=False, code="settled", state=SimpleNamespace(value="running"))
+
+        cloud = SimpleNamespace(snapshot=StoppedCloud().snapshot, ensure_started=start_fixture)
+        with patch.object(self.supervisor, "cloud", cloud):
+            self.assertEqual(self.supervisor.tick(),
+                             {"state": "running", "mutation_requested": True, "pending": False})
+        cold = self.cold_control()
+        self.assertEqual(cold.claim("runner", cold.seal)["job_id"], queued)
+        self.assertEqual(self.original(), before)
+        self.downloads().close()
 
     def test_exact_ordinary_card_checkpoint_is_visible_only_after_drained_recovery(self):
         """Recover exact and withheld-link cards without borrowing the sibling's quote status."""

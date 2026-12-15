@@ -193,7 +193,7 @@ class RunnerControl:
   if type(runner_id)is not str or not re.fullmatch('[A-Za-z0-9_-]{1,64}',runner_id):raise DispatchError('runner_identity_invalid')
   with self.tx()as db:
    self._expire(db);phase=db.execute('SELECT phase FROM lifecycle').fetchone()[0]
-   if phase!='RUNNING'or db.execute("SELECT 1 FROM dispatch WHERE state IN ('claimed','started','uncertain')").fetchone():return None
+   if phase!='RUNNING' or self._power_blockers(db)[0]:return None
    # Only newer scheduled rows carry a handoff deadline while still queued.
    row=db.execute("""SELECT * FROM dispatch WHERE state='queued'
                     ORDER BY CASE WHEN actor=? AND deadline IS NOT NULL THEN 1 ELSE 0 END,rowid
@@ -680,14 +680,31 @@ class RunnerControl:
    return {'recorded': True}
 
  def _power_blockers(self, db):
-  """Count execution blockers and the subset that still prevents shutdown."""
+  """Share claim and power admission for active work and unrecovered uncertainty.
+
+  A ready ordinary report records that the exact drained execution was recovered
+  after STOPPED. Keep its uncertainty and fence in history without blocking
+  independent work. Missing or stale evidence still blocks as before.
+  """
   return db.execute("""
    SELECT COUNT(*),
           COUNT(CASE WHEN d.state IN ('claimed','started') OR proof.job IS NULL THEN 1 END)
    FROM dispatch AS d
    LEFT JOIN runner_drained_work AS proof ON proof.job=d.id AND proof.fence=d.fence
    WHERE d.state IN ('claimed','started','uncertain')
-  """).fetchone()
+     AND NOT EXISTS (
+         SELECT 1 FROM runner_lease_reports AS recovered
+         WHERE d.state='uncertain' AND d.outcome='runner_lease_lost'
+           AND d.source_seal=?
+           AND (json_extract(d.input,'$.kind')='research'
+                OR (json_type(d.input,'$.version') IS NULL
+                    AND json_type(d.input,'$.positions')='array'
+                    AND json_extract(d.input,'$.acquisition_mode') IN ('catalogue_read','missing_data')))
+           AND proof.job IS NOT NULL AND d.manifest IS NOT NULL AND d.manifest!='[]'
+           AND recovered.job=d.id AND recovered.fence=d.fence
+           AND recovered.sequence=d.sequence AND recovered.status='ready'
+     )
+  """, (self.seal,)).fetchone()
 
  def power_demand(self):
   """Read power demand and shutdown eligibility in the lease-expiry transaction."""
