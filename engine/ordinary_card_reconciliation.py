@@ -47,14 +47,133 @@ def validate_result(value: object, selection: dict) -> dict:
     return value
 
 
+def _known_pending_operation(attempts: object, *, origin: str, generation: int, host: str, url: str) -> str | None:
+    """Select one frozen native pending ID, never an ID guessed from a current head.
+
+    Native journal order is its append ID, not observation time. Every relevant
+    event is validated and pending ownership must remain exact through captures.
+    Multiple pending operations, foreign ownership or malformed records carry no
+    selector authority. Resolved records never authorize a new action here.
+    """
+    from .search.catalogue_observation_storage import validate_stored_attempt
+    if (type(attempts) is not list or not 0 < len(attempts) <= 4096
+            or any(type(item) is not dict for item in attempts)):
+        return None
+    relevant = [item for item in attempts if type(item) is dict
+                and item.get('host') == host and item.get('url') == url and 'card_operation' in item]
+    if not relevant or len(relevant) > 1024:
+        return None
+    ids = [item.get('catalogue_attempt_id') for item in relevant]
+    if any(type(value) is not int or value <= 0 for value in ids) or len(set(ids)) != len(ids):
+        return None
+    states = {}
+    owners = {}
+    metadata = {'host', 'url', 'attempted_at', 'catalogue_attempt_id', 'catalogue_attempt_revision'}
+    try:
+        for item in sorted(relevant, key=lambda entry: entry['catalogue_attempt_id']):
+            # The sorter follows native append order; a rollback of wall time
+            # cannot make an older resolution supersede a newer reservation.
+            if type(item.get('catalogue_attempt_revision')) is not int or item['catalogue_attempt_revision'] <= 0:
+                return None
+            payload = {key: value for key, value in item.items() if key not in metadata}
+            validate_stored_attempt(payload, item)
+            event = payload['card_operation']
+            operation = event['operation_id']
+            if event['state'] == 'pending':
+                evidence = event['evidence']
+                if (type(evidence.get('job_id')) is not str
+                        or re.fullmatch('[a-f0-9]{12}', evidence['job_id']) is None
+                        or type(evidence.get('generation')) is not int or evidence['generation'] <= 0
+                        or states.get(operation) == 'resolved'):
+                    return None
+                owner = (evidence['job_id'], evidence['generation'])
+                if operation in owners and owners[operation] != owner:
+                    return None
+                owners[operation] = owner
+            elif operation not in owners:
+                return None
+            states[operation] = event['state']
+    except (KeyError, TypeError, ValueError):
+        return None
+    pending = [operation for operation, state in states.items() if state == 'pending']
+    if len(pending) != 1 or owners[pending[0]] != (origin, generation):
+        return None
+    return pending[0]
+
+
+def _known_origin_cards(row: sqlite3.Row, envelope: dict, snapshot: dict, origin: str) -> list[dict]:
+    """Adapt only a terminal legacy known-card UNKNOWN row with saved native authority.
+
+    Sealed target, original position, product identity, allocation generation and
+    original journal are all required. The worker still performs the unchanged
+    exact native join; this adapter neither scans nor qualifies any catalogue.
+    """
+    from .runner_protocol import _ordinary_market_position, report_card_url, digest
+    from .search.catalogue import identity_for_position
+    from .search.acquisition_frontier import UNCERTAIN_CARD_CODES
+    if (digest(envelope) != row['request_sha'] or type(snapshot) is not dict
+            or row['state'] != 'done' or snapshot.get('status') != 'done' or snapshot.get('job_id') != origin):
+        return []
+    saved_rows = snapshot.get('rows')
+    if type(saved_rows) is not list:
+        return []
+    positions = envelope['payload']['positions']
+    selectors = []
+    for target in envelope['payload']['targets']:
+        index, url = target['index'], target['url']
+        position = positions[index]
+        matches = [item for item in saved_rows if type(item) is dict
+                   and type(item.get('index')) is int and item['index'] == index]
+        if len(matches) != 1 or not _ordinary_market_position(position):
+            continue
+        saved = matches[0]
+        if (saved.get('catalogue_identity_ambiguous', False) is not False
+                or type(position.get('number')) is not int or type(saved.get('number')) is not int or saved['number'] != position.get('number')):
+            continue
+        result = saved.get('known_card_result')
+        if (type(result) is not dict or result.get('url') != url or result.get('status') != 'unknown'
+                or result.get('observation_id') is not None or result.get('quote_qualified') is not False
+                or type(result.get('reason_code')) is not str
+                or result['reason_code'] not in UNCERTAIN_CARD_CODES | {'card_operation_unknown', 'card_pending_unknown'}):
+            continue
+        allocation = saved.get('catalogue_acquisition')
+        generation = allocation.get('generation') if type(allocation) is dict else None
+        if type(generation) is not int or generation <= 0:
+            continue
+        try:
+            product = identity_for_position(position).key
+            if saved.get('catalogue_product_id') != product:
+                continue
+            from urllib.parse import urlsplit
+            host = (urlsplit(url).hostname or '').removeprefix('www.')
+            if report_card_url(url, host) != url:
+                continue
+            operation = _known_pending_operation(saved.get('catalogue_refresh_attempts'), origin=origin,
+                                                  generation=generation, host=host, url=url)
+            if operation is None:
+                continue
+            selectors.append(validate_selection(dict(version=1, job_id=origin, fence=row['fence'],
+                position_index=index, position_number=saved['number'], generation=generation,
+                product_id=product, operation_id=operation, host=host, url=url,
+                url_sha256=hashlib.sha256(url.encode()).hexdigest())))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if len({item['operation_id'] for item in selectors}) != len(selectors):
+        return []  # POST selects by native operation ID; duplicates have no unique row authority.
+    return selectors
+
+
 def _origin_cards(db: sqlite3.Connection, origin: str, actor: str) -> list[dict]:
-    """Read only the owner's exact sealed ordinary snapshot, never a latest-job search."""
+    """Read the owner's exact ordinary or legacy known-card snapshot, never latest jobs."""
     from .runner_control import DispatchError
     from .runner_protocol import command, ordinary_card_checkpoints
     row = db.execute('SELECT * FROM dispatch WHERE id=? AND actor=?', (origin, actor)).fetchone()
     if row is None:
         raise DispatchError('ordinary_card_not_found')
     envelope = command(json.loads(row['input']))
+    if envelope['kind'] == 'known_cards':
+        snapshot = json.loads(row['snapshot']) if row['snapshot'] else {}
+        return _known_origin_cards(row, envelope, snapshot, origin)
     if envelope['kind'] != 'research' or envelope['payload'].get('acquisition_mode') != 'missing_data':
         raise DispatchError('ordinary_card_origin_invalid')
     if row['state'] not in {'done', 'error', 'cancelled', 'uncertain'}:

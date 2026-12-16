@@ -170,7 +170,8 @@ function bindResearchReport(button, status) {
 function stageAvailable(stage) {
   if (stage === "start") return true;
   if (stage === "review") return positions.length > 0 || sourceOutcomes.length > 0;
-  return stage === "result" && (buildState !== "idle" || researchView.state === "ready" || researchView.hasCardChecks);
+  return stage === "result"
+    && (buildState !== "idle" || researchView.state === "ready" || researchView.hasCardChecks || researchView.cardStatusLink);
 }
 
 /** Present only known search progress; alternate states retain their distinct next action. */
@@ -237,7 +238,10 @@ function renderWorkflow() {
   const discipline = $("discipline")?.value;
   const review = [name, discipline, positions.length ? `Позиций: ${positions.length}` : ""].filter(Boolean).join(" · ");
   if ($("workflowSummary")) $("workflowSummary").textContent = review;
-  if ($("resultSummary")) $("resultSummary").textContent = buildDetails;
+  if ($("resultSummary")) $("resultSummary").textContent = researchView.cardStatusLink
+    ? researchView.cardStatusLinkMessage : buildDetails;
+  if ($("resultResearchReport")) $("resultResearchReport").hidden = !!researchView.cardStatusLink && !researchView.hasCardChecks;
+  if ($("resultResearchSummary")) $("resultResearchSummary").hidden = !!researchView.cardStatusLink;
   const reviewStatus = $("workflowReviewStatus");
   if (reviewStatus) {
     const issues = positions.filter(reviewPending).length;
@@ -246,9 +250,13 @@ function renderWorkflow() {
     reviewStatus.hidden = !reviewStatus.textContent;
   }
   if ($("resultState") && buildState === "idle") $("resultState").hidden = true;
-  if ($("resultTitle")) $("resultTitle").textContent = buildState === "done" ? "Документы готовы"
-    : buildState === "idle" ? "Результаты поиска" : "Скачать документы";
+  if ($("resultTitle")) $("resultTitle").textContent = researchView.cardStatusLink ? "Проверка статуса карточки"
+    : buildState === "done" ? "Документы готовы" : buildState === "idle" ? "Результаты поиска" : "Скачать документы";
   bindResearchReport($("researchReportBtn"), $("researchReportStatus"));
+  if (researchView.cardStatusLink) {
+    $("researchReportBtn").hidden = true;
+    $("researchReportStatus").textContent = "";
+  }
   bindResearchReport($("researchReviewReportBtn"), $("researchReviewReportStatus"));
   renderSearchActivity();
   const blocker = buildBlockReason();
@@ -1267,6 +1275,29 @@ function restoreParseFields(record) {
   }
 }
 
+/** Open an explicitly linked result without restoring, replacing or writing the browser's draft. */
+function openCardStatusLink() {
+  const params = new URLSearchParams(location.search);
+  if (!params.has("card-status-job")) return false;
+  const [jobId, ...otherIds] = params.getAll("card-status-job");
+  const valid = otherIds.length === 0 && /^[a-f0-9]{12}$/.test(jobId);
+  const view = { jobId: valid ? jobId : "", state: "idle", zip: null, cardStatusLink: true,
+    cardStatusLinkMessage: valid ? "Читаем сохранённый результат…" : "Ссылка на проверку карточки недействительна." };
+  researchView = view;
+  showWorkflowStage("result");
+  if (valid) void loadLinkedCardStatus(view);
+  return true;
+}
+
+/** Apply only the still-open linked result after a read that cannot enqueue a check. */
+async function loadLinkedCardStatus(view) {
+  const available = await cardStatusView.load(view.jobId);
+  if (researchView !== view) return;
+  view.hasCardChecks = available;
+  view.cardStatusLinkMessage = available ? "" : "Карточки для сверки недоступны по этой ссылке.";
+  renderWorkflow();
+}
+
 /** Restore the newest saved workspace through GET only and reopen native terminal downloads. */
 async function restoreRemoteCommands() {
   const epoch = workspaceEpoch;
@@ -1336,4 +1367,4 @@ async function restoreRemoteCommands() {
 }
 
 renderWorkflow();
-if (remoteCommands()) restoreRemoteCommands();
+if (remoteCommands() && !openCardStatusLink()) restoreRemoteCommands();
